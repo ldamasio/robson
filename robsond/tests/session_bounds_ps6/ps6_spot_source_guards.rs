@@ -70,21 +70,49 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
     // Its only caller is the non-trading branch of the epoch's start, after
     // the gate's epoch and 8m-6's mode label (§6.9 step 1), and returning
     // before `production_input()`.
-    let start = squeeze(&function(&text, "async fn start_epoch(&self)"));
+    let start = squeeze(&function(&text, "async fn start_epoch(&self,"));
     let branch = at(&start, "ifletSpotStart::NonTrading{client,clock}=&self.spot_start{");
     let labelled = at(&start, "letmode=select_mode(self.order_journal.gate(),pool,");
     let composed = at(&start, "non_trading_owner(pool,tenant_id,&start,client,clock)");
     assert!(at(&start, "begin_epoch(") < branch && branch < labelled, "{start}");
     assert!(labelled < composed && text.matches("select_mode(").count() == 2, "{start}");
-    // A non-trading start publishes its reads, waits only for the stop, and
-    // withdraws them once the stop has its result.
+    let evidence = at(&start, "match&self.cutover_evidence{");
+    let mode = at(&start, "ifmode.gate_reason()==robson_exec::gate::ReadOnlyReason::Cutover");
+    let context = at(&start, "self.certificate_context(tenant_id)");
+    let service = at(&start, "CutoverCertificate::new(");
+    assert!(labelled < evidence && evidence < mode && mode < context);
+    assert!(context < composed && composed < service);
+
+    // Non-trading starts publish their reads until the stop. The optional
+    // local certificate is the only reason for that branch to mount an API.
     let run = squeeze(&function(&text, "pub async fn run_until("));
-    let waits = at(
-        &run,
-        "ifletSome(reads)=prepared_start.reads{self.spot_reads.send_replace(Some(reads));\
-         letstopped=stopping.await;self.spot_reads.send_replace(None);",
+    let start = at(&run, "ifletSome(reads)=prepared_start.reads{");
+    let trading = at(&run, "journal.acquire(OperationKind::Startup)");
+    let non_trading = &run[start..trading];
+    let sequence = [
+        "self.spot_reads.send_replace(Some(reads));",
+        "ifletSome(certificate)=prepared_start.certificate{",
+        "self.start_api_server_until(shutdown.clone(),",
+        "router.layer(axum::Extension(certificate))",
+        "letstopped=stopping.await;self.spot_reads.send_replace(None);",
+        "returnOk(())",
+    ];
+    assert!(
+        sequence[..5]
+            .windows(2)
+            .all(|pair| { at(non_trading, pair[0]) < at(non_trading, pair[1]) }),
+        "{non_trading}"
     );
-    assert!(waits < at(&run, "journal.acquire(OperationKind::Startup)"), "{run}");
+    assert!(
+        non_trading.ends_with("returnOk(());}letmutworkers=Vec::new();letstarted=match"),
+        "{non_trading}"
+    );
+    assert!(!non_trading.contains("self.serve("), "{non_trading}");
+    assert_eq!(text.matches("with_cutover_evidence(").count(), 1, "{text}");
+    assert_eq!(text.matches("CutoverCertificate::new(").count(), 1, "{text}");
+    assert!(sources
+        .iter()
+        .all(|site| { site.file == "daemon.rs" || !site.text.contains("with_cutover_evidence(") }));
     assert_eq!(text.matches(".send_replace(Some(").count(), 1, "{text}");
     // Its one connection inherits the pool's bounds and tightens them at
     // startup, before its first statement.
@@ -231,7 +259,7 @@ fn ps6_a_non_trading_daemon_is_closed_owned_and_never_trading() {
     let callers: BTreeSet<String> =
         ["daemon.rs", "venue_budget/bootstrap.rs"].map(String::from).into();
     assert_eq!(naming("production_input("), callers);
-    let start = squeeze(&function(&source("daemon.rs"), "async fn start_epoch(&self)"));
+    let start = squeeze(&function(&source("daemon.rs"), "async fn start_epoch(&self,"));
     let branch = start.find("ifletSpotStart::NonTrading{").expect("the non-trading branch");
     let returned = branch + start[branch..].find("returnOk(PreparedStart{").expect("its return");
     let refusal = start.find("production_input()").expect("the trading refusal");
