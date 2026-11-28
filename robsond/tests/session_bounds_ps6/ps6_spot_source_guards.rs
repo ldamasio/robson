@@ -97,7 +97,7 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
         "letstopped=stopping.await;self.spot_reads.send_replace(None);",
     ];
     assert!(
-        sequence[..5]
+        sequence
             .windows(2)
             .all(|pair| { at(non_trading, pair[0]) < at(non_trading, pair[1]) }),
         "{non_trading}"

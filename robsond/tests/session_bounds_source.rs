@@ -134,17 +134,37 @@ fn is_test_attribute(rest: &str) -> bool {
     attribute.starts_with("#[cfg(test)]") || attribute.starts_with("#[cfg(all(test,")
 }
 
-/// Byte offset just past the item that starts at `start` (its attributes
-/// included): its `;`, or the brace that closes its body.
+/// An attributed field starts with its name and type/value separator.
+fn starts_field(mut item: &str) -> bool {
+    item = item.trim_start();
+    while let Some(attribute) = item.strip_prefix("#[") {
+        let Some((_, rest)) = attribute.split_once(']') else {
+            return false;
+        };
+        item = rest.trim_start();
+    }
+    let length = item.bytes().take_while(|b| is_ident(*b)).count();
+    let rest = item[length..].trim_start();
+    length > 0 && rest.starts_with(':') && !rest.starts_with("::")
+}
+
+/// Byte offset past the item: its terminator, closing brace or field comma.
 fn item_end(code: &str, start: usize) -> usize {
-    let (mut braces, mut groups, mut at) = (0i32, 0i32, start);
+    let field = starts_field(&code[start..]);
+    let (mut braces, mut groups, mut angles, mut at) = (0i32, 0i32, 0i32, start);
     for (kind, part) in segments(&code[start..]) {
         if kind == Kind::Code {
             for (offset, c) in part.char_indices() {
                 match c {
                     '(' | '[' => groups += 1,
                     ')' | ']' => groups -= 1,
+                    '<' if field && groups == 0 => angles += 1,
+                    '>' if field && groups == 0 && angles > 0 => angles -= 1,
+                    ',' if field && braces == 0 && groups == 0 && angles == 0 => {
+                        return at + offset + 1;
+                    },
                     '{' => braces += 1,
+                    '}' if field && braces == 0 && groups == 0 => return at + offset,
                     '}' => {
                         braces -= 1;
                         if braces == 0 && groups == 0 {
@@ -581,6 +601,25 @@ fn source(file: &str) -> String {
 
 #[test]
 fn the_guard_reads_production_code_only() {
+    let fields = production(
+        "struct Example {
+    #[cfg(all(test, feature = \"postgres\"))]
+             removed: Option<Result<(u8, u8), ()>>,
+    kept: u8,
+}
+         impl Example {
+fn build() -> Self { Self {
+         #[cfg(test)]
+removed: None,
+kept: 0,
+} }
+}
+",
+    );
+    assert!(!fields.contains("removed"));
+    assert!(fields.contains("kept: u8") && fields.contains("kept: 0"));
+    assert!(fields.contains("fn build"));
+
     let text = production(
         "fn kept() { let s = \"} // {\"; let c = '{'; }\n\
          // PgPool::connect in a comment\n\
