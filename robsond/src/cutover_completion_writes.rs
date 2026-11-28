@@ -135,17 +135,35 @@ impl Stamp {
 
 /// One observation as audited: its stored times and evidence, its total
 /// exactly as text.
-fn audit(observed: &Observed, u_ns: i64, sample_id: Uuid, epoch_id: Uuid, total: Decimal) -> Value {
-    json!({
-        "cut": observed.cut,
-        "send_at": observed.send_at,
-        "receive_at": observed.receive_at,
-        "end": observed.end,
-        "u_ns": u_ns,
-        "sample_id": sample_id,
-        "epoch_id": epoch_id,
-        "quote_total": total.to_string(),
-    })
+#[derive(serde::Serialize)]
+struct ObservationAudit {
+    cut: DateTime<Utc>,
+    send_at: DateTime<Utc>,
+    receive_at: DateTime<Utc>,
+    end: DateTime<Utc>,
+    u_ns: i64,
+    sample_id: Uuid,
+    epoch_id: Uuid,
+    quote_total: String,
+}
+
+fn audit(
+    observed: &Observed,
+    u_ns: i64,
+    sample_id: Uuid,
+    epoch_id: Uuid,
+    total: Decimal,
+) -> ObservationAudit {
+    ObservationAudit {
+        cut: observed.cut,
+        send_at: observed.send_at,
+        receive_at: observed.receive_at,
+        end: observed.end,
+        u_ns,
+        sample_id,
+        epoch_id,
+        quote_total: total.to_string(),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -123,6 +123,7 @@ impl ObservationRefusal {
 /// One of O1 and O2: its receipt, interval, stored times and quote total.
 #[derive(Debug)]
 pub(crate) struct Observation {
+    uid: String,
     pub(crate) receipt: ReadReceipt,
     pub(crate) interval: ObservationInterval,
     pub(crate) observed: Observed,
@@ -133,6 +134,10 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
+    pub(crate) fn uid(&self) -> &str {
+        &self.uid
+    }
+
     /// The receipt's EOF check again now (8m-5b: immediately before its
     /// transaction).
     pub(crate) fn still_holds(
@@ -201,7 +206,8 @@ pub(crate) fn observation(
     if receipt.read != Read::Closed(SpotPreparedRead::Account) || receipt.status != 200 {
         return Err(R::Partial);
     }
-    if account.uid.to_string() != expected.uid {
+    let uid = account.uid.to_string();
+    if uid != expected.uid {
         return Err(R::Uid);
     }
     let (sample_id, u2) = receipt.sample.ok_or(R::Clock)?;
@@ -213,6 +219,7 @@ pub(crate) fn observation(
         return Err(R::Total);
     }
     Ok(Observation {
+        uid,
         receipt,
         interval,
         observed,

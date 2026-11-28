@@ -43,7 +43,6 @@ use std::{
     time::Duration,
 };
 
-use robson_connectors::binance::spot::SpotReadBody;
 use robson_domain::Symbol;
 use robson_eventlog::certificate::exclude;
 use robson_exec::gate::CertificateGateRefusal;
@@ -60,11 +59,9 @@ use crate::{
     balance_accounting::AccountingRefusal,
     cutover_completion_writes::{write_completion, CompletionWriteError, Scope},
     cutover_observation::{
-        observe_both, Expected, Observation, ObservationRefusal, ObservationVenue, Observations,
-        TOLERANCE,
+        observe_both, Expected, ObservationRefusal, ObservationVenue, Observations, TOLERANCE,
     },
     ledger_connection::LedgerConnection,
-    venue_clock_owner::reads::ReadBody,
 };
 
 /// The client deadline of one attempt, from the acquisition to `COMMIT`'s
@@ -242,7 +239,7 @@ pub(crate) async fn complete(
 /// One completion attempt of `run` with `observations`: matched against the
 /// run again, O2 judged again, then the transaction within its deadline. A
 /// refusal abandons the run; an unanswered `COMMIT` does not.
-pub(crate) async fn enter(
+async fn enter(
     ctx: Tx2Context<'_>,
     input: CompletionInput<'_>,
     run: &StoredRun,
@@ -255,7 +252,7 @@ pub(crate) async fn enter(
         return Err(settle(ctx.pool, run.cutover_id, reason).await.into());
     }
     let committing = AtomicBool::new(false);
-    let attempt = transaction(ctx, input, run, observations, &committing);
+    let attempt = transaction(ctx, input, run, observations, venue, &committing);
     let reason = match bounded_by(COMPLETION_BOUND, &committing, attempt).await {
         Ok(Ok(completed)) => return Ok(completed),
         Ok(Err(Expired::Committing)) | Err(Attempt::Uncertain) => {
@@ -345,7 +342,7 @@ fn matches(run: &StoredRun, epoch: Uuid, observations: &Observations) -> Result<
         if observation.epoch_id != epoch {
             return Err(AbandonReason::ClockInvalid);
         }
-        if uid(observation).as_deref() != Some(run.uid.as_str()) {
+        if observation.uid() != run.uid.as_str() {
             return Err(AbandonReason::ObservationFailed);
         }
         let off = observation.quote_total.checked_sub(run.quote_total);
@@ -356,13 +353,6 @@ fn matches(run: &StoredRun, epoch: Uuid, observations: &Observations) -> Result<
     Ok(())
 }
 
-fn uid(observation: &Observation) -> Option<String> {
-    match &observation.receipt.body {
-        ReadBody::Closed(SpotReadBody::Account(account)) => Some(account.uid.to_string()),
-        _ => None,
-    }
-}
-
 /// Steps 1-7 on a connection this attempt owns. Any `Err` before `COMMIT`
 /// drops the transaction and retires its connection raw.
 async fn transaction(
@@ -370,6 +360,7 @@ async fn transaction(
     input: CompletionInput<'_>,
     run: &StoredRun,
     observations: &Observations,
+    venue_reads: &impl ObservationVenue,
     committing: &AtomicBool,
 ) -> Result<Completed, Attempt> {
     let accounting = ctx.accounting;
@@ -409,6 +400,12 @@ async fn transaction(
         .gate()
         .certificate_unmoved(input.gate_generation)
         .map_err(|refusal| Attempt::Refused(gate_reason(refusal)))?;
+    // A lock or a database read may have invalidated the second receipt
+    // since entry. This check is synchronous and sends no venue request.
+    observations
+        .o2
+        .still_holds(venue_reads)
+        .map_err(|refusal| Attempt::Refused(refusal.into()))?;
     let scope = Scope {
         tenant_id: tenant,
         venue_id: venue,

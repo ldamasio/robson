@@ -188,7 +188,7 @@ async fn no_capital_cutover_core_rehearsal(pool: PgPool) -> Result<()> {
         .await
         .map_err(|e| anyhow!("restart account qualification: {e:?}"))?;
     ensure!(account.epoch_id == restarted.epoch.epoch_id);
-    let mode = selected.qualify(FreshUid::new(account.epoch_id, expected.uid))?;
+    let mode = selected.qualify(FreshUid::new(account.epoch_id, account.uid()))?;
     ensure!(mode.gate_reason() == ReadOnlyReason::PreActivation);
     let new_gate = OrderJournal::unpersisted();
     new_gate

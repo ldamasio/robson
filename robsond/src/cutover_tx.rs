@@ -307,3 +307,7 @@ mod tests;
 #[cfg(test)]
 #[path = "cutover_tx_pg_tests.rs"]
 mod pg_tests;
+
+#[cfg(all(test, feature = "crash-points"))]
+#[path = "cutover_tx/rehearsal_pg_tests.rs"]
+mod rehearsal_pg_tests;
