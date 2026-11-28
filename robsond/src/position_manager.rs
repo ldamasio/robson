@@ -1279,9 +1279,9 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
         &self.event_streams
     }
 
-    /// The same streams for a daemon-owned worker that outlives a manager borrow.
+    /// The same streams for a daemon-owned worker that outlives a manager
+    /// borrow.
     #[cfg(feature = "postgres")]
-    #[allow(dead_code, reason = "the local cutover daemon composition uses this")]
     pub(crate) fn shared_event_streams(&self) -> Arc<EventStreams> {
         Arc::clone(&self.event_streams)
     }
