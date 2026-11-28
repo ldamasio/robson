@@ -734,6 +734,30 @@ impl CutoverWire {
         }
     }
 
+    pub(crate) fn script_boundary_mark(&self, start_ms: i64, close: &str) {
+        let rows = serde_json::json!([[start_ms, "0", "0", "0", close, "0", start_ms + 59_999]]);
+        self.venue.script_next("/api/v3/klines", 200, &rows.to_string());
+    }
+
+    pub(crate) async fn verify_boundary_and_stop(self, start_ms: i64) {
+        self.closing.begin_closing();
+        assert!(self.closing.join(soon(5_000)).await);
+        assert_eq!(self.budget.usage(|| self.clock.capture().ok()).unwrap().0, 23);
+        assert_eq!(self.budget.handoffs().unwrap(), 3);
+        let requests = self.venue.requests();
+        assert_eq!(requests.len(), 3);
+        for (request, (path, signature)) in requests.iter().zip([
+            ("/api/v3/time", None),
+            ("/api/v3/account", Some(true)),
+            ("/api/v3/klines", None),
+        ]) {
+            assert_eq!((request.path.as_str(), request.signature), (path, signature));
+        }
+        assert!(requests[2].query.split('&').any(|field| field == format!("startTime={start_ms}")));
+        assert_eq!(self.venue.unserved_total(), 0);
+        self.venue.shutdown().await.unwrap();
+    }
+
     pub(crate) async fn verify_and_stop(self, observations: u64) {
         self.closing.begin_closing();
         assert!(self.closing.join(soon(5_000)).await);
