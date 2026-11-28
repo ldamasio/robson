@@ -83,6 +83,9 @@ pub struct CashState {
     pub expected: ExpectedQuote,
     /// `E(now)` is impaired: the current month is invalid.
     pub impaired_now: bool,
+    /// The current expected cash has an observed anchor and a ledger-sized
+    /// value.
+    pub defined_now: bool,
     /// V5's clause: an open missing discrepancy with a clean sighting below
     /// −0.01.
     pub open_missing: bool,
@@ -121,6 +124,7 @@ pub async fn read_cash_state(
             value: row.try_get("expected").map_err(backend)?,
         },
         impaired_now: flag(&row, "impaired_now")?,
+        defined_now: flag(&row, "defined_now")?,
         open_missing: flag(&row, "open_missing")?,
         missing_before_t: flag(&row, "missing_before")?,
         withdrawal_fence: flag(&row, "withdrawal_fence")?,

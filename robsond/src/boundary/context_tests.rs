@@ -98,6 +98,7 @@ fn cash(value: Option<Decimal>) -> CashState {
             value,
         },
         impaired_now: false,
+        defined_now: true,
         open_missing: false,
         missing_before_t: false,
         withdrawal_fence: false,

@@ -217,6 +217,7 @@ fn context(
                 value: Some(dec!(1805)),
             },
             impaired_now: false,
+            defined_now: true,
             open_missing: false,
             missing_before_t: false,
             withdrawal_fence: false,
@@ -890,6 +891,88 @@ async fn carried_legs_land_in_one_insert_with_their_values(pool: PgPool) -> Resu
     ensure!(
         state == ("complete".into(), 1, Some(totals.basis), 1, before.4 + 1),
         "{state:?}"
+    );
+    Ok(())
+}
+
+/// The first later month is held while pending or reset is absent, then
+/// reads the same positive effective and halt bases from its exact revision.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn first_boundary_validity_requires_the_exact_reset(pool: PgPool) -> Result<()> {
+    use crate::{
+        boundary::validity::{self, Invalid},
+        event_streams::EventStreams,
+    };
+
+    let rig = Rig::new(&pool).await?;
+    let now = minutes(5);
+    let streams = EventStreams::default();
+    let read = |month| validity::read(&pool, &rig.accounting, &streams, month, now, ASSETS);
+    ensure!(
+        read(january()).await.map_err(|e| anyhow::anyhow!("{e}"))?.invalid
+            == Some(Invalid::BoundaryPending)
+    );
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(BOUNDS).execute(&mut *tx).await?;
+    let key = participate(&mut tx).await?;
+    let version = rig.accounting.advance_participating(&mut tx, &key).await?.unwrap();
+    let context = read_context(&mut tx, &rig.accounting, january(), valid(now), ASSETS).await?;
+    let mark = dec!(97000.5);
+    let computed = snapshot(context.quote_b, &[], &context.boundary(mark).unwrap()).unwrap();
+    let mut evidence = evidence(now, rig.sample, version);
+    evidence.digest = Digest { fills: 0, flows: 0, legs: 0 };
+    write_completion(&mut tx, &key, &rig.accounting, &Completion {
+        context: &context,
+        mark,
+        candidates: &[],
+        snapshot: &computed,
+        legs: &[],
+        evidence: &evidence,
+    })
+    .await?;
+    tx.commit().await?;
+    ensure!(
+        read(january()).await.map_err(|e| anyhow::anyhow!("{e}"))?.invalid
+            == Some(Invalid::MissingReset)
+    );
+
+    // A stored pointer by itself does not show that the projector applied it.
+    sqlx::query(
+        "UPDATE public.boundary_snapshots SET reset_revision = 1, reset_basis = 1805,
+        published_revision = 1, published_basis = 1805 WHERE tenant_id = $1",
+    )
+    .bind(rig.tenant)
+    .execute(&pool)
+    .await?;
+    ensure!(
+        read(january()).await.map_err(|e| anyhow::anyhow!("{e}"))?.invalid
+            == Some(Invalid::MissingReset)
+    );
+
+    // Seed the landed projection as the positive control. The reset's actual
+    // append/apply and replay are exercised by the separate 8p-6 tests.
+    sqlx::query("INSERT INTO public.monthly_state (year, month, capital_base, monthly_budget_model, boundary_reset_at)
+        VALUES (2027, 1, 1805, 'net_from_start_non_expanding_v1', $1),
+               (2026, 12, 0, 'net_from_start_non_expanding_v1', $1)")
+        .bind(now).execute(&pool).await?;
+    let exact = read(january()).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    ensure!(
+        exact.invalid.is_none()
+            && exact.effective_basis == Some(dec!(1805))
+            && exact.halt_basis == Some(dec!(1805)),
+        "{exact:?}"
+    );
+    let december = read(december()).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    ensure!(december.invalid == Some(Invalid::Basis), "{december:?}");
+    sqlx::query(
+        "UPDATE public.monthly_state SET capital_base = 1806 WHERE year = 2027 AND month = 1",
+    )
+    .execute(&pool)
+    .await?;
+    ensure!(
+        read(january()).await.map_err(|e| anyhow::anyhow!("{e}"))?.invalid == Some(Invalid::Basis)
     );
     Ok(())
 }

@@ -5,7 +5,7 @@
 -- - open_missing (V5's clause): an open missing discrepancy with a clean sighting below -0.01;
 -- - missing_before (V6): such a discrepancy whose stored checkpoint cut is before t;
 -- - withdrawal_fence: an attested withdrawal attributed to now's UTC month.
-SELECT e.anchor_id, e.anchor_as_of, e.impaired, e.expected, n.impaired AS impaired_now,
+SELECT e.anchor_id, e.anchor_as_of, e.impaired, e.expected, n.impaired AS impaired_now, n.expected IS NOT NULL AS defined_now,
        coalesce(d.direction = 'missing' AND d.clean_min < -0.01, false) AS open_missing,
        coalesce(d.direction = 'missing' AND d.clean_min < -0.01 AND d.checkpoint_cut < $3, false) AS missing_before,
        d.clean_min AS effective_minimum,

@@ -263,3 +263,9 @@ pub(crate) async fn zero_reset(
     }
     Ok(true)
 }
+
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "8p-8's monthly reader is integrated separately")
+)]
+pub(crate) mod validity;
