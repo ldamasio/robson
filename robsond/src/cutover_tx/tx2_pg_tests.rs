@@ -598,6 +598,135 @@ async fn lost_apply_commit_ack_reconciles_the_receipt_without_resuspending(
     Ok(())
 }
 
+/// A deferred constraint rejects the real COMMIT after the receipt INSERT
+/// succeeds. The apply is rolled back, the socket is retired without a
+/// ROLLBACK round trip, and the normal journal writes the suspension.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn rejected_apply_commit_retires_and_records_suspension(pool: PgPool) -> Result<()> {
+    let mut t = Tx2Rig::new(pool).await?;
+    let backend = crate::order_journal_store::PgJournalBackend::new(&t.rig.pool, t.rig.tenant())
+        .with_balance_account(true)
+        .non_trading();
+    t.journal = OrderJournal::new(std::sync::Arc::new(backend), &VenueId::new(SPOT));
+    let run = t.run().await?;
+    let rebuilt = rebuild(t.rig.tenant(), &run)?;
+    let Appended::New(event_id) = tx2a(t.ctx(), &run, &rebuilt, &AtomicBool::new(false)).await?
+    else {
+        return Err(anyhow!("fixture append failed"));
+    };
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_reject_apply() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'fixture rejects apply COMMIT' USING ERRCODE = '23514'; END $$;
+         CREATE CONSTRAINT TRIGGER test_reject_apply AFTER INSERT ON public.projection_checkpoints
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_reject_apply();",
+    )
+    .execute(&t.rig.pool)
+    .await?;
+    let (proxy, proxied) = proxied_pool(&t.rig.pool).await?;
+    let closed = proxy.closed_relays();
+    proxy.enable_query_trace(24);
+    let result = apply(t.on(&proxied), &run, &rebuilt, event_id).await;
+    ensure!(
+        matches!(result, Err(Tx2Refusal::ApplyFailed(ref message)) if message.contains("fixture rejects apply COMMIT")),
+        "{result:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while proxy.closed_relays() == closed {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("rejected apply left its raw relay open")?;
+    let trace = proxy.query_trace();
+    ensure!(trace
+        .iter()
+        .any(|sql| sql.contains("INSERT INTO public.projection_checkpoints")));
+    ensure!(trace.iter().any(|sql| sql.trim() == "COMMIT"));
+    ensure!(!trace.iter().any(|sql| sql.trim() == "ROLLBACK"));
+    ensure!(t.receipts(run.cutover_id).await?.is_empty());
+    ensure!(t.version().await? == run.v1);
+    ensure!(t.streams.is_suspended(&rebuilt.stream_key));
+    ensure!(t.journal.flush_pending().await == 1);
+    let durable: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.stream_suspensions
+         WHERE tenant_id = $1 AND stream_key = $2 AND failed_seq = $3",
+    )
+    .bind(t.rig.tenant())
+    .bind(&rebuilt.stream_key)
+    .bind(t.seq(event_id).await?)
+    .fetch_one(&t.rig.pool)
+    .await?;
+    ensure!(durable == 1);
+    ensure!(t.state(run.cutover_id).await? == ("pending".into(), None));
+    Ok(())
+}
+
+/// A reply stalls after apply has begun. Observe the socket closing with
+/// the fault still armed, then inspect the rolled-back state independently.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn stalled_apply_retires_under_bound(pool: PgPool) -> Result<()> {
+    let t = Tx2Rig::new(pool).await?;
+    let run = t.run().await?;
+    let rebuilt = rebuild(t.rig.tenant(), &run)?;
+    let Appended::New(event_id) = tx2a(t.ctx(), &run, &rebuilt, &AtomicBool::new(false)).await?
+    else {
+        return Err(anyhow!("fixture append failed"));
+    };
+    let (proxy, proxied) = proxied_pool(&t.rig.pool).await?;
+    let mut lock = t.rig.pool.begin().await?;
+    sqlx::query("SELECT version FROM public.accounting_state WHERE tenant_id = $1 AND venue_id = $2 FOR UPDATE")
+        .bind(t.rig.tenant())
+        .bind(SPOT)
+        .fetch_one(&mut *lock)
+        .await?;
+    let closed = proxy.closed_relays();
+    let fault = async {
+        let pid = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let pid = sqlx::query_scalar::<_, i32>(
+                    "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
+                     AND wait_event_type = 'Lock' AND query LIKE '%UPDATE public.accounting_state%'",
+                )
+                .fetch_optional(&t.rig.pool)
+                .await?;
+                if let Some(pid) = pid {
+                    return Ok::<_, sqlx::Error>(pid);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.context("raw apply did not reach the guarded write")??;
+        proxy.set_mode(ProxyMode::Blackhole);
+        lock.rollback().await?;
+        Ok::<_, anyhow::Error>(pid)
+    };
+    let (result, pid) = tokio::join!(apply(t.on(&proxied), &run, &rebuilt, event_id), fault);
+    let pid = pid?;
+    ensure!(matches!(result, Err(Tx2Refusal::Timeout("apply"))), "{result:?}");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let gone: bool = sqlx::query_scalar(
+                "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+            )
+            .bind(pid)
+            .fetch_one(&t.rig.pool)
+            .await?;
+            if gone && proxy.closed_relays() > closed {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("stalled apply still owns the backend")??;
+    ensure!(proxy.mode() == ProxyMode::Blackhole);
+    ensure!(t.version().await? == run.v1 && t.receipts(run.cutover_id).await?.is_empty());
+    ensure!(!t.streams.is_suspended(&rebuilt.stream_key));
+    ensure!(t.rows(run.cutover_id).await? == (0, 0));
+    Ok(())
+}
+
 /// Killer of "foreign event reused": an event under the run's command id on
 /// its stream whose payload is not the rebuilt one (another evidence, which
 /// the report's checks do not read) abandons the run
