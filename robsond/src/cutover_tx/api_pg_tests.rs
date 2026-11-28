@@ -242,7 +242,7 @@ async fn certify_through_api(pool: PgPool, previous: Decimal) -> Result<()> {
     ensure!(status == StatusCode::OK, "{status}: {shown}");
     ensure!(shown["state"] == "no_certificate" && shown["passed"] == true, "{shown}");
     let basis: Decimal = serde_json::from_value(shown["report"]["decision"]["basis"].clone())?;
-    ensure!(basis == Decimal::ZERO, "{shown}");
+    ensure!(basis == expected_basis, "{shown}");
     let hash = shown["report"]["hash"].as_str().context("the report's hash")?.to_string();
 
     // Certify at that hash: tx1, tx2, O1, O2 (5 s apart) and completion.
