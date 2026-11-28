@@ -566,6 +566,31 @@ async fn a_cancelled_reader_releases_its_slot_and_charge() {
     venue.shutdown().await.unwrap();
 }
 
+/// PS-6 (PLAN §6.10): the stop's one clock closing joins the reads. While a
+/// read slot or a read's blocking permit is still held its join cannot
+/// succeed; once each is back it does, and a read after it is refused as
+/// closing with nothing sent. The sampler's first cycle is out of reach and
+/// the owner keeps no pause keeper: the owner's own tasks end at the cancel.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stop_joins_the_reads_before_the_marker() {
+    let venue = venue().await;
+    let Rig { reads, _owner: mut owner, .. } = rig(venue.url());
+    owner.first = Duration::from_secs(3_600);
+    owner.keeper = None;
+    let slot = Arc::clone(&reads.slots).try_acquire_owned().unwrap();
+    let job = Arc::clone(&reads.workers).try_acquire_owned().unwrap();
+    let closing = owner.spawn();
+    closing.begin_closing();
+    assert!(!closing.join(soon(100)).await, "joined with a read slot held");
+    drop(slot);
+    assert!(!closing.join(soon(100)).await, "joined with a read's job running");
+    drop(job);
+    assert!(closing.join(soon(5_000)).await, "every slot and permit back");
+    assert_eq!(reads.rules(soon(1_000)).await.err(), Some(TimeError::Closing));
+    assert_eq!(venue.requests_total(), 0);
+    venue.shutdown().await.unwrap();
+}
+
 /// O1/O2's observation: the read owner asks for an on-demand sample, which
 /// the sampler (here the test) takes, publishes and answers; ACCOUNT is then
 /// signed on that sample, and its receipt names it.

@@ -134,6 +134,7 @@ mod composed {
         stop::{run_stop_with_clock, MarkerWrite, StopRequest, StopResult, StopTimings},
         venue_budget::BudgetError,
         venue_clock_http::TimeError,
+        venue_clock_owner::reads::SpotReads,
         DaemonResult,
     };
 
@@ -170,36 +171,42 @@ mod composed {
     const SAMPLES: &str = "SELECT count(*) FROM clock_samples c \
          JOIN process_epochs p ON p.epoch_id = c.process_epoch WHERE p.tenant_id=$1";
 
-    /// Drive `run` until its start has written its budget epoch (the
-    /// `epochs`th of `tenant`), then a while longer with it still running,
-    /// for the rest of the composition (no further statement but a stored
-    /// pause's restoration), then ask for the stop: the run's result.
-    async fn stop_once_composed<F>(
-        run: &mut F,
-        stop: &StopRequest,
-        pool: &PgPool,
-        tenant: Uuid,
-        epochs: i64,
-    ) -> DaemonResult<()>
+    type Published = tokio::sync::watch::Receiver<Option<SpotReads>>;
+
+    /// Drive `run` until its start publishes its reads (the daemon's own
+    /// event once its whole composition is in, never a poll or a sleep), and
+    /// poll it once more to see it still running: those reads.
+    async fn composed<F>(run: &mut F, published: &mut Published) -> SpotReads
     where
         F: std::future::Future<Output = DaemonResult<()>> + Unpin,
     {
-        let composed = async {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while count(pool, BUDGET_EPOCHS, tenant).await < epochs {
-                assert!(Instant::now() < deadline, "the start never wrote its budget epoch");
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+        let reads = tokio::select! {
+            started = &mut *run => panic!("the start ended before its stop: {started:?}"),
+            seen = published.wait_for(Option::is_some) => seen.expect("the daemon is alive").clone(),
         };
         tokio::select! {
+            biased;
             started = &mut *run => panic!("the start ended before its stop: {started:?}"),
-            () = composed => {},
+            () = std::future::ready(()) => {},
         }
-        if let Ok(started) = tokio::time::timeout(Duration::from_millis(500), &mut *run).await {
-            panic!("the start ended before its stop: {started:?}");
-        }
+        reads.expect("published")
+    }
+
+    /// [`composed`], then the stop asked: the run's result and the reads it
+    /// published, which the stop withdrew.
+    async fn stop_once_composed<F>(
+        run: &mut F,
+        stop: &StopRequest,
+        published: &mut Published,
+    ) -> (DaemonResult<()>, SpotReads)
+    where
+        F: std::future::Future<Output = DaemonResult<()>> + Unpin,
+    {
+        let reads = composed(run, published).await;
         stop.ask();
-        run.await
+        let started = run.await;
+        assert!(published.borrow().is_none(), "the stop withdrew the reads");
+        (started, reads)
     }
 
     /// A non-trading start inserts its epoch, seeds the gate and F from it,
@@ -216,9 +223,11 @@ mod composed {
         for (start, why) in [(1_i64, "no_predecessor"), (2, "no_marker")] {
             let daemon = on_loopback(&listener, &pool, tenant);
             let journal = Arc::clone(&daemon.order_journal);
+            let mut published = daemon.spot_reads_published();
+            assert!(daemon.spot_reads().is_none(), "no reads before the start");
             let stop = StopRequest::default();
             let mut run = Box::pin(daemon.run_until(stop.clone()));
-            let started = stop_once_composed(&mut run, &stop, &pool, tenant, start).await;
+            let (started, _) = stop_once_composed(&mut run, &stop, &mut published).await;
             assert!(started.is_ok(), "{started:?}");
             let marked = count(&pool, MARKED, tenant).await;
             assert_eq!((count(&pool, EPOCHS, tenant).await, marked), (start, 0), "unmarked");
@@ -333,6 +342,7 @@ mod composed {
         sqlx::query(rows).bind(tenant).fetch_all(&mut *held).await.unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let daemon = on_loopback(&listener, &pool, tenant);
+        let mut published = daemon.spot_reads_published();
         let stop = StopRequest::default();
         let mut start = Box::pin(daemon.run_until(stop.clone()));
         // The start's backend waits behind the holder on the accounting rows'
@@ -363,9 +373,66 @@ mod composed {
         }
         assert_eq!(count(&pool, EPOCHS, tenant).await, 0, "no epoch while the rows are held");
         held.rollback().await.unwrap();
-        let started = stop_once_composed(&mut start, &stop, &pool, tenant, 1).await;
+        let (started, _) = stop_once_composed(&mut start, &stop, &mut published).await;
         assert!(started.is_ok(), "{started:?}");
+        assert_eq!(count(&pool, BUDGET_EPOCHS, tenant).await, 1, "its budget epoch");
         assert_eq!(count(&pool, EPOCHS, tenant).await, 1, "its epoch once the rows are free");
+        assert!(sent_nothing(&listener).await, "nothing sent");
+    }
+
+    /// The stop owns the start's one clock closing, which joins its reads:
+    /// while the start runs, its published reads are on its budget (an
+    /// unclean start's holds every request); once the stop has its result
+    /// they are withdrawn, and a clone kept past it is refused as closing by
+    /// the slots the join closed. Nothing is sent.
+    #[sqlx::test(migrations = "../migrations")]
+    #[ignore = "requires DATABASE_URL"]
+    async fn a_non_trading_start_owns_its_clock_closing(pool: PgPool) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let tenant = Uuid::now_v7();
+        let daemon = on_loopback(&listener, &pool, tenant);
+        let mut published = daemon.spot_reads_published();
+        let stop = StopRequest::default();
+        let mut run = Box::pin(daemon.run_until(stop.clone()));
+        let reads = composed(&mut run, &mut published).await;
+        let read = reads.rules(Instant::now() + Duration::from_secs(1)).await;
+        assert!(matches!(read, Err(TimeError::Budget(BudgetError::Deferred))), "{read:?}");
+        let (started, _) = stop_once_composed(&mut run, &stop, &mut published).await;
+        assert!(started.is_ok(), "{started:?}");
+        let late = reads.rules(Instant::now() + Duration::from_secs(1)).await;
+        assert_eq!(late.err(), Some(TimeError::Closing));
+        assert!(sent_nothing(&listener).await, "nothing sent");
+    }
+
+    /// Until 8m-6 replaces it with a balance account's startup order, the
+    /// legacy startup phase fails closed on a non-trading daemon (PLAN §6.3,
+    /// §8 PS-6): run under its permit on a composed start, it ends in an
+    /// error with nothing sent. A non-trading run never enters it.
+    #[sqlx::test(migrations = "../migrations")]
+    #[ignore = "requires DATABASE_URL"]
+    async fn the_legacy_startup_fails_closed_on_a_non_trading_daemon(pool: PgPool) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let tenant = Uuid::now_v7();
+        let daemon = on_loopback(&listener, &pool, tenant);
+        let journal = Arc::clone(&daemon.order_journal);
+        let prepared = daemon.prepare_start(&journal).await.unwrap();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let permit = journal.acquire(robson_exec::gate::OperationKind::Startup);
+        let permit = permit.unwrap_or_else(|refusal| panic!("no startup permit: {refusal}"));
+        let started = permit.run(daemon.start_up(&shutdown)).await;
+        assert!(started.is_err(), "the legacy startup passed: {started:?}");
+        let clock = prepared.clock.expect("its clock closing");
+        let report = run_stop_with_clock(
+            &journal,
+            Instant::now(),
+            || {},
+            prepared.marker.as_deref(),
+            Some(&*clock),
+            StopTimings::default(),
+        )
+        .await;
+        assert_eq!(report.marker, MarkerWrite::NotAttempted);
+        drop(prepared.reads);
         assert!(sent_nothing(&listener).await, "nothing sent");
     }
 }
