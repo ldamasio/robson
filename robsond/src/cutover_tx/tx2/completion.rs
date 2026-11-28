@@ -67,8 +67,6 @@ use crate::{
 /// The client deadline of one attempt, from the acquisition to `COMMIT`'s
 /// answer (§6.4).
 const COMPLETION_BOUND: Duration = Duration::from_secs(30);
-/// Completion's isolation: each statement reads what committed before it.
-const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 /// Completion's transaction-local bounds, the first statement after `BEGIN`
 /// (§6.11.4, §7.2): the balance pool's (`db_session.rs`), never looser.
 const BOUNDS: &str = "SELECT set_config('lock_timeout', '2s', true), set_config('statement_timeout', '5s', true), set_config('idle_in_transaction_session_timeout', '5s', true)";
@@ -371,7 +369,12 @@ async fn transaction(
     };
     let rebuilt = rebuild(tenant, run).map_err(|_| Attempt::Refused(AbandonReason::CheckFailed))?;
     let mut held = LedgerConnection::new(ctx.pool.acquire().await.map_err(refused)?);
-    let mut tx = held.connection().begin_with(BEGIN).instrument(io(2)).await.map_err(refused)?;
+    let mut tx = held
+        .connection()
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .instrument(io(2))
+        .await
+        .map_err(refused)?;
     sqlx::query(BOUNDS).execute(&mut *tx).instrument(io(1)).await.map_err(refused)?;
     let key = exclude(&mut tx).await.map_err(refused)?;
     match accounting.advance_from(&mut tx, key.participating(), from).await {
@@ -518,3 +521,7 @@ fn reason_of(error: &sqlx::Error) -> AbandonReason {
 #[cfg(test)]
 #[path = "completion_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "completion_pg_tests.rs"]
+mod pg_tests;

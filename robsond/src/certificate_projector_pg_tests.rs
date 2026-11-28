@@ -5158,6 +5158,7 @@ fn every_production_input_writer_participates() {
         "robsond/src/venue_clock_owner/ps3_pg_tests.rs",
         "robsond/src/cutover_completion_writes_tests.rs",
         "robsond/src/cutover_tx/tx2/completion_tests.rs",
+        "robsond/src/cutover_tx/tx2/completion_pg_tests.rs",
     ] {
         let path = ws.join(test_only);
         let path = path.canonicalize().unwrap_or(path);

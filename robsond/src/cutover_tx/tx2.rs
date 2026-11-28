@@ -53,7 +53,8 @@
 //! refusal before `COMMIT` drops it raw with nothing written; an unanswered
 //! `COMMIT` is `Uncertain`, and the next resume reads the version. Single
 //! flight is the certificate task's (8m-6); nothing in production calls this
-//! before it.
+//! before it. O1, O2 and the exclusive completion (8m-5b) are [`completion`]'s,
+//! on this module's run state and SQL fragments.
 use std::{
     future::Future,
     sync::atomic::{AtomicBool, Ordering},

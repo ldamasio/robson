@@ -206,7 +206,8 @@ fn the_fresh_read_reuses_8m_4_s_and_the_report_s_sql() {
 /// 5 s, a 30 s client deadline.
 #[test]
 fn completion_runs_read_committed_within_its_bounds() {
-    assert_eq!(BEGIN, "BEGIN ISOLATION LEVEL READ COMMITTED");
+    let source = include_str!("completion.rs");
+    assert!(source.contains(r#".begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")"#));
     assert_eq!(
         BOUNDS,
         "SELECT set_config('lock_timeout', '2s', true), set_config('statement_timeout', '5s', \
