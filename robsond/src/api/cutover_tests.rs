@@ -29,7 +29,11 @@ use tokio::{sync::Notify, time::Instant};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::super::{create_router, ApiState, FundingRouteMode, VenueFeedView};
+use super::super::{
+    create_router,
+    tests::{test_google_auth_config, verified_cutover_test_token},
+    ApiState, FundingRouteMode, VenueFeedView,
+};
 use crate::{
     balance_accounting::{BalanceAccounting, GenerationCell},
     capability::worker_venue::{disconnected_pool, manager, NoAccessStore, WorkerVenue},
@@ -108,7 +112,7 @@ async fn router(token: Option<&str>) -> Router {
         wallet_balance_cache: tokio::sync::Mutex::new(None),
         pg_pool: Some(Arc::new(disconnected_pool())),
         tenant_id: Some(Uuid::now_v7()),
-        google_auth: None,
+        google_auth: token.map(|_| test_google_auth_config()),
         legacy_api_token: token.map(str::to_string),
         funding: FundingConfig::default(),
         funding_route_mode: FundingRouteMode::Selected,
@@ -221,6 +225,11 @@ async fn certify_requires_identity_without_router_auth() {
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(send(&bridged, get(Some("wrong"))).await.0, StatusCode::UNAUTHORIZED);
+    // Possession of the legacy token supplies an asserted identity only.
+    for body in &bodies {
+        assert_eq!(said(&bridged, post(Some(TOKEN), body)).await, refused);
+    }
+    assert_eq!(said(&bridged, get(Some(TOKEN))).await, refused);
     untouched(&certificate, &venue);
 }
 
@@ -269,7 +278,7 @@ async fn certify_takes_exactly_one_of_three_shapes() {
         json!({ "resume": "x".repeat(2048) }).to_string(),
     ];
     for body in &invalid {
-        let (status, reply) = send(&app, post(Some(TOKEN), body)).await;
+        let (status, reply) = send(&app, post(Some(verified_cutover_test_token()), body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {reply}");
     }
     let unavailable = pair(StatusCode::SERVICE_UNAVAILABLE, "cutover certificate is not available");
@@ -278,9 +287,13 @@ async fn certify_takes_exactly_one_of_three_shapes() {
         resume(run),
         json!({ "abandon": run }).to_string(),
     ] {
-        assert_eq!(said(&app, post(Some(TOKEN), &body)).await, unavailable, "{body}");
+        assert_eq!(
+            said(&app, post(Some(verified_cutover_test_token()), &body)).await,
+            unavailable,
+            "{body}"
+        );
     }
-    assert_eq!(said(&app, get(Some(TOKEN))).await, unavailable);
+    assert_eq!(said(&app, get(Some(verified_cutover_test_token()))).await, unavailable);
 }
 
 /// One flight at a time (409 `busy`), a hash that is not the latest green
@@ -292,17 +305,24 @@ async fn certify_refuses_before_any_work() {
     let certificate = service(Arc::clone(&venue)).await;
     let app = router(Some(TOKEN)).await.layer(Extension(Arc::clone(&certificate)));
     let held = certificate.flight.lock().await;
-    let (status, reply) = send(&app, post(Some(TOKEN), &resume(Uuid::now_v7()))).await;
+    let (status, reply) =
+        send(&app, post(Some(verified_cutover_test_token()), &resume(Uuid::now_v7()))).await;
     assert_eq!(
         (status, &reply["outcome"], &reply["error"]),
         (StatusCode::CONFLICT, &json!("refused"), &json!("busy"))
     );
     drop(held);
     let changed = pair(StatusCode::CONFLICT, "report_changed");
-    assert_eq!(said(&app, post(Some(TOKEN), &certify(HASH))).await, changed);
+    assert_eq!(
+        said(&app, post(Some(verified_cutover_test_token()), &certify(HASH))).await,
+        changed
+    );
     // A hash other than the latest green one shown is the same refusal.
     *certificate.latest.lock().unwrap() = Some("f".repeat(64));
-    assert_eq!(said(&app, post(Some(TOKEN), &certify(HASH))).await, changed);
+    assert_eq!(
+        said(&app, post(Some(verified_cutover_test_token()), &certify(HASH))).await,
+        changed
+    );
     *certificate.latest.lock().unwrap() = None;
     certificate.stop.ask();
     let stopping = pair(StatusCode::SERVICE_UNAVAILABLE, "stopping");
@@ -310,7 +330,11 @@ async fn certify_refuses_before_any_work() {
         json!({ "abandon": Uuid::now_v7() }).to_string(),
         resume(Uuid::now_v7()),
     ] {
-        assert_eq!(said(&app, post(Some(TOKEN), &body)).await, stopping, "{body}");
+        assert_eq!(
+            said(&app, post(Some(verified_cutover_test_token()), &body)).await,
+            stopping,
+            "{body}"
+        );
     }
     assert_eq!(venue.reads(), 0);
     assert!(certificate.last.lock().unwrap().is_none());
@@ -325,7 +349,7 @@ async fn the_report_reads_the_database_before_the_venue() {
     let certificate = service(Arc::clone(&venue)).await;
     let app = router(Some(TOKEN)).await.layer(Extension(Arc::clone(&certificate)));
     let unavailable = pair(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
-    assert_eq!(said(&app, get(Some(TOKEN))).await, unavailable);
+    assert_eq!(said(&app, get(Some(verified_cutover_test_token()))).await, unavailable);
     untouched(&certificate, &venue);
 }
 
@@ -340,14 +364,16 @@ async fn a_dropped_request_never_cancels_its_run() {
     let run = Uuid::now_v7();
     let request = {
         let app = app.clone();
-        tokio::spawn(async move { send(&app, post(Some(TOKEN), &resume(run))).await })
+        tokio::spawn(async move {
+            send(&app, post(Some(verified_cutover_test_token()), &resume(run))).await
+        })
     };
     venue.entered.notified().await;
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
     assert!(certificate.flight.try_lock().is_err(), "the run holds the flight");
     let busy = pair(StatusCode::CONFLICT, "busy");
-    assert_eq!(said(&app, post(Some(TOKEN), &resume(run))).await, busy);
+    assert_eq!(said(&app, post(Some(verified_cutover_test_token()), &resume(run))).await, busy);
     venue.release.as_ref().unwrap().notify_one();
     assert!(certificate.join(Instant::now() + Duration::from_secs(10)).await);
     // The resume read the venue once, then found the database closed.
@@ -369,11 +395,17 @@ async fn certify_answers_running_after_its_await_bound() {
     let app = router(Some(TOKEN)).await.layer(Extension(Arc::clone(&certificate)));
     let started = Instant::now();
     let running = pair(StatusCode::ACCEPTED, "running");
-    assert_eq!(said(&app, post(Some(TOKEN), &resume(Uuid::now_v7()))).await, running);
+    assert_eq!(
+        said(&app, post(Some(verified_cutover_test_token()), &resume(Uuid::now_v7()))).await,
+        running
+    );
     assert!(started.elapsed() >= CERTIFY_AWAIT);
     assert!(certificate.last.lock().unwrap().is_none());
     let busy = pair(StatusCode::CONFLICT, "busy");
-    assert_eq!(said(&app, post(Some(TOKEN), &resume(Uuid::now_v7()))).await, busy);
+    assert_eq!(
+        said(&app, post(Some(verified_cutover_test_token()), &resume(Uuid::now_v7()))).await,
+        busy
+    );
     venue.release.as_ref().unwrap().notify_one();
     assert!(certificate.join(Instant::now() + Duration::from_secs(10)).await);
     let last = certificate.last.lock().unwrap().clone().expect("the run's outcome");

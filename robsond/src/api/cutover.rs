@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::ErrorResponse;
 use crate::{
-    auth::OperatorIdentity,
+    auth::{OperatorAuth, OperatorIdentity},
     cutover_certificate::{Command, CutoverCertificate, Outcome, ShowRefusal, CERTIFY_AWAIT},
 };
 
@@ -59,6 +59,10 @@ fn fail(status: StatusCode, error: &str) -> Response {
     (status, Json(ErrorResponse { error: error.to_string() })).into_response()
 }
 
+fn verified(identity: &OperatorIdentity) -> bool {
+    identity.auth == OperatorAuth::Verified
+}
+
 const UNAUTHORIZED: &str = "a verified identity is required";
 const UNAVAILABLE: &str = "cutover certificate is not available";
 
@@ -84,7 +88,7 @@ pub(super) async fn status_handler(
     service: Option<Extension<Arc<CutoverCertificate>>>,
     request: Request,
 ) -> Response {
-    if request.extensions().get::<OperatorIdentity>().is_none() {
+    if !request.extensions().get::<OperatorIdentity>().is_some_and(verified) {
         return fail(StatusCode::UNAUTHORIZED, UNAUTHORIZED);
     }
     let Some(Extension(service)) = service else {
@@ -103,7 +107,12 @@ pub(super) async fn certify_handler(
     service: Option<Extension<Arc<CutoverCertificate>>>,
     request: Request,
 ) -> Response {
-    let Some(identity) = request.extensions().get::<OperatorIdentity>().cloned() else {
+    let Some(identity) = request
+        .extensions()
+        .get::<OperatorIdentity>()
+        .filter(|identity| verified(identity))
+        .cloned()
+    else {
         return fail(StatusCode::UNAUTHORIZED, UNAUTHORIZED);
     };
     let body = axum::body::to_bytes(request.into_body(), MAX_BODY).await.ok();

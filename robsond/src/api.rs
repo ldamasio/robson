@@ -4018,7 +4018,7 @@ fn month_start(year: i32, month: u32) -> chrono::DateTime<chrono::Utc> {
 // =============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn preview_budget_admits_at_most_max_per_window() {
         // Process-wide state: drain whatever earlier tests left behind by
@@ -5171,7 +5171,7 @@ mod tests {
         include_bytes!("testdata/test_rsa_key_pub.pem")
     }
 
-    fn test_google_auth_config() -> GoogleAuthConfig {
+    pub(crate) fn test_google_auth_config() -> GoogleAuthConfig {
         let decoding_key = jsonwebtoken::DecodingKey::from_rsa_pem(test_rsa_public_pem())
             .expect("valid test RSA public key");
         let mut keys = std::collections::HashMap::new();
@@ -5218,6 +5218,12 @@ mod tests {
         let key = jsonwebtoken::EncodingKey::from_rsa_pem(test_rsa_private_pem())
             .expect("valid test RSA private key");
         jsonwebtoken::encode(&header, &claims, &key).expect("token encoding cannot fail here")
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(crate) fn verified_cutover_test_token() -> &'static str {
+        static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        TOKEN.get_or_init(|| make_test_google_token(TestGoogleClaims::default()))
     }
 
     #[tokio::test]

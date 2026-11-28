@@ -33,7 +33,11 @@ use super::{
     rehearsal_pg_tests::{rehearse_first_boundary, set_rehearsal_quote},
 };
 use crate::{
-    api::{create_router, ApiState, VenueFeedView},
+    api::{
+        create_router,
+        tests::{test_google_auth_config, verified_cutover_test_token},
+        ApiState, VenueFeedView,
+    },
     balance_accounting::{BalanceAccounting, GenerationCell},
     capability::worker_venue::{manager, NoAccessStore, WorkerVenue},
     config::FundingConfig,
@@ -50,7 +54,6 @@ use crate::{
     venue_clock_owner::reads::{CutoverWire, ReadReceipt, SpotReads},
 };
 
-const TOKEN: &str = "cutover-api-pg-token";
 
 /// The report's venue part as the rig's fixture; O1 and O2 through the
 /// loopback read owner.
@@ -88,8 +91,8 @@ async fn router(pool: &PgPool, tenant: Uuid, order_journal: Arc<OrderJournal>) -
         wallet_balance_cache: tokio::sync::Mutex::new(None),
         pg_pool: Some(Arc::new(pool.clone())),
         tenant_id: Some(tenant),
-        google_auth: None,
-        legacy_api_token: Some(TOKEN.to_string()),
+        google_auth: Some(test_google_auth_config()),
+        legacy_api_token: None,
         funding: FundingConfig::default(),
         funding_route_mode: FundingRouteMode::Selected,
         venue_feed: VenueFeedView::default(),
@@ -212,7 +215,7 @@ async fn the_api_certifies_a_zero_basis_cutover_and_stops_cleanly(pool: PgPool) 
     ensure!(send(&app, None, None).await.0 == StatusCode::UNAUTHORIZED);
     ensure!(runs(&rig.pool, tenant).await? == 0);
     let forbidden = Request::post("/positions")
-        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("authorization", format!("Bearer {}", verified_cutover_test_token()))
         .body(Body::from("not json"))?;
     let response = app.clone().oneshot(forbidden).await?;
     ensure!(response.status() == StatusCode::CONFLICT);
@@ -220,7 +223,7 @@ async fn the_api_certifies_a_zero_basis_cutover_and_stops_cleanly(pool: PgPool) 
     ensure!(serde_json::from_slice::<Value>(&body)?["error"] == "cutover_mode");
 
     // The operator's report: green at basis 0, no certificate yet.
-    let (status, shown) = send(&app, Some(TOKEN), None).await;
+    let (status, shown) = send(&app, Some(verified_cutover_test_token()), None).await;
     ensure!(status == StatusCode::OK, "{status}: {shown}");
     ensure!(shown["state"] == "no_certificate" && shown["passed"] == true, "{shown}");
     let basis: Decimal = serde_json::from_value(shown["report"]["decision"]["basis"].clone())?;
@@ -228,7 +231,8 @@ async fn the_api_certifies_a_zero_basis_cutover_and_stops_cleanly(pool: PgPool) 
     let hash = shown["report"]["hash"].as_str().context("the report's hash")?.to_string();
 
     // Certify at that hash: tx1, tx2, O1, O2 (5 s apart) and completion.
-    let (status, done) = send(&app, Some(TOKEN), Some(json!({ "report_hash": hash }))).await;
+    let (status, done) =
+        send(&app, Some(verified_cutover_test_token()), Some(json!({ "report_hash": hash }))).await;
     ensure!(status == StatusCode::OK, "{status}: {done}");
     ensure!(done["outcome"] == "complete" && done["version"] == 3, "{done}");
     let cutover_id: Uuid = serde_json::from_value(done["cutover_id"].clone())?;
@@ -251,9 +255,9 @@ async fn the_api_certifies_a_zero_basis_cutover_and_stops_cleanly(pool: PgPool) 
 
     // Stopping: no new run; the report still shows the complete run.
     let again = json!({ "report_hash": hash });
-    let (status, refusal) = send(&app, Some(TOKEN), Some(again)).await;
+    let (status, refusal) = send(&app, Some(verified_cutover_test_token()), Some(again)).await;
     ensure!(status == StatusCode::SERVICE_UNAVAILABLE && refusal["error"] == "stopping");
-    let (status, shown) = send(&app, Some(TOKEN), None).await;
+    let (status, shown) = send(&app, Some(verified_cutover_test_token()), None).await;
     ensure!(status == StatusCode::OK && shown["state"] == "complete", "{shown}");
     ensure!(shown["last"]["outcome"] == "complete" && shown["running"] == false, "{shown}");
     ensure!(runs(&rig.pool, tenant).await? == 1);

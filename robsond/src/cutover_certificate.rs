@@ -361,6 +361,8 @@ impl CutoverCertificate {
         command: Command,
         subject: String,
     ) -> Result<oneshot::Receiver<Outcome>, Outcome> {
+        // Keep admission and registration serialized with the stop's join.
+        let mut registered = held(&self.worker);
         if self.stop.is_asked() {
             return Err(Outcome::refused("stopping", "the daemon is stopping"));
         }
@@ -392,16 +394,22 @@ impl CutoverCertificate {
             // A handler that stopped waiting is no failure.
             let _ = answer.send(ended);
         });
-        *held(&self.worker) = Some(worker);
+        *registered = Some(worker);
         Ok(outcome)
     }
 
     /// Wait until `deadline` for the last run's worker; whether it ended.
     pub(crate) async fn join(&self, deadline: Instant) -> bool {
-        let Some(worker) = held(&self.worker).take() else {
+        let Some(mut worker) = held(&self.worker).take() else {
             return true;
         };
-        tokio::time::timeout_at(deadline, worker).await.is_ok()
+        match tokio::time::timeout_at(deadline, &mut worker).await {
+            Ok(result) => result.is_ok(),
+            Err(_) => {
+                held(&self.worker).get_or_insert(worker);
+                false
+            },
+        }
     }
 
     async fn work(&self, command: Command, generation: i64) -> Outcome {
