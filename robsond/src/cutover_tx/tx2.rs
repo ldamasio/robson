@@ -491,10 +491,17 @@ async fn revalidate(
             .await?;
     let now = Utc::now();
     let report = cutover_report::evaluate(&facts, input.venue, input.runtime, input.symbol, now);
-    if let Some(reason) = changed(&run, &report) {
+    let stage = classify(run.v1, observed, &existing, &rebuilt);
+    let unapplied_basis = stage == Ok(Stage::Apply)
+        && run.basis < run.previous_basis
+        && facts.previous == Some(run.previous_basis)
+        && facts.values.get("reset_landed").and_then(Value::as_bool) == Some(true)
+        && report_amount(&facts, "month_peak_net") == Some(Decimal::ZERO)
+        && report_amount(&facts, "event_capital") == Some(run.basis);
+    if let Some(reason) = changed(&run, &report, unapplied_basis) {
         return Ok(Verdict::Abandon(run.cutover_id, reason));
     }
-    let stage = match classify(run.v1, observed, &existing, &rebuilt) {
+    let stage = match stage {
         Ok(stage) => stage,
         Err(reason) => return Ok(Verdict::Abandon(run.cutover_id, reason)),
     };
@@ -519,15 +526,28 @@ async fn revalidate(
     Ok(Verdict::Proceed(run, stage))
 }
 
-/// The revalidation's verdict on the report evaluated now: the run's month
-/// still current, every check passing, and the stored uid and quote total
-/// those the venue shows; `None` when all hold.
-pub(crate) fn changed(run: &StoredRun, report: &cutover_report::Report) -> Option<AbandonReason> {
+fn report_amount(facts: &cutover_report::DatabaseFacts, key: &str) -> Option<Decimal> {
+    facts.values.get(key)?.as_str()?.parse().ok()
+}
+
+/// Revalidate all report checks. Between a proved exact append and its apply,
+/// C9c can see the new event before the month's base changes. The caller
+/// still compares the complete generation, including the unchanged month
+/// row, before resuming that exact append.
+pub(crate) fn changed(
+    run: &StoredRun,
+    report: &cutover_report::Report,
+    unapplied_basis: bool,
+) -> Option<AbandonReason> {
     let decision = &report.decision;
     if decision.month != run.month {
         return Some(AbandonReason::MonthChanged);
     }
-    if !report.passed() {
+    if report
+        .checks
+        .iter()
+        .any(|(id, verdict)| !verdict.pass && !(*id == "c9c" && unapplied_basis))
+    {
         return Some(AbandonReason::CheckFailed);
     }
     if decision.uid.as_deref() != Some(run.uid.as_str())

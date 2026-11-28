@@ -172,23 +172,23 @@ fn revalidation_abandons_on_a_month_a_check_a_uid_or_a_quote() {
         quote_total: decision.quote_total.unwrap(),
         ..stored()
     };
-    assert_eq!(changed(&run, &report), None);
+    assert_eq!(changed(&run, &report, false), None);
     let moved = StoredRun {
         month: decision.month.checked_sub_months(chrono::Months::new(1)).unwrap(),
         ..run.clone()
     };
-    assert_eq!(changed(&moved, &report), Some(AbandonReason::MonthChanged));
+    assert_eq!(changed(&moved, &report, false), Some(AbandonReason::MonthChanged));
     let mut failing = db.clone();
     failing.checks.insert("c8".into(), false);
     let failed = cutover_report::evaluate(&failing, &venue, CLEAN, &symbol, Utc::now());
-    assert_eq!(changed(&run, &failed), Some(AbandonReason::CheckFailed));
+    assert_eq!(changed(&run, &failed, false), Some(AbandonReason::CheckFailed));
     let other_uid = StoredRun { uid: "7654321".into(), ..run.clone() };
-    assert_eq!(changed(&other_uid, &report), Some(AbandonReason::ReportChanged));
+    assert_eq!(changed(&other_uid, &report, false), Some(AbandonReason::ReportChanged));
     let other_quote = StoredRun {
         quote_total: run.quote_total + dec!(0.01),
         ..run.clone()
     };
-    assert_eq!(changed(&other_quote, &report), Some(AbandonReason::ReportChanged));
+    assert_eq!(changed(&other_quote, &report, false), Some(AbandonReason::ReportChanged));
 }
 
 #[test]

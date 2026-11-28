@@ -44,6 +44,13 @@ pub(super) struct Rig {
 
 impl Rig {
     pub(super) async fn new(pool: PgPool) -> Result<Self> {
+        Self::with_reset(pool, rust_decimal::Decimal::ZERO).await
+    }
+
+    pub(super) async fn with_reset(
+        pool: PgPool,
+        capital_base: rust_decimal::Decimal,
+    ) -> Result<Self> {
         let (tenant, old, epoch) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         sqlx::query(
             "INSERT INTO process_epochs (epoch_id, tenant_id, binary_version, clean_stop_at, marker_version)
@@ -65,14 +72,20 @@ impl Rig {
                  'month_boundary_reset', $2, now(), now(), gen_random_uuid()::TEXT",
         )
         .bind(tenant)
-        .bind(json!({"type": "month_boundary_reset", "capital_base": "0", "carried_positions_risk": "0"}))
+        .bind(json!({
+            "type": "month_boundary_reset",
+            "capital_base": capital_base.to_string(),
+            "carried_positions_risk": "0"
+        }))
         .execute(&pool)
         .await?;
-        sqlx::raw_sql(&format!(
+        sqlx::query(
             "INSERT INTO monthly_state (year, month, capital_base, monthly_budget_model, boundary_reset_at)
-             SELECT EXTRACT(YEAR FROM d), EXTRACT(MONTH FROM d), 0, '{NET}', now()
-             FROM date_trunc('month', now() AT TIME ZONE 'UTC') AS d"
-        ))
+             SELECT EXTRACT(YEAR FROM d), EXTRACT(MONTH FROM d), $1, $2, now()
+             FROM date_trunc('month', now() AT TIME ZONE 'UTC') AS d",
+        )
+        .bind(capital_base)
+        .bind(NET)
         .execute(&pool)
         .await?;
         let accounting = BalanceAccounting::for_daemon(

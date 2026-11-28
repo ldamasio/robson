@@ -32,7 +32,10 @@ struct Tx2Rig {
 
 impl Tx2Rig {
     async fn new(pool: PgPool) -> Result<Self> {
-        let rig = Rig::new(pool).await?;
+        Self::from_report(Rig::new(pool).await?).await
+    }
+
+    async fn from_report(rig: Rig) -> Result<Self> {
         sqlx::query(
             "INSERT INTO stream_state (stream_key, tenant_id, last_seq)
              SELECT 'system:month_boundary:' || to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM'), $1, 1",
@@ -244,6 +247,36 @@ async fn lost_append_ack_resume_reuses_the_event(pool: PgPool) -> Result<()> {
     ensure!(done.version == run.v1 + 2, "{done:?}");
     ensure!(t.recalibrations(run.command_id).await? == [event_id]);
     ensure!(t.rows(run.cutover_id).await? == (1, 1));
+    Ok(())
+}
+
+/// A reducing cutover's exact append can temporarily differ from the still
+/// unchanged monthly row. Resuming must apply that append once.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn resume_applies_an_exact_landed_recalibration_that_lowers_the_basis(
+    pool: PgPool,
+) -> Result<()> {
+    let mut rig = Rig::with_reset(pool, Decimal::from(3000)).await?;
+    rig.venue.account.as_mut().map_err(|error| anyhow!("{error}"))?.holdings[0]
+        .1
+        .free = Decimal::from(2100);
+    let t = Tx2Rig::from_report(rig).await?;
+    let run = t.run().await?;
+    ensure!(run.previous_basis == Decimal::from(3000) && run.basis == Decimal::from(2100));
+    let rebuilt = rebuild(t.rig.tenant(), &run)?;
+    let Appended::New(event_id) = tx2a(t.ctx(), &run, &rebuilt, &AtomicBool::new(false)).await?
+    else {
+        return Err(anyhow!("tx2a appended nothing"));
+    };
+    let report =
+        cutover_report::read_database(&t.rig.pool, t.rig.tenant(), SPOT, t.rig.epoch).await?;
+    ensure!(report.checks.get("c9c") == Some(&false));
+    ensure!(t.version().await? == run.v1);
+    let done = resume(t.ctx(), t.input(), Some(run.cutover_id)).await?;
+    ensure!(done.version == run.v1 + 2);
+    ensure!(t.recalibrations(run.command_id).await? == [event_id]);
+    ensure!(t.month().await?.0 == "2100.00000000");
     Ok(())
 }
 
