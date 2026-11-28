@@ -92,6 +92,8 @@ pub(crate) enum BindingError {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ModeReadError {
+    #[error("the mode read exceeded its two-second client deadline")]
+    Timeout,
     #[error("the mode read failed: {0}")]
     Database(#[from] sqlx::Error),
     #[error("the mode read binds no mode: {0}")]
@@ -173,15 +175,26 @@ pub(crate) async fn read(
     if !applies(kind) {
         return Ok(None);
     }
-    let mut tx = pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
-    sqlx::query(crate::balance_accounting::BOUNDS).execute(&mut *tx).await?;
-    let rows: Vec<(String, Option<String>, Uuid, Uuid, String, String)> = sqlx::query_as(MODE)
-        .bind(tenant)
-        .bind(venue)
-        .bind(scope)
-        .fetch_all(&mut *tx)
-        .await?;
-    tx.commit().await?;
+    let read = async {
+        let mut held = crate::ledger_connection::LedgerConnection::new(pool.acquire().await?);
+        let mut tx = held
+            .connection()
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        sqlx::query(crate::balance_accounting::BOUNDS).execute(&mut *tx).await?;
+        let rows: Vec<(String, Option<String>, Uuid, Uuid, String, String)> = sqlx::query_as(MODE)
+            .bind(tenant)
+            .bind(venue)
+            .bind(scope)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        held.finished = true;
+        Ok::<_, sqlx::Error>(rows)
+    };
+    let rows = tokio::time::timeout(std::time::Duration::from_secs(2), read)
+        .await
+        .map_err(|_| ModeReadError::Timeout)??;
     let facts = rows
         .into_iter()
         .map(|(kind, state, cutover_id, tenant_id, account_scope, uid)| {
