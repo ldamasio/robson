@@ -311,3 +311,9 @@ mod pg_tests;
 #[cfg(all(test, feature = "crash-points"))]
 #[path = "cutover_tx/rehearsal_pg_tests.rs"]
 mod rehearsal_pg_tests;
+
+// 8m-6: the same zero-basis run through the daemon's router and service, on
+// the loopback wire (its harness URL needs `crash-points`).
+#[cfg(all(test, feature = "crash-points"))]
+#[path = "cutover_tx/api_pg_tests.rs"]
+mod api_pg_tests;

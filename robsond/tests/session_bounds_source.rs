@@ -1002,8 +1002,11 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(outside("read_pre", "balance_reconciliation/"), none);
     let completion = "cutover_tx/tx2/completion.rs";
     let completion_writes = "cutover_completion_writes.rs";
+    // 8m-6's certificate service adapts its injected evidence to completion's
+    // observation port.
+    let certificate = "cutover_certificate.rs";
     let observation_users: BTreeSet<_> =
-        ["lib.rs", completion, completion_writes].map(String::from).into();
+        ["lib.rs", completion, completion_writes, certificate].map(String::from).into();
     assert_eq!(outside("cutover_observation", "cutover_observation"), observation_users);
     // 8m-6: the daemon's non-trading start reads and labels its mode (§6.9
     // step 1); nothing else names the module.
@@ -1202,23 +1205,39 @@ fn package5a_owners_stay_dormant_or_bounded() {
     .map(String::from)
     .into();
     assert_eq!(naming("venue_cutover"), runs);
+    // 8m-6: the certificate service is the one caller of the report, tx1,
+    // tx2, resume, abandonment and completion; it runs no statement of its
+    // own and is built nowhere in production: its endpoints take it as a
+    // router extension, which the daemon's cutover-mode composition adds with
+    // PS's reads. No production code implements its venue evidence or builds
+    // the report's venue facts.
     let report_users: BTreeSet<String> =
-        ["lib.rs", "cutover_tx.rs", tx2_rs].map(String::from).into();
+        ["lib.rs", "cutover_tx.rs", tx2_rs, certificate].map(String::from).into();
     assert_eq!(outside("cutover_report", "cutover_report"), report_users);
-    assert_eq!(outside("cutover_tx", "cutover_tx"), only("lib.rs"));
+    let tx_users: BTreeSet<String> = ["lib.rs", certificate].map(String::from).into();
+    assert_eq!(outside("cutover_tx", "cutover_tx"), tx_users);
     assert_eq!(
         naming("cutover_generation.sql"),
         ["cutover_tx.rs", completion].map(String::from).into()
     );
-    assert_eq!(outside("tx1(", "cutover_tx"), none);
-    assert_eq!(outside("continue_run(", "cutover_tx"), none);
-    assert_eq!(outside("tx2::", "cutover_tx"), none);
+    assert_eq!(outside("tx1(", "cutover_tx"), only(certificate));
+    assert_eq!(outside("continue_run(", "cutover_tx"), only(certificate));
+    assert_eq!(outside("tx2::", "cutover_tx"), only(certificate));
     assert_eq!(naming("exclude("), only(completion));
     assert_eq!(
         outside("write_completion(", "cutover_completion_writes"),
         names(&[completion, writes, boundary_completion])
     );
-    assert_eq!(outside("CompletionInput", "cutover_tx"), none);
+    assert_eq!(outside("CompletionInput", "cutover_tx"), only(certificate));
+    assert_eq!(outside("cutover_certificate", "cutover_certificate"), {
+        ["lib.rs", "api/cutover.rs"].map(String::from).into()
+    });
+    assert_eq!(outside("CutoverCertificate", "cutover_certificate"), only("api/cutover.rs"));
+    assert_eq!(naming("CutoverCertificate {"), only(certificate));
+    assert_eq!(naming("CutoverEvidence for"), none);
+    assert_eq!(naming("VenueFacts {"), only("cutover_report.rs"));
+    let service = squeeze(&source(certificate));
+    assert!(!service.contains("sqlx::query"), "the service sends no statement of its own");
     let tx1 = squeeze(&source("cutover_tx.rs"));
     assert!(tx1.contains("sqlx::query(BOUNDS)"), "{tx1}");
     assert_eq!(tx1.matches(".begin_with(").count(), 1, "{tx1}");

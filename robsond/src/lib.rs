@@ -121,6 +121,11 @@ mod cutover_completion_writes;
 #[cfg(feature = "postgres")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod cutover_mode;
+// ADR-0056 step 8m-6: the certificate service behind `/venue/cutover`; the
+// router mounts its routes, and the daemon composes it in cutover mode.
+#[cfg(feature = "postgres")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod cutover_certificate;
 #[cfg(feature = "postgres")]
 pub mod db_session;
 #[cfg(feature = "postgres")]

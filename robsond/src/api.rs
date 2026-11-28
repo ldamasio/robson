@@ -67,6 +67,8 @@ use crate::{
 
 #[cfg(feature = "postgres")]
 mod cash_reanchor;
+#[cfg(feature = "postgres")]
+mod cutover;
 
 // =============================================================================
 // API State
@@ -784,7 +786,9 @@ where
         .route("/recovery/disposition", post(recovery_disposition_handler::<E, S>))
         .route("/recovery/release", post(recovery_release_handler::<E, S>))
         .route("/recovery/pending", get(recovery_pending_handler::<E, S>))
-        .route("/venue/cash-reanchor", post(cash_reanchor::handler));
+        .route("/venue/cash-reanchor", post(cash_reanchor::handler))
+        .route("/venue/cutover", get(cutover::status_handler))
+        .route("/venue/cutover/certify", post(cutover::certify_handler));
     let authenticated = authenticated.layer(auth_layer).with_state(state);
 
     read_only.merge(authenticated).layer(build_cors_layer())

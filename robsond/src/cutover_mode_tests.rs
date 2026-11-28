@@ -232,7 +232,7 @@ fn the_route_matrix_admits_only_the_mode_s_allowlist() {
         (CutoverMode::PreActivation { cutover_id: run }, "pre_activation"),
         (CutoverMode::ReadOnly { cutover_id: run }, "read_only"),
     ];
-    for (verb, pattern, class, _) in ROUTES {
+    for (verb, pattern, class) in ROUTES {
         let (method, path) = (method(verb), concrete(pattern));
         assert_eq!(classify(&method, &path), Some(class), "{method} {path}");
         for (mode, error) in modes {
@@ -364,31 +364,28 @@ fn router_routes() -> Vec<(Verb, String)> {
     routes
 }
 
-/// The table is the router's routes plus exactly the two cutover routes
-/// 8m-6's API adds; a route added to the router without a class fails here.
+/// The table is exactly the router's routes, the two cutover routes
+/// mounted among them; a route added to the router without a class fails
+/// here.
 #[test]
 fn the_route_table_is_the_router_s() {
     let router = router_routes();
     let router_set: BTreeSet<_> =
         router.iter().cloned().map(|(verb, path)| (format!("{verb:?}"), path)).collect();
     assert_eq!(router_set.len(), router.len(), "a route mounted twice");
-    let table = |planned: bool| {
-        ROUTES
-            .iter()
-            .filter(move |route| route.3 == planned)
-            .map(|(verb, path, ..)| (format!("{verb:?}"), path.to_string()))
-            .collect::<BTreeSet<_>>()
-    };
-    assert_eq!(table(false), router_set);
-    assert_eq!(
-        table(true),
-        BTreeSet::from([
-            ("Get".to_string(), "/venue/cutover".to_string()),
-            ("Post".to_string(), "/venue/cutover/certify".to_string()),
-        ])
-    );
-    assert!(table(true).is_disjoint(&router_set), "a cutover route is mounted: unmark it");
-    assert_eq!(ROUTES.len(), router.len() + 2);
+    let table: BTreeSet<_> = ROUTES
+        .iter()
+        .map(|(verb, path, ..)| (format!("{verb:?}"), path.to_string()))
+        .collect();
+    assert_eq!(table, router_set);
+    for cutover in [
+        ("Get", "/venue/cutover"),
+        ("Post", "/venue/cutover/certify"),
+    ] {
+        let cutover = (cutover.0.to_string(), cutover.1.to_string());
+        assert!(router_set.contains(&cutover), "{cutover:?} is not mounted");
+    }
+    assert_eq!(ROUTES.len(), router.len());
 }
 
 // PostgreSQL: the real read over migrations 1 to 56.

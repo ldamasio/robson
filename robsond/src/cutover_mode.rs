@@ -328,44 +328,44 @@ pub(crate) enum Verb {
     Delete,
 }
 
-/// Every route of `api::create_router`, with its method, and the two
-/// cutover routes 8m-6's API adds (marked `true`). A test checks this table
-/// against the router's source.
-pub(crate) const ROUTES: [(Verb, &str, RouteClass, bool); 31] = {
+/// Every route of `api::create_router`, with its method, the two cutover
+/// routes included (`api/cutover.rs`). A test checks this table against the
+/// router's source.
+pub(crate) const ROUTES: [(Verb, &str, RouteClass); 31] = {
     use RouteClass::*;
     use Verb::*;
     [
-        (Get, "/healthz", Read, false),
-        (Get, "/readyz", Read, false),
-        (Get, "/health", Read, false),
-        (Get, "/status", Read, false),
-        (Get, "/positions", Read, false),
-        (Get, "/positions/:id", Read, false),
-        (Get, "/metrics", Read, false),
-        (Get, "/monthly-halt", Read, false),
-        (Get, "/events", Read, false),
-        (Get, "/events/history", Read, false),
-        (Post, "/positions", Closed, false),
-        (Post, "/entry/preview", Closed, false),
-        (Delete, "/positions/:id", Closed, false),
-        (Post, "/positions/:id/signal", Closed, false),
-        (Post, "/queries/:id/approve", Closed, false),
-        (Post, "/panic", Closed, false),
-        (Post, "/monthly-halt", Closed, false),
-        (Post, "/reconcile-close", Closed, false),
-        (Post, "/income/:exchange_income_id/ack", Closed, false),
-        (Post, "/funding/quote", Closed, false),
-        (Post, "/funding/execute", Closed, false),
-        (Post, "/funding/recover-spot-usdt-to-futures", Closed, false),
-        (Get, "/funding/:id", Read, false),
-        (Get, "/funding", Read, false),
-        (Post, "/capital/refresh", Closed, false),
-        (Post, "/recovery/disposition", Recovery, false),
-        (Post, "/recovery/release", Recovery, false),
-        (Get, "/recovery/pending", Read, false),
-        (Post, "/venue/cash-reanchor", ReanchorCash, false),
-        (Get, "/venue/cutover", Read, true),
-        (Post, "/venue/cutover/certify", Certify, true),
+        (Get, "/healthz", Read),
+        (Get, "/readyz", Read),
+        (Get, "/health", Read),
+        (Get, "/status", Read),
+        (Get, "/positions", Read),
+        (Get, "/positions/:id", Read),
+        (Get, "/metrics", Read),
+        (Get, "/monthly-halt", Read),
+        (Get, "/events", Read),
+        (Get, "/events/history", Read),
+        (Post, "/positions", Closed),
+        (Post, "/entry/preview", Closed),
+        (Delete, "/positions/:id", Closed),
+        (Post, "/positions/:id/signal", Closed),
+        (Post, "/queries/:id/approve", Closed),
+        (Post, "/panic", Closed),
+        (Post, "/monthly-halt", Closed),
+        (Post, "/reconcile-close", Closed),
+        (Post, "/income/:exchange_income_id/ack", Closed),
+        (Post, "/funding/quote", Closed),
+        (Post, "/funding/execute", Closed),
+        (Post, "/funding/recover-spot-usdt-to-futures", Closed),
+        (Get, "/funding/:id", Read),
+        (Get, "/funding", Read),
+        (Post, "/capital/refresh", Closed),
+        (Post, "/recovery/disposition", Recovery),
+        (Post, "/recovery/release", Recovery),
+        (Get, "/recovery/pending", Read),
+        (Post, "/venue/cash-reanchor", ReanchorCash),
+        (Get, "/venue/cutover", Read),
+        (Post, "/venue/cutover/certify", Certify),
     ]
 };
 
@@ -407,7 +407,7 @@ pub(crate) fn classify(method: &Method, path: &str) -> Option<RouteClass> {
     found
         .iter()
         .find(|(route_verb, ..)| *route_verb == verb)
-        .map(|(_, _, class, _)| *class)
+        .map(|(_, _, class)| *class)
 }
 
 /// Segment by segment: a `:name` segment fits one non-empty segment.
