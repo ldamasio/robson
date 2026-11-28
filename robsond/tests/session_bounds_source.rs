@@ -777,6 +777,9 @@ fn every_mention_of_a_session_bound_is_a_known_one() {
         // reached through.
         ("venue_budget/n5_claim/../sql/settings.sql", settings_sql()),
         ("venue_budget/source_audit/../sql/settings.sql", settings_sql()),
+        // Completion sets its reviewed 2 s / 5 s / 5 s bounds immediately
+        // after BEGIN, before the one exclusive certificate lock.
+        ("cutover_tx/tx2/completion.rs", each("set_config local")),
     ]
     .into_iter()
     .map(|(file, mentions)| (file.to_string(), mentions))
@@ -997,7 +1000,12 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(outside("balance_reconciliation", "balance_reconciliation/"), detector_users);
     assert_eq!(source("lib.rs").matches("mod balance_reconciliation;").count(), 1);
     assert_eq!(outside("read_pre", "balance_reconciliation/"), none);
-    assert_eq!(outside("cutover_observation", "cutover_observation"), only("lib.rs"));
+    let completion = "cutover_tx/tx2/completion.rs";
+    let completion_writes = "cutover_completion_writes.rs";
+    let observation_users: BTreeSet<_> =
+        ["lib.rs", completion, completion_writes].map(String::from).into();
+    assert_eq!(outside("cutover_observation", "cutover_observation"), observation_users);
+    assert_eq!(outside("cutover_mode", "cutover_mode"), only("lib.rs"));
     // 8l-1: S8-4's tables are migrations only; the production texts that
     // name any of them are 8l-2's read-only barrier statement, 8l-3a's
     // read-only cash statements, record_trades' one write, the
@@ -1048,7 +1056,14 @@ fn package5a_owners_stay_dormant_or_bounded() {
     let tx2_rs = "cutover_tx/tx2.rs";
     let expected: BTreeSet<String> = cash_sql
         .iter()
-        .chain([&barrier, &trades, &leg_facts_sql, &tx2_rs])
+        .chain([
+            &barrier,
+            &trades,
+            &leg_facts_sql,
+            &tx2_rs,
+            &completion,
+            &completion_writes,
+        ])
         .chain(&writer)
         .chain(&reanchor_sql)
         .map(|file| file.to_string())
@@ -1057,6 +1072,18 @@ fn package5a_owners_stay_dormant_or_bounded() {
     let tx2_tables: Vec<&str> =
         tables.into_iter().filter(|table| naming(table).contains(tx2_rs)).collect();
     assert_eq!(tx2_tables, ["cash_anchors"]);
+    let completion_tables = |owner: &str| {
+        tables
+            .into_iter()
+            .filter(|table| naming(table).contains(owner))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(completion_tables(completion), ["cash_anchors", "cash_discrepancies"]);
+    assert_eq!(completion_tables(completion_writes), [
+        "cash_anchors",
+        "cash_checkpoints",
+        "cash_discrepancies"
+    ]);
     for file in cash_sql.iter().chain([&barrier, &writer[0], &reanchor_sql[0], &leg_facts_sql]) {
         let text = source(file);
         assert!(["INSERT", "UPDATE", "DELETE"].iter().all(|w| !text.contains(w)), "{file}");
@@ -1110,19 +1137,32 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // (8m-6). tx2 is tx1's child module, declared there, and runs on the
     // ledger's bounds: the resume, tx2a, the apply (8m-4 PLAN-r2 split C),
     // tx2b and abandonment.
-    let cutover_tx = only("cutover_tx.rs");
     let tx2_rs = "cutover_tx/tx2.rs";
-    let runs: BTreeSet<String> =
-        ["cutover_report.sql", "cutover_tx.rs", tx2_rs].map(String::from).into();
+    let runs: BTreeSet<String> = [
+        "cutover_report.sql",
+        "cutover_tx.rs",
+        tx2_rs,
+        completion,
+        completion_writes,
+        "cutover_mode.rs",
+    ]
+    .map(String::from)
+    .into();
     assert_eq!(naming("venue_cutover"), runs);
     let report_users: BTreeSet<String> =
         ["lib.rs", "cutover_tx.rs", tx2_rs].map(String::from).into();
     assert_eq!(outside("cutover_report", "cutover_report"), report_users);
     assert_eq!(outside("cutover_tx", "cutover_tx"), only("lib.rs"));
-    assert_eq!(naming("cutover_generation.sql"), cutover_tx);
+    assert_eq!(
+        naming("cutover_generation.sql"),
+        ["cutover_tx.rs", completion].map(String::from).into()
+    );
     assert_eq!(outside("tx1(", "cutover_tx"), none);
     assert_eq!(outside("continue_run(", "cutover_tx"), none);
     assert_eq!(outside("tx2::", "cutover_tx"), none);
+    assert_eq!(naming("exclude("), only(completion));
+    assert_eq!(outside("write_completion(", "cutover_completion_writes"), only(completion));
+    assert_eq!(outside("CompletionInput", "cutover_tx"), none);
     let tx1 = squeeze(&source("cutover_tx.rs"));
     assert!(tx1.contains("sqlx::query(BOUNDS)"), "{tx1}");
     assert_eq!(tx1.matches(".begin_with(").count(), 1, "{tx1}");
