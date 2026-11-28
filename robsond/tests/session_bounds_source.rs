@@ -630,8 +630,8 @@ fn every_daemon_pool_and_connection_is_built_where_the_bounds_reach_it() {
         // and the pause restoration (300 ms lock, 1 s statement, 1 s idle at
         // startup).
         ("venue_budget/restore.rs", "", "existing_pause"),
-        // PS-2a's non-trading budget bootstrap (no production caller until
-        // PS-6 composes the non-trading start): one raw connection from the
+        // PS-2a's non-trading budget bootstrap (composed only by PS-6's
+        // non-trading start, which `main` does not build): one raw connection from the
         // pool's options with 300 ms lock, 1 s statement and 1 s idle at
         // startup, then sql/settings.sql checked; 5 s overall with the
         // restoration.
@@ -640,7 +640,7 @@ fn every_daemon_pool_and_connection_is_built_where_the_bounds_reach_it() {
         // daemon's startup limits before BEGIN and the transaction's bounds.
         ("cutover_tx/tx2.rs", "", "apply_tx"),
         // PS-2b's pause keeper write (spawned only by PS-3's non-trading
-        // TIME owner, itself without a production caller until PS-6): one
+        // TIME owner, built only by PS-6's non-trading start): one
         // raw connection at a time from the pool's options with 300 ms lock,
         // 1 s statement and 1 s idle at startup, sql/settings.sql checked,
         // 2 s per write; its lost-ACK confirmation opens one fresh one alike.
@@ -984,8 +984,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // 8l-3b's dormant cash writer takes 8k-2's qualified verdict and its
     // interval (`BaseVerdict`, `ObservationInterval`) as its input.
     // 8l-5a's dormant re-anchor runs O1 and O2 through 8k-3a's capture.
+    // 8m-5a's dormant cutover observer reuses only the receipt interval.
     let detector_users = BTreeSet::from(
         [
+            "cutover_observation.rs",
             "lib.rs",
             "venue_ledger_store/cash/writer.rs",
             "venue_ledger_store/cash/reanchor.rs",
@@ -995,6 +997,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(outside("balance_reconciliation", "balance_reconciliation/"), detector_users);
     assert_eq!(source("lib.rs").matches("mod balance_reconciliation;").count(), 1);
     assert_eq!(outside("read_pre", "balance_reconciliation/"), none);
+    assert_eq!(outside("cutover_observation", "cutover_observation"), only("lib.rs"));
     // 8l-1: S8-4's tables are migrations only; the production texts that
     // name any of them are 8l-2's read-only barrier statement, 8l-3a's
     // read-only cash statements, record_trades' one write, the
@@ -1246,45 +1249,6 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(outside("LEG_FACTS", reader), none);
 }
 
-/// PS-2a's non-trading budget bootstrap (its connection owner is allowed
-/// above), the budget it builds and PS-3's TIME owner on it have no
-/// production caller until PS-6 composes the non-trading start.
-#[test]
-fn ps2a_non_trading_budget_stays_dormant() {
-    let sources = production_sources();
-    // PS-3: the TIME owner's non-trading constructor takes the budget and its
-    // TIME handle; nothing else does, and nothing calls the constructor yet.
-    // PS-5b: the read owner holds the same budget; nothing constructs it yet.
-    let (clock, reads) = ("venue_clock_owner.rs", "venue_clock_owner/reads.rs");
-    for (needle, owners) in [
-        ("observe_non_trading", &[][..]),
-        ("bootstrap::non_trading(", &[]),
-        ("NonTradingBudget", &[clock, reads]),
-        (".time_owner()", &[clock]),
-        ("ClockOwner::non_trading(", &[]),
-        ("SpotReads::new(", &[]),
-    ] {
-        let outside: BTreeSet<&str> = sources
-            .iter()
-            .filter(|s| s.text.contains(needle) && !s.file.starts_with("venue_budget/"))
-            .map(|s| s.file.as_str())
-            .filter(|file| !owners.contains(file))
-            .collect();
-        assert!(outside.is_empty(), "{needle} reached from {outside:?}");
-    }
-    let owner = source("venue_clock_owner.rs");
-    assert_eq!(owner.matches(".time_owner()").count(), 1, "{owner}");
-    // Its one connection inherits the pool's bounds and tightens them at
-    // startup, before its first statement.
-    let observe = squeeze(&function(
-        &source("venue_budget/bootstrap.rs"),
-        "pub(crate) async fn observe_non_trading(",
-    ));
-    assert!(
-        observe.contains(
-            r#"letoptions=(*pool.connect_options()).clone().options([("lock_timeout","300ms"),("statement_timeout","1s"),("idle_in_transaction_session_timeout","1s"),]);"#
-        ),
-        "{observe}"
-    );
-    assert!(observe.contains("letmutconnection=options.connect().await"), "{observe}");
-}
+#[cfg(all(test, feature = "postgres"))]
+#[path = "session_bounds_ps6/ps6_spot_source_guards.rs"]
+mod ps6_guards;
