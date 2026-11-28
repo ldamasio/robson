@@ -258,7 +258,10 @@ mod composed {
         let tenant = Uuid::now_v7();
         let daemon = on_loopback(&listener, &pool, tenant);
         let journal = Arc::clone(&daemon.order_journal);
-        let prepared = daemon.prepare_start(&journal).await.unwrap();
+        let prepared = daemon
+            .prepare_start(&journal, &crate::stop::StopRequest::default())
+            .await
+            .unwrap();
         let (Some(marker), Some(clock), Some(reads)) =
             (prepared.marker, prepared.clock, prepared.reads)
         else {
@@ -385,7 +388,10 @@ mod composed {
             certificate(&pool, tenant, "operated", complete).await;
             let daemon = on_loopback(&listener, &pool, tenant);
             let journal = Arc::clone(&daemon.order_journal);
-            let prepared = daemon.prepare_start(&journal).await.unwrap();
+            let prepared = daemon
+                .prepare_start(&journal, &crate::stop::StopRequest::default())
+                .await
+                .unwrap();
             assert_eq!(journal.gate().read_only(), Some(reason), "{state}");
             let refused = journal.gate().mutation("POST /api/v3/order").err();
             assert_eq!(refused, Some(MutationRefused::ReadOnly(reason)), "{state}");
@@ -535,7 +541,10 @@ mod composed {
         let tenant = Uuid::now_v7();
         let daemon = on_loopback(&listener, &pool, tenant);
         let journal = Arc::clone(&daemon.order_journal);
-        let prepared = daemon.prepare_start(&journal).await.unwrap();
+        let prepared = daemon
+            .prepare_start(&journal, &crate::stop::StopRequest::default())
+            .await
+            .unwrap();
         let shutdown = tokio_util::sync::CancellationToken::new();
         let permit = journal.acquire(robson_exec::gate::OperationKind::Startup);
         let permit = permit.unwrap_or_else(|refusal| panic!("no startup permit: {refusal}"));

@@ -1205,10 +1205,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(naming("venue_cutover"), runs);
     // 8m-6: the certificate service is the one caller of the report, tx1,
     // tx2, resume, abandonment and completion; it runs no statement of its
-    // own and is built nowhere in production: its endpoints take it as a
-    // router extension, which the daemon's cutover-mode composition adds with
-    // PS's reads. No production code implements its venue evidence or builds
-    // the report's venue facts.
+    // own: its endpoints take it as a router extension, which only the
+    // daemon's cutover-mode composition adds, on the manager's own streams
+    // and PS's reads, and only with injected evidence. No production code
+    // implements that evidence or builds the report's venue facts (8m-7).
     let report_users: BTreeSet<String> =
         ["lib.rs", "cutover_tx.rs", tx2_rs, certificate].map(String::from).into();
     assert_eq!(outside("cutover_report", "cutover_report"), report_users);
@@ -1225,9 +1225,11 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(outside("write_completion(", "cutover_completion_writes"), only(completion));
     assert_eq!(outside("CompletionInput", "cutover_tx"), only(certificate));
     assert_eq!(outside("cutover_certificate", "cutover_certificate"), {
-        ["lib.rs", "api/cutover.rs"].map(String::from).into()
+        ["lib.rs", "api/cutover.rs", "daemon.rs"].map(String::from).into()
     });
-    assert_eq!(outside("CutoverCertificate", "cutover_certificate"), only("api/cutover.rs"));
+    assert_eq!(outside("CutoverCertificate", "cutover_certificate"), {
+        ["api/cutover.rs", "daemon.rs"].map(String::from).into()
+    });
     assert_eq!(naming("CutoverCertificate {"), only(certificate));
     assert_eq!(naming("CutoverEvidence for"), none);
     assert_eq!(naming("VenueFacts {"), only("cutover_report.rs"));

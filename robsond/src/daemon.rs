@@ -138,6 +138,11 @@ pub struct Daemon<E: Venue + 'static, S: Store + 'static> {
     /// `None` on every other daemon and outside that window.
     #[cfg(feature = "postgres")]
     spot_reads: tokio::sync::watch::Sender<Option<crate::venue_clock_owner::reads::SpotReads>>,
+    /// The cutover certificate's venue evidence on a cutover-mode start's
+    /// reads (8m-7, PLAN §6.1): injected only by a fixture; `None` keeps the
+    /// cutover API absent on every production daemon.
+    #[cfg(feature = "postgres")]
+    cutover_evidence: Option<CutoverEvidenceBuilder>,
     /// Bounds of the two-phase stop.
     stop_timings: StopTimings,
 }
@@ -278,7 +283,23 @@ struct PreparedStart {
     /// (PS-6); `None` on every other start.
     #[cfg(feature = "postgres")]
     reads: Option<crate::venue_clock_owner::reads::SpotReads>,
+    /// A cutover-mode start's certificate service (8m-7), only when evidence
+    /// was injected; `None` on every other start.
+    #[cfg(feature = "postgres")]
+    certificate: Option<Arc<crate::cutover_certificate::CutoverCertificate>>,
 }
+
+/// The cutover certificate's venue evidence, built on a cutover-mode start's
+/// budgeted reads and its epoch (8m-7). Only a fixture supplies one.
+#[cfg(feature = "postgres")]
+pub(crate) type CutoverEvidenceBuilder = Arc<
+    dyn Fn(
+            crate::venue_clock_owner::reads::SpotReads,
+            uuid::Uuid,
+        ) -> Arc<dyn crate::cutover_certificate::CutoverEvidence>
+        + Send
+        + Sync,
+>;
 
 /// Writes the clean-stop marker on this process's epoch.
 #[cfg(feature = "postgres")]
@@ -292,6 +313,30 @@ struct EpochMarker {
 impl StopMarker for EpochMarker {
     async fn mark_clean(&self) -> Result<(), String> {
         crate::process_epoch::mark_clean_stop(&self.pool, self.epoch).await
+    }
+}
+
+/// A cutover-mode epoch's marker: written only once the certificate's last
+/// worker ended (8m-7). The service refuses new runs once the stop is asked,
+/// under the lock its join takes, so none registers after the join. The
+/// stop's own deadline bounds the wait; a worker still running leaves the
+/// epoch unmarked.
+#[cfg(feature = "postgres")]
+struct CertificateMarker {
+    certificate: Arc<crate::cutover_certificate::CutoverCertificate>,
+    inner: EpochMarker,
+    deadline: Duration,
+}
+
+#[cfg(feature = "postgres")]
+#[async_trait::async_trait]
+impl StopMarker for CertificateMarker {
+    async fn mark_clean(&self) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + self.deadline;
+        if !self.certificate.join(deadline).await {
+            return Err("the cutover run's worker did not end".into());
+        }
+        self.inner.mark_clean().await
     }
 }
 
@@ -470,6 +515,8 @@ impl Daemon<StubExchange, MemoryStore> {
             spot_start: SpotStart::None,
             #[cfg(feature = "postgres")]
             spot_reads: tokio::sync::watch::channel(None).0,
+            #[cfg(feature = "postgres")]
+            cutover_evidence: None,
             stop_timings: StopTimings::default(),
         }
     }
@@ -553,6 +600,8 @@ impl Daemon<StubExchange, MemoryStore> {
             spot_start: SpotStart::None,
             #[cfg(feature = "postgres")]
             spot_reads: tokio::sync::watch::channel(None).0,
+            #[cfg(feature = "postgres")]
+            cutover_evidence: None,
             stop_timings: StopTimings::default(),
         })
     }
@@ -661,6 +710,8 @@ impl Daemon<StubExchange, MemoryStore> {
             spot_start: SpotStart::None,
             #[cfg(feature = "postgres")]
             spot_reads: tokio::sync::watch::channel(None).0,
+            #[cfg(feature = "postgres")]
+            cutover_evidence: None,
             stop_timings: StopTimings::default(),
         }
     }
@@ -743,6 +794,8 @@ impl<E: Venue + 'static> Daemon<E, MemoryStore> {
             spot_start: SpotStart::None,
             #[cfg(feature = "postgres")]
             spot_reads: tokio::sync::watch::channel(None).0,
+            #[cfg(feature = "postgres")]
+            cutover_evidence: None,
             stop_timings: StopTimings::default(),
         }
     }
@@ -985,6 +1038,8 @@ impl<E: Venue + 'static> Daemon<E, MemoryStore> {
             },
             #[cfg(feature = "postgres")]
             spot_reads: tokio::sync::watch::channel(None).0,
+            #[cfg(feature = "postgres")]
+            cutover_evidence: None,
             stop_timings: StopTimings::default(),
         }
     }
@@ -1014,6 +1069,16 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
         &self,
     ) -> tokio::sync::watch::Receiver<Option<crate::venue_clock_owner::reads::SpotReads>> {
         self.spot_reads.subscribe()
+    }
+
+    /// Serve the cutover certificate on a cutover-mode non-trading start, its
+    /// venue evidence built by `build` on that start's reads (8m-7). Only a
+    /// fixture calls this; without it the cutover API stays absent.
+    #[cfg(feature = "postgres")]
+    #[allow(dead_code, reason = "only fixture evidence enables the cutover API")]
+    pub(crate) fn with_cutover_evidence(mut self, build: CutoverEvidenceBuilder) -> Self {
+        self.cutover_evidence = Some(build);
+        self
     }
 
     /// Set where older unfinished funding sagas are recovered when the venue
@@ -1172,7 +1237,7 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
                 );
                 return Ok(());
             },
-            prepared = Box::pin(self.prepare_start(&journal)) => prepared?,
+            prepared = Box::pin(self.prepare_start(&journal, &stop)) => prepared?,
         };
 
         // The stop runs beside everything below from here on. It cancels the
@@ -1209,9 +1274,34 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
         // refuses every mutation and its client every unbudgeted request. Its
         // reads are published until the stop, which owns its TIME owner and
         // joins the reads' slots, has its result.
+        // 8m-7: a cutover-mode start given fixture evidence also serves its
+        // certificate on the API until the stop's Closing; its marker waits
+        // for the certificate's last worker.
         #[cfg(feature = "postgres")]
         if let Some(reads) = prepared_start.reads {
             self.spot_reads.send_replace(Some(reads));
+            if let Some(certificate) = prepared_start.certificate {
+                let asked = certificate.stop.clone();
+                let serving = self.start_api_server_until(shutdown.clone(), move |router| {
+                    router.layer(axum::Extension(certificate))
+                });
+                match unless_stopped(serving, &mut stopping).await {
+                    Ok(Ok(addr)) => info!(%addr, "Cutover API listening"),
+                    // Nothing serves: the stop alone ends the start.
+                    Ok(Err(error)) => {
+                        error!(%error, "Cutover API not served; stopping");
+                        asked.ask_by(tokio::time::Instant::now(), "cutover_api_unavailable");
+                    },
+                    Err(stopped) => {
+                        self.spot_reads.send_replace(None);
+                        let report = stopped.map_err(|error| {
+                            DaemonError::Config(format!("The stop task ended abnormally: {error}"))
+                        })?;
+                        let _ = tokio::time::timeout_at(report.deadline, self.shutdown()).await;
+                        return Ok(());
+                    },
+                }
+            }
             let stopped = stopping.await;
             self.spot_reads.send_replace(None);
             let report = stopped.map_err(|error| {
@@ -1273,7 +1363,11 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
     /// pool and refuses a schema without its tables, then this process's
     /// epoch, with a strict commit (ADR-0056 step 7). Only the stub starts
     /// without one. The marker a clean stop writes on it.
-    async fn prepare_start(&self, journal: &OrderJournal) -> DaemonResult<PreparedStart> {
+    async fn prepare_start(
+        &self,
+        journal: &OrderJournal,
+        stop: &StopRequest,
+    ) -> DaemonResult<PreparedStart> {
         #[cfg(feature = "postgres")]
         if self.exchange.id().as_str() == robson_exec::venue::VenueId::BINANCE_SPOT
             && matches!(self.spot_start, SpotStart::None)
@@ -1284,7 +1378,7 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
             .check_ready()
             .await
             .map_err(|error| DaemonError::Config(format!("Order journal not ready: {error}")))?;
-        self.start_epoch().await
+        self.start_epoch(stop).await
     }
 
     /// The startup phase, under the startup permit: capital, recovery from the
@@ -1406,7 +1500,7 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
         workers: &mut Vec<tokio::task::JoinHandle<()>>,
     ) -> DaemonResult<()> {
         // 4. Start API server
-        let api_addr = self.start_api_server_until(shutdown.clone()).await?;
+        let api_addr = self.start_api_server_until(shutdown.clone(), |router| router).await?;
         info!(%api_addr, "API server started");
 
         // 5. Spawn reconciliation worker (uses explicit missing_grace from config)
@@ -1587,11 +1681,16 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
     /// marker a clean stop writes on it. Without a database there is none, and
     /// only the stub may start.
     #[cfg(feature = "postgres")]
-    async fn start_epoch(&self) -> DaemonResult<PreparedStart> {
+    async fn start_epoch(&self, stop: &StopRequest) -> DaemonResult<PreparedStart> {
         let (Some(pool), Some(tenant_id)) = (&self.pg_pool, self.config.projection.tenant_id)
         else {
             refuse_an_epochless_venue(self.exchange.id())?;
-            return Ok(PreparedStart { marker: None, clock: None, reads: None });
+            return Ok(PreparedStart {
+                marker: None,
+                clock: None,
+                reads: None,
+                certificate: None,
+            });
         };
         let spot = self.exchange.id().as_str() == robson_exec::venue::VenueId::BINANCE_SPOT;
         let ordinary =
@@ -1623,10 +1722,10 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
             .await
             .event_streams()
             .set_epoch(start.epoch.epoch_id);
-        let marker: Box<dyn StopMarker> = Box::new(EpochMarker {
+        let epoch_marker = EpochMarker {
             pool: Arc::clone(pool),
             epoch: start.epoch,
-        });
+        };
         // PS-6: a non-trading start's owner and reads on the epoch just
         // committed, after 8m-6's mode labels its refusal. A refusal on the
         // way spawns nothing, sends nothing and leaves the epoch unmarked.
@@ -1642,13 +1741,47 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
             .await?;
             let label = mode.gate_reason().as_str();
             crate::metrics::REFUSED_MUTATIONS.with_label_values(&[label]);
+            // 8m-7: the certificate's context, checked before the owner
+            // spawns, so its refusal spawns nothing either.
+            let cutover = match &self.cutover_evidence {
+                Some(build) if mode.gate_reason() == robson_exec::gate::ReadOnlyReason::Cutover => {
+                    Some((build, self.certificate_context(tenant_id).await?))
+                },
+                _ => None,
+            };
             let (clock, reads) = non_trading_owner(pool, tenant_id, &start, client, clock).await?;
+            // Nothing below can fail: the service is built on the same
+            // streams, journal, gate and epoch the daemon runs on.
+            let (marker, certificate) = match cutover {
+                Some((build, (accounting, symbol, streams))) => {
+                    let certificate =
+                        Arc::new(crate::cutover_certificate::CutoverCertificate::new(
+                            (**pool).clone(),
+                            accounting,
+                            start.epoch.epoch_id,
+                            symbol,
+                            Arc::clone(&self.order_journal),
+                            streams,
+                            build(reads.clone(), start.epoch.epoch_id),
+                            stop.clone(),
+                        ));
+                    let marker = CertificateMarker {
+                        certificate: Arc::clone(&certificate),
+                        inner: epoch_marker,
+                        deadline: self.stop_timings.deadline,
+                    };
+                    (Box::new(marker) as Box<dyn StopMarker>, Some(certificate))
+                },
+                None => (Box::new(epoch_marker) as Box<dyn StopMarker>, None),
+            };
             return Ok(PreparedStart {
                 marker: Some(marker),
                 clock: Some(clock),
                 reads: Some(reads),
+                certificate,
             });
         }
+        let marker: Box<dyn StopMarker> = Box::new(epoch_marker);
         // I1's real component is exercised only from an isolated controlled
         // source. Production C2/2b/final audit is still unavailable: refuse
         // BEFORE constructing a TIME client/task or sending any request.
@@ -1661,12 +1794,13 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
             marker: Some(marker),
             clock: None,
             reads: None,
+            certificate: None,
         })
     }
 
     /// A build without PostgreSQL has no epochs: only the stub may start.
     #[cfg(not(feature = "postgres"))]
-    async fn start_epoch(&self) -> DaemonResult<PreparedStart> {
+    async fn start_epoch(&self, _stop: &StopRequest) -> DaemonResult<PreparedStart> {
         refuse_an_epochless_venue(self.exchange.id())?;
         Ok(PreparedStart { marker: None })
     }
@@ -1680,6 +1814,39 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
     ) -> Option<(Arc<sqlx::PgPool>, crate::balance_accounting::BalanceAccounting)> {
         let accounting = self.position_manager.read().await.balance_accounting()?;
         Some((Arc::clone(self.pg_pool.as_ref()?), accounting))
+    }
+
+    /// A cutover-mode start's certificate context (8m-7): this tenant's
+    /// accounting on this venue and the default scope, the one operated pair,
+    /// and the manager's own streams. Anything missing refuses the start.
+    #[cfg(feature = "postgres")]
+    async fn certificate_context(
+        &self,
+        tenant_id: uuid::Uuid,
+    ) -> DaemonResult<(
+        crate::balance_accounting::BalanceAccounting,
+        Symbol,
+        Arc<crate::event_streams::EventStreams>,
+    )> {
+        let refused = |reason: &str| {
+            DaemonError::Config(format!("Spot cutover certificate refused: {reason}"))
+        };
+        let (accounting, streams) = {
+            let manager = self.position_manager.read().await;
+            (manager.balance_accounting(), manager.shared_event_streams())
+        };
+        let accounting = accounting.ok_or_else(|| refused("no accounting context"))?;
+        if accounting.tenant_id != tenant_id
+            || accounting.venue.as_str() != self.exchange.id().as_str()
+            || accounting.account_scope != robson_exec::order_journal::DEFAULT_ACCOUNT_SCOPE
+        {
+            return Err(refused("accounting context out of scope"));
+        }
+        let [symbol] = self.config.market_data.symbols.as_slice() else {
+            return Err(refused("not exactly one configured symbol"));
+        };
+        let symbol = Symbol::from_pair(symbol).map_err(|_| refused("unparsable symbol"))?;
+        Ok((accounting, symbol, streams))
     }
 
     /// ADR-0056 step 8p-2: a balance account's boundary poll (8p PLAN-r3
@@ -2620,14 +2787,17 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
     /// Public to allow integration tests to start the server and get the
     /// address.
     pub async fn start_api_server(&self) -> DaemonResult<SocketAddr> {
-        self.start_api_server_until(tokio_util::sync::CancellationToken::new()).await
+        self.start_api_server_until(tokio_util::sync::CancellationToken::new(), |router| router)
+            .await
     }
 
-    /// Start the API server; it stops accepting when `shutdown` is cancelled
-    /// and lets the requests in flight finish.
+    /// Start the API server, its router passed through `extend`; it stops
+    /// accepting when `shutdown` is cancelled and lets the requests in flight
+    /// finish.
     async fn start_api_server_until(
         &self,
         shutdown: tokio_util::sync::CancellationToken,
+        extend: impl FnOnce(axum::Router) -> axum::Router,
     ) -> DaemonResult<SocketAddr> {
         let (circuit_breaker, prices) = {
             let pm = self.position_manager.read().await;
@@ -2694,7 +2864,7 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
             order_journal: Arc::clone(&self.order_journal),
         });
 
-        let router = create_router(state);
+        let router = extend(create_router(state));
         let addr = format!("{}:{}", self.config.api.host, self.config.api.port);
 
         let listener = TcpListener::bind(&addr)
@@ -3651,7 +3821,7 @@ mod tests {
                 use_testnet,
                 environment,
             ));
-            match daemon.start_epoch().await {
+            match daemon.start_epoch(&StopRequest::default()).await {
                 Ok(_) => assert!(starts, "{case}: {} started", daemon.exchange.id()),
                 Err(error) => {
                     assert!(!starts, "{case}: {error}");
