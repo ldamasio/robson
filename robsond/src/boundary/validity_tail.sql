@@ -1,6 +1,15 @@
 SELECT a.month AS activation_month, a.basis AS activation_basis,
        s.state AS snapshot_state, s.effective_basis, s.reset_basis,
-       s.reset_revision IS NOT NULL AND m.boundary_reset_at IS NOT NULL AS reset_landed,
+       s.reset_revision IS NOT NULL AND m.boundary_reset_at IS NOT NULL AND (
+           SELECT count(*) = 1 AND bool_and(CASE WHEN e.event_type = 'month_boundary_reset' THEN (
+               (e.payload->>'timestamp')::timestamptz = m.boundary_reset_at
+               AND (e.payload->>'capital_base')::numeric = s.reset_basis
+               AND (e.payload->>'carried_positions_risk')::numeric = s.reset_risk
+               AND (e.payload->>'year')::int = m.year AND (e.payload->>'month')::int = m.month
+           ) IS TRUE ELSE false END)
+           FROM public.event_log e
+           WHERE (e.tenant_id, e.stream_key, e.command_id) = ($1, $6, $5)
+       ) AS reset_landed,
        s.closed_by_correction_at IS NOT NULL AS correction_closed,
        s.anchor_id, s.anchor_as_of,
        coalesce((s.d_fills, s.d_flows, s.d_legs) = (d.fills, d.flows, d.legs), false) AS digest_matches,
