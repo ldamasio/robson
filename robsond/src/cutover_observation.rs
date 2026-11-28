@@ -297,6 +297,6 @@ fn rows<'a>(
     account.balances.iter().filter(move |row| row.asset == asset)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres"))]
 #[path = "cutover_observation_tests.rs"]
 mod tests;

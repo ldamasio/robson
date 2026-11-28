@@ -621,6 +621,15 @@ fn detector_reference_lines(path: &Path) -> &'static [&'static str] {
 /// budgeted read owner (no production caller until PS-6).
 fn read_reference_lines(path: &Path) -> &'static [&'static str] {
     match path.to_str() {
+        Some("robsond/src/cutover_observation.rs") => &[
+            "use robson_connectors::binance::spot::{",
+            "SpotAccount, SpotAccountBalance, SpotPreparedRead, SpotReadBody,",
+            "let ReadBody::Closed(SpotReadBody::Account(account)) = &receipt.body else {",
+            "if receipt.read != Read::Closed(SpotPreparedRead::Account) || receipt.status != 200 {",
+            "fn holdings(account: &SpotAccount, pair: &Symbol) -> Result<Decimal, ObservationRefusal> {",
+            "account: &'a SpotAccount,",
+            ") -> impl Iterator<Item = &'a SpotAccountBalance> {",
+        ],
         Some("robson-connectors/src/binance_rest.rs") => &["pub(crate) fn bind_spot_read("],
         // PS-5b: the read owner, its exact lines.
         Some("robsond/src/venue_clock_owner/reads.rs") => &[
@@ -975,6 +984,13 @@ fn nothing_outside_the_spot_module_names_it() {
             "daemon_non_trading_pg_tests.rs",
             "daemon.rs",
             "mod non_trading_pg_tests",
+            "#![cfg(all(test, feature = \"postgres\"))]\n",
+        ),
+        (
+            daemon_dir.as_path(),
+            "cutover_observation_tests.rs",
+            "cutover_observation.rs",
+            "mod tests",
             "#![cfg(all(test, feature = \"postgres\"))]\n",
         ),
         (
@@ -1398,6 +1414,18 @@ fn the_read_transport_allowance_rejects_changed_send_or_client() {
 /// PS-4: outside this module only the signer's definition may name the read
 /// transport. The same line elsewhere or twice, or a preparation, type or
 /// call by any other line, is found.
+#[test]
+fn cutover_account_receipt_allowance_is_local_to_its_observer() {
+    let owner = Path::new("robsond/src/cutover_observation.rs");
+    let other = Path::new("robsond/src/daemon.rs");
+    let names = spot_type_names();
+    let exact = read_reference_lines(owner).join("\n");
+    assert!(outside_spot_violations(owner, &exact, &names).is_empty());
+    assert!(!outside_spot_violations(other, &exact, &names).is_empty());
+    let widened = format!("{exact}\nuse robson_connectors::binance::spot::SpotRestReader;");
+    assert!(!outside_spot_violations(owner, &widened, &names).is_empty());
+}
+
 #[test]
 fn the_read_allowance_admits_only_its_named_owner() {
     let names = spot_type_names();

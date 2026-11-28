@@ -1,3 +1,4 @@
+#![cfg(all(test, feature = "postgres"))]
 //! 8m-5a's O1 and O2 over synthetic receipts (no database, no venue): one
 //! fixture domain whose wall is its tick plus a constant, so brackets agree
 //! unless a test steps them. The owner's own receipt is exercised in
