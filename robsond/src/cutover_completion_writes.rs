@@ -1,10 +1,10 @@
 //! The cutover certificate's completion writes (ADR-0056 step 8m-5b; 8m
 //! PLAN-r4 §6.4 steps 6a and 6b), on the completion transaction its caller
 //! owns. The caller has already set the bounds, taken the certificate key
-//! exclusive, bumped from v₁ + 2 conditionally, re-read G1–G7 and the run's
-//! rows unchanged, and checked the gate synchronously; nothing here takes a
-//! key or a connection, begins, commits or awaits anything but its two
-//! statements:
+//! exclusive (its proof lent as the [`Participating`] each writer takes),
+//! bumped from v₁ + 2 conditionally, re-read G1–G7 and the run's rows
+//! unchanged, and checked the gate synchronously; nothing here takes a key or
+//! a connection, begins, commits or awaits anything but its two statements:
 //! - (a) one statement of chained data-modifying CTEs: the run `complete` with
 //!   the audited O1 and O2; the cutover anchor's `as_of`, observation (O2's)
 //!   and hull [O1's cut, O2's end]; the activation basis `certified` at the
@@ -17,9 +17,11 @@
 //!   tenant and venue. It bumps no version (v16:1980).
 //!
 //! On any error or count mismatch the caller must not commit: dropping or
-//! rolling back the transaction leaves nothing written. Inert: no production
-//! caller before 8m-5's completion transaction.
+//! rolling back the transaction leaves nothing written. Inert: its one caller
+//! is the completion transaction (`cutover_tx/tx2/completion.rs`), which
+//! nothing in production calls before 8m-6.
 use chrono::{DateTime, Utc};
+use robson_eventlog::certificate::Participating;
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
@@ -163,23 +165,22 @@ pub(crate) enum CompletionWriteError {
     },
 }
 
-/// Steps 6a and 6b on the caller's completion transaction, for `scope`'s run
-/// from the qualified `observations`. Exactly two statements; any `Err`
-/// means the caller must roll back.
-#[cfg_attr(
-    test,
-    allow(dead_code, reason = "8m-5's completion transaction calls it")
-)]
+/// Steps 6a and 6b on the caller's completion transaction, which holds the
+/// certificate key (`key`), for `scope`'s run from the qualified
+/// `observations`. Exactly two statements; any `Err` means the caller must
+/// roll back.
 pub(crate) async fn write_completion(
     tx: &mut Transaction<'_, Postgres>,
+    key: &Participating,
     scope: &Scope<'_>,
     observations: &Observations,
 ) -> Result<(), CompletionWriteError> {
-    write(tx, scope, &Stamp::of(observations)).await
+    write(tx, key, scope, &Stamp::of(observations)).await
 }
 
 async fn write(
     tx: &mut Transaction<'_, Postgres>,
+    _key: &Participating,
     scope: &Scope<'_>,
     stamp: &Stamp,
 ) -> Result<(), CompletionWriteError> {

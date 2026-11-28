@@ -63,6 +63,9 @@ crash_points! {
     // tx2b, the cutover anchor and the pending activation basis, is
     // committed; O1, O2 and completion have not run (8m-4).
     CUTOVER_AFTER_TX2 = "cutover_after_tx2";
+    // Completion is committed: the run complete, its activation basis
+    // certified; the clean stop has not run (8m-5b).
+    CUTOVER_AFTER_COMPLETE = "cutover_after_complete";
 }
 
 /// Crash point to arm.

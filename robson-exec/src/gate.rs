@@ -547,6 +547,19 @@ pub struct InvalidityMarks {
     pub pending: PendingEvidence,
 }
 
+/// Why the cutover completion's gate check refused (ADR-0056 step 8m-5b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertificateGateRefusal {
+    /// The generation is not the one completion read with.
+    Moved,
+    /// The journal's latch is set.
+    Latched,
+    /// An incident is open in this process's memory.
+    Incident,
+    /// Venue evidence is registered and unacknowledged.
+    Pending,
+}
+
 impl GateState {
     fn new(latch: Arc<AtomicBool>) -> Self {
         Self {
@@ -817,6 +830,29 @@ impl OperationGate {
     /// and every occurrence since, until a release covers them.
     pub fn open_incidents(&self) -> Vec<Incident> {
         self.lock().incidents.values().map(|open| open.incident.clone()).collect()
+    }
+
+    /// The cutover completion's gate check (ADR-0056 step 8m-5b; 8m PLAN-r4
+    /// §6.4 step 5), in one critical section of the gate mutex, so no
+    /// occurrence lands between its parts: the generation still `generation`
+    /// (the one completion's fresh read compared), the latch clear, no open
+    /// incident and no pending evidence. Synchronous: its caller holds its
+    /// database rows and awaits nothing while it runs.
+    pub fn certificate_unmoved(&self, generation: i64) -> Result<(), CertificateGateRefusal> {
+        let state = self.lock();
+        if state.generation() != generation {
+            return Err(CertificateGateRefusal::Moved);
+        }
+        if self.latch.load(Ordering::SeqCst) {
+            return Err(CertificateGateRefusal::Latched);
+        }
+        if !state.incidents.is_empty() {
+            return Err(CertificateGateRefusal::Incident);
+        }
+        if state.pending_evidence().blocks_publication() {
+            return Err(CertificateGateRefusal::Pending);
+        }
+        Ok(())
     }
 
     /// The epoch this start recorded, if it recorded one.
@@ -1301,6 +1337,31 @@ mod tests {
             generation: 1,
             pending: PendingEvidence::Unbound
         });
+    }
+
+    /// The cutover completion's check (8m-5b): clean at the captured
+    /// generation; a moved generation, an open incident (nonlatching, so the
+    /// latch alone does not explain it) and a set latch each refuse.
+    #[test]
+    fn the_certificate_check_refuses_any_moved_part() {
+        let latch = Arc::new(AtomicBool::new(false));
+        let gate = OperationGate::new(Arc::clone(&latch));
+        let captured = gate.generation();
+        assert_eq!(gate.certificate_unmoved(captured), Ok(()));
+        assert_eq!(gate.certificate_unmoved(captured + 1), Err(CertificateGateRefusal::Moved));
+        gate.record(IncidentReason::UncertainOutcome);
+        assert_eq!(gate.certificate_unmoved(captured), Err(CertificateGateRefusal::Moved));
+        assert_eq!(
+            gate.certificate_unmoved(gate.generation()),
+            Err(CertificateGateRefusal::Incident)
+        );
+        let clean = OperationGate::new(Arc::clone(&latch));
+        latch.store(true, Ordering::SeqCst);
+        assert_eq!(
+            clean.certificate_unmoved(clean.generation()),
+            Err(CertificateGateRefusal::Latched)
+        );
+        assert_eq!(clean.pending_evidence(), PendingEvidence::Unbound);
     }
 
     /// PS-1's refusal: counts what a read-only gate reports.
