@@ -1101,8 +1101,13 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(naming("INSERT INTO accounting_invalidations"), only(trades));
     // 8l-3a: E(t) and the cash predicates run on their caller's connection
     // and have no production caller yet (8l-3b, 8l-8, 8p, 8n).
-    let boundary_readers: BTreeSet<String> =
-        ["boundary/context.rs", "boundary/validity.rs"].map(String::from).into();
+    let boundary_readers: BTreeSet<String> = [
+        "boundary/context.rs",
+        "boundary/validity.rs",
+        "boundary/first_reset.rs",
+    ]
+    .map(String::from)
+    .into();
     assert_eq!(outside("read_cash_state", "venue_ledger_store/cash"), boundary_readers);
     assert_eq!(outside("CASH_STATE", "venue_ledger_store/cash"), none);
     // 8l-3b: the cash writer is declared; 8k-3c's dormant route is its one
@@ -1126,7 +1131,21 @@ fn package5a_owners_stay_dormant_or_bounded() {
     let writes = "boundary/completion_writes.rs";
     let boundary_completion = "boundary/completion.rs";
     let validity = "boundary/validity_head.sql";
-    assert_eq!(naming("boundary_snapshots"), names(&["boundary.rs", context, writes, validity]));
+    let first_reset = "boundary/first_reset.rs";
+    let reset_guard = "boundary/first_reset_guard.sql";
+    let reset_view = "boundary/first_reset_view.sql";
+    assert_eq!(
+        naming("boundary_snapshots"),
+        names(&[
+            "boundary.rs",
+            context,
+            writes,
+            validity,
+            first_reset,
+            reset_guard,
+            reset_view
+        ])
+    );
     assert_eq!(
         naming("activation_bases"),
         names(&[
@@ -1138,7 +1157,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
             completion_writes
         ])
     );
-    assert_eq!(naming("boundary_snapshot_revisions"), names(&[context, writes, validity]));
+    assert_eq!(
+        naming("boundary_snapshot_revisions"),
+        names(&[context, writes, validity, reset_guard, reset_view])
+    );
     assert_eq!(naming("boundary_carried_legs"), only(writes));
     assert_eq!(naming("boundary_reopenings"), none);
     assert_eq!(
@@ -1153,7 +1175,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert!(["INSERT INTO", "UPDATE public.", "DELETE FROM"]
         .iter()
         .all(|x| !context_sql.contains(x)));
-    assert_eq!(naming("digest.sql"), names(&["boundary/validity.rs", boundary_completion]));
+    assert_eq!(
+        naming("digest.sql"),
+        names(&["boundary/validity.rs", boundary_completion, first_reset])
+    );
     assert_eq!(outside("boundary::completion", "boundary/"), none);
     let boundary = squeeze(&source("boundary.rs"));
     assert!(boundary.contains("sqlx::query(BOUNDS)"), "{boundary}");
@@ -1280,6 +1305,9 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // owned-connection entry, on a connection it holds as a LedgerConnection,
     // so a late or failed apply retires it raw.
     assert_eq!(naming("apply_month_boundary_reset_on("), only("boundary.rs"));
+    assert_eq!(naming("apply_first_boundary_reset_on("), only(first_reset));
+    assert_eq!(outside("boundary::first_reset", "boundary/"), none);
+    assert!(source(reset_guard).contains("FOR UPDATE OF s"));
     let zero_reset = squeeze(&function(&source("boundary.rs"), "async fn zero_reset("));
     assert!(
         zero_reset.contains(

@@ -2,7 +2,7 @@
 //! owner, fake HTTP venue, base zero and no venue mutation.
 
 use anyhow::{anyhow, ensure, Result};
-use chrono::{DateTime, Months, Utc};
+use chrono::{Months, Utc};
 use robson_exec::{
     gate::{EpochView, MutationRefused, ReadOnlyReason},
     order_journal::OrderJournal,
@@ -20,7 +20,6 @@ use crate::{
     event_streams::EventStreams,
     process_epoch::{Epoch, EpochStart, Predecessor},
     venue_clock_owner::reads::CutoverWire,
-    venue_ledger_store::cash::{read_cash_state, CashQuery},
 };
 
 #[sqlx::test(migrations = "../migrations")]
@@ -200,49 +199,15 @@ async fn no_capital_cutover_core_rehearsal(pool: PgPool) -> Result<()> {
         new_gate.gate().mutation("rehearsal")
             == Err(MutationRefused::ReadOnly(ReadOnlyReason::PreActivation))
     );
-    restarted_wire.verify_and_stop(1).await;
-
-    let now = Utc::now();
-    ensure!(
-        crate::boundary::write_pending(&rig.pool, &rig.accounting, now)
-            .await
-            .map_err(|e| anyhow!("{e}"))?
-            == 0
-    );
-    let after_boundary =
-        now.checked_add_months(Months::new(1)).ok_or_else(|| anyhow!("next month"))?;
-    ensure!(
-        crate::boundary::write_pending(&rig.pool, &rig.accounting, after_boundary)
-            .await
-            .map_err(|e| anyhow!("{e}"))?
-            == 1
-    );
-    let (state, revision, cut): (String, i32, DateTime<Utc>) = sqlx::query_as(
-        "SELECT state, revision, as_of FROM public.boundary_snapshots WHERE tenant_id = $1 AND venue_id = $2",
+    rehearse_first_boundary(
+        &rig,
+        &streams,
+        &new_gate,
+        restarted_wire,
+        account.sample_id,
+        expected.quote_total,
     )
-    .bind(tenant)
-    .bind(venue)
-    .fetch_one(&rig.pool)
-    .await?;
-    ensure!((state.as_str(), revision) == ("pending", 0), "{state:?}, {revision}");
-    // At the first following boundary, E(B) reads the certified anchor's
-    // quote using the real cash reader. The boundary is still pending:
-    // no snapshot completion, reset, engine update or admission is performed.
-    let mut connection = rig.pool.acquire().await?;
-    let cash = read_cash_state(&mut connection, &CashQuery {
-        tenant_id: tenant,
-        venue: &rig.accounting.venue,
-        t: cut,
-        now: after_boundary,
-        assets: &[],
-    })
-    .await?;
-    ensure!(
-        cash.expected.value == Some(run.quote_total) && !cash.expected.impaired,
-        "{cash:?}"
-    );
-    ensure!(!cash.missing_before_t);
-    Ok(())
+    .await
 }
 
 /// The certificate's real anchor, followed across a fixture month boundary.

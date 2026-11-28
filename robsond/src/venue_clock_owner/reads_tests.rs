@@ -753,7 +753,10 @@ impl CutoverWire {
         ]) {
             assert_eq!((request.path.as_str(), request.signature), (path, signature));
         }
-        assert!(requests[2].query.split('&').any(|field| field == format!("startTime={start_ms}")));
+        assert!(requests[2]
+            .query
+            .split('&')
+            .any(|field| field == format!("startTime={start_ms}")));
         assert_eq!(self.venue.unserved_total(), 0);
         self.venue.shutdown().await.unwrap();
     }
