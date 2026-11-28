@@ -335,40 +335,48 @@ async fn a_stale_o2_abandons_before_the_transaction(pool: PgPool) -> Result<()> 
 async fn completion_waits_for_a_shared_writer_and_abandons_on_what_it_wrote(
     pool: PgPool,
 ) -> Result<()> {
-    for bump in [false, true] {
-        let t = Ready::new(pool.clone()).await?;
-        let observations = t.observations().await?;
-        let mut writer = t.rig.pool.begin().await?;
-        if bump {
-            t.rig.accounting.advance(&mut writer).await?;
-        } else {
-            sqlx::query(PARTICIPATE).execute(&mut *writer).await?;
-            t.event(&mut writer, "system:test_input").await?;
-        }
-        let completing = enter(t.on(&t.rig.pool), t.input(), &t.run, &observations, &Holds(true));
-        let releasing = async {
-            until_waiting(&t.rig.pool, "advisory").await?;
-            writer.commit().await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        let (completed, released) = tokio::join!(completing, releasing);
-        released?;
-        let reason = if bump {
-            AbandonReason::VersionMismatch
-        } else {
-            AbandonReason::GenerationChanged
-        };
-        ensure!(
-            matches!(&completed, Err(CompletionRefusal::Run(Tx2Refusal::Abandoned(r))) if *r == reason),
-            "{completed:?}"
-        );
-        let rows = t.rows().await?;
-        ensure!(
-            rows == ("abandoned".into(), Some(reason.as_str().into()), "pending".into(), false)
-        );
-        let expected = t.run.v1 + 2 + i64::from(bump);
-        ensure!(t.version().await? == expected, "completion's bump survived");
+    assert_shared_writer_refusal(pool, false).await
+}
+
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn completion_waits_for_a_shared_writer_and_refuses_a_moved_version(
+    pool: PgPool,
+) -> Result<()> {
+    assert_shared_writer_refusal(pool, true).await
+}
+
+async fn assert_shared_writer_refusal(pool: PgPool, bump: bool) -> Result<()> {
+    let t = Ready::new(pool).await?;
+    let observations = t.observations().await?;
+    let mut writer = t.rig.pool.begin().await?;
+    if bump {
+        t.rig.accounting.advance(&mut writer).await?;
+    } else {
+        sqlx::query(PARTICIPATE).execute(&mut *writer).await?;
+        t.event(&mut writer, "system:test_input").await?;
     }
+    let completing = enter(t.on(&t.rig.pool), t.input(), &t.run, &observations, &Holds(true));
+    let releasing = async {
+        until_waiting(&t.rig.pool, "advisory").await?;
+        writer.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (completed, released) = tokio::join!(completing, releasing);
+    released?;
+    let reason = if bump {
+        AbandonReason::VersionMismatch
+    } else {
+        AbandonReason::GenerationChanged
+    };
+    ensure!(
+        matches!(&completed, Err(CompletionRefusal::Run(Tx2Refusal::Abandoned(r))) if *r == reason),
+        "{completed:?}"
+    );
+    let rows = t.rows().await?;
+    ensure!(rows == ("abandoned".into(), Some(reason.as_str().into()), "pending".into(), false));
+    let expected = t.run.v1 + 2 + i64::from(bump);
+    ensure!(t.version().await? == expected, "completion's bump survived");
     Ok(())
 }
 
