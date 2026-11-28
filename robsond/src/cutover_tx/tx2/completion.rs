@@ -525,3 +525,6 @@ mod tests;
 #[cfg(all(test, feature = "postgres"))]
 #[path = "completion_pg_tests.rs"]
 mod pg_tests;
+
+#[cfg(all(test, feature = "crash-points"))]
+pub(in crate::cutover_tx) use pg_tests::complete_at_armed_crash_point;

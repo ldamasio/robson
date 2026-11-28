@@ -307,6 +307,21 @@ async fn completion_lands_at_v1_plus_3_and_reads_complete(pool: PgPool) -> Resul
     Ok(())
 }
 
+#[cfg(feature = "crash-points")]
+pub(in crate::cutover_tx) async fn complete_at_armed_crash_point(
+    rig: Rig,
+    streams: EventStreams,
+    journal: OrderJournal,
+) -> Result<()> {
+    let run = read_pending(&rig.pool, rig.tenant(), SPOT)
+        .await?
+        .context("pending for completion")?;
+    let t = Ready { rig, streams, journal, run };
+    let observations = t.observations().await?;
+    let result = enter(t.on(&t.rig.pool), t.input(), &t.run, &observations, &Holds(true)).await;
+    anyhow::bail!("the completion child must die before its clean stop: {result:?}")
+}
+
 /// O2's receipt no longer holding immediately before the transaction
 /// abandons `clock_invalid` with nothing else written.
 #[sqlx::test(migrations = "../migrations")]
