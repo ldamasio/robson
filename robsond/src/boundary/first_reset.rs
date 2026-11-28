@@ -38,7 +38,7 @@ use robson_eventlog::{
     append::append_event_tx, certificate::Participating, ActorType, EventEnvelope, EventLogError,
 };
 use robson_exec::order_journal::OrderJournal;
-use robson_projector::apply::apply_first_boundary_reset_on;
+use robson_projector::{apply::apply_first_boundary_reset_on, error::ProjectionError};
 use rust_decimal::Decimal;
 use sqlx::{postgres::PgRow, PgPool, Postgres, Row as _, Transaction};
 use tracing::Instrument as _;
@@ -52,6 +52,7 @@ use crate::{
     operation_observation::{job, Job},
     venue_ledger_store::{
         cash::{read_cash_state, CashQuery, CashState},
+        definite_commit_rejection,
         settlement::CommissionAssets,
     },
 };
@@ -398,7 +399,7 @@ pub(crate) async fn first_reset(
             (append(pool, accounting, &reset).await?, Outcome::Appended)
         },
     };
-    apply(pool, accounting, streams, journal, &stream, command, event_id).await?;
+    apply(pool, accounting, streams, journal, month, &stream, command, event_id).await?;
     if outcome == Outcome::Healed {
         // Durable evidence is the pointer and monthly_state; this logs which
         // stored event the heal replayed.
@@ -553,11 +554,13 @@ async fn guarded_append(
 /// client deadline: only the month's reset under its command id, only onto a
 /// month no reset landed in. A failed apply suspends the stream and records
 /// it; a refused one (another writer's reset landed first) writes nothing.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply(
     pool: &PgPool,
     accounting: &BalanceAccounting,
     streams: &EventStreams,
     journal: &OrderJournal,
+    month: NaiveDate,
     stream: &str,
     command: Uuid,
     event_id: Uuid,
@@ -585,6 +588,19 @@ pub(crate) async fn apply(
         Ok(applied) => Ok(applied?),
         Err(error) => {
             let message = format!("applying the month's first reset {event_id}: {error}");
+            if apply_may_have_committed(error.as_ref()) {
+                // The first connection is retired. Only a fresh read binding
+                // the same event to its projection resolves the uncertainty.
+                let durable = view(pool, accounting, month, stream, command).await;
+                if let Ok(Some(row)) = durable {
+                    if row.bound_ids.as_deref() == Some(&[event_id])
+                        && matches!(classify(Some(&row)), Ok(Step::Reflected))
+                    {
+                        return Ok(());
+                    }
+                }
+                return Err(message.into());
+            }
             if let Some(suspension) = streams.suspend(stream, failed_seq, &message) {
                 // The journal's retry loop writes it, uncounted, as 8p-2's.
                 io(7).in_scope(|| {});
@@ -593,6 +609,18 @@ pub(crate) async fn apply(
             Err(message.into())
         },
     }
+}
+
+fn apply_may_have_committed(error: &(dyn std::error::Error + 'static)) -> bool {
+    if error.is::<tokio::time::error::Elapsed>() {
+        return true;
+    }
+    let Some(ProjectionError::FirstBoundaryCommit(error)) = error.downcast_ref() else {
+        return false;
+    };
+    !matches!(error, sqlx::Error::Database(database)
+        if database.try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+            .is_some_and(|pg| definite_commit_rejection(pg.severity(), pg.code())))
 }
 
 #[cfg(test)]

@@ -603,6 +603,43 @@ async fn a_lost_append_commit_answer_is_healed_by_the_next_poll(pool: PgPool) ->
     Ok(())
 }
 
+/// The first reset was applied, but the projector's COMMIT answer was lost.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_lost_apply_commit_answer_never_suspends_the_exact_landed_reset(
+    pool: PgPool,
+) -> Result<()> {
+    let rig = Rig::new(&pool).await?;
+    rig.complete(&pool, (0, 0, 0)).await?;
+    rig.append_alone(&pool).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    for sql in SLOW_COMMIT {
+        sqlx::query(&sql.replace("ON boundary_snapshots", "ON monthly_state"))
+            .execute(&pool)
+            .await?;
+    }
+    let (proxy, proxied) = through_proxy(&pool).await?;
+    let (streams, journal) = (EventStreams::default(), OrderJournal::unpersisted());
+    let commits = proxy.stats().commits;
+    let lose_answers = async {
+        while proxy.stats().commits == commits {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        proxy.set_mode(ProxyMode::Blackhole);
+    };
+    let reset = rig.first(&proxied, &streams, &journal, now());
+    let ((), result) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(lose_answers, reset)
+    })
+    .await?;
+    let _ = result;
+    ensure!(!streams.is_suspended(JANUARY_STREAM));
+    proxy.set_mode(ProxyMode::Pass);
+    ensure!(month_row(&pool).await? == ours(), "COMMIT landed");
+    ensure!(rig.first(&pool, &streams, &journal, now()).await.unwrap() == Outcome::Reflected);
+    ensure!(rig.events(&pool).await? == [(dec!(1805), dec!(0), Some(command()))]);
+    Ok(())
+}
+
 /// R2 before the append: another writer's January reset refuses the poll
 /// and, in the append's own transaction, the guard; nothing is appended,
 /// recorded, bumped or overwritten.
@@ -639,7 +676,16 @@ async fn a_foreign_reset_after_the_append_is_never_replayed_over(pool: PgPool) -
     let refused = rig.first(&pool, &streams, &journal, now()).await.unwrap_err();
     ensure!(matches!(refusal(&refused), Refusal::Foreign), "{refused}");
     let accounting = &rig.accounting;
-    let raced = apply(&pool, accounting, &streams, &journal, JANUARY_STREAM, command(), event_id);
+    let raced = apply(
+        &pool,
+        accounting,
+        &streams,
+        &journal,
+        january(),
+        JANUARY_STREAM,
+        command(),
+        event_id,
+    );
     let raced = raced.await.unwrap_err();
     ensure!(matches!(refusal(&raced), Refusal::Foreign), "{raced}");
     ensure!(month_row(&pool).await? == theirs());

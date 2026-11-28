@@ -169,7 +169,8 @@ pub(crate) async fn handle_first_boundary_reset(
             .instrument(
                 tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 3_u64),
             )
-            .await?;
+            .await
+            .map_err(ProjectionError::FirstBoundaryCommit)?;
         rollback_observation.disarm();
     } else {
         // Its own attempt is the rollback's observation.
