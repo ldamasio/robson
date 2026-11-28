@@ -1251,8 +1251,9 @@ async fn recalibration_apply_bumps_once_for_the_cutover(pool: PgPool) {
 /// Source guard (PLAN-r4 §6.7): every caller of the projector in robsond's
 /// production code (the append path, the projection worker, the stream
 /// repair, 8p-2's zero reset, on its own connection, and 8m-4's cutover
-/// recalibration) passes the balance context, and the daemon builds it for
-/// both the manager and the worker.
+/// recalibration, on its own keyed transaction after its conditional bump)
+/// passes the balance context or bumps through it, and the daemon builds it
+/// for both the manager and the worker.
 #[test]
 fn every_projector_caller_on_a_balance_daemon_passes_its_context() {
     let callers = [
@@ -1267,7 +1268,8 @@ fn every_projector_caller_on_a_balance_daemon_passes_its_context() {
     // worker's (from the manager, checked below), the zero reset's, which is
     // only ever a balance daemon's (it has no other) and reaches the
     // projector's owned-connection entry, whose step is not optional, and the
-    // cutover's, whose context is not optional either.
+    // cutover's (8m-4 PLAN-r2 split C), whose context makes the conditional
+    // bump on the transaction the projector's keyed entry then writes on.
     let flows: [&[&str]; 5] = [
         &[
             "let accounting = self.balance_accounting.as_ref(); \
@@ -1289,12 +1291,16 @@ fn every_projector_caller_on_a_balance_daemon_passes_its_context() {
              failed_seq = Some(envelope.seq); apply_month_boundary_reset_on(held.connection(), \
              &envelope, accounting).await?; held.finished = true;",
         ],
-        &["let step = projector_step(Some(ctx.accounting)); \
-             robson_projector::apply_event_to_projections_with(ctx.pool, &envelope, step)"],
+        &[
+            "let key = participate(&mut tx).await?;",
+            "match accounting.advance_from(&mut tx, &key, run.v1).await",
+            "apply_capital_base_recalibration_participating(&mut tx, &key, &envelope) .await",
+        ],
     ];
     let apply_calls = |source: &str| {
         source.matches("apply_event_to_projections_with(").count()
             + source.matches("apply_month_boundary_reset_on(").count()
+            + source.matches("apply_capital_base_recalibration_participating(").count()
     };
     let squeezed = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     for ((file, source), flow) in callers.iter().zip(flows) {
@@ -1320,7 +1326,8 @@ fn every_projector_caller_on_a_balance_daemon_passes_its_context() {
                 let source = std::fs::read_to_string(&path).unwrap();
                 let source = production(&source);
                 let applies = source.contains("apply_event_to_projections")
-                    || source.contains("apply_month_boundary_reset_on");
+                    || source.contains("apply_month_boundary_reset_on")
+                    || source.contains("apply_capital_base_recalibration_participating");
                 assert!(known || !applies, "{} applies projections", path.display());
             }
         }

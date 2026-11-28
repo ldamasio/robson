@@ -15,23 +15,35 @@
 //!   suspended stream: `BEGIN`, the bounds, the certificate key's try-lock
 //!   (refused while completion holds or waits for it, nothing written), the
 //!   guard (run pending, the venue's version at v₁, the stream's events under
-//!   the command id), the append (4) only when there is none, `COMMIT`. Crash
-//!   point `CUTOVER_AFTER_TX2_APPEND`.
-//! - **Its apply** (1 fetch + 6, + the CAS when a generation is installed): the
-//!   daemon's balance apply, one bump to v₁ + 1. A failed apply suspends the
-//!   system stream as every append path does; the next resume then fails C7 and
-//!   abandons.
+//!   the command id, no receipt of the run, the live UTC month the run's), the
+//!   append (4) only when there is none, `COMMIT`. Crash point
+//!   `CUTOVER_AFTER_TX2_APPEND`.
+//! - **Its apply** (8, + the CAS when a generation is installed; 8m-4 PLAN-r2
+//!   split C): `BEGIN`, the bounds, the exact event (its UUID, tenant, stream
+//!   and command id), the key, the conditional bump from v₁, the projector's
+//!   recalibration statement on this transaction, the receipt, `COMMIT`: v₁ + 1
+//!   and the receipt land together or not at all. The receipt is the
+//!   `projection_checkpoints` row `spot-cutover-apply:<run>:<event>` at the
+//!   event's tenant, stream and seq; this module is its one writer and only
+//!   inserts it, in the live UTC month of the run. A definite failure suspends
+//!   the system stream as every append path does (the next resume then fails C7
+//!   and abandons); an unanswered `COMMIT` suspends nothing.
 //! - **tx2b** (7, + the CAS): `BEGIN`, the bounds, the key, the conditional
 //!   bump from v₁ + 1, one statement guarding the run pending at the
-//!   recalibrated base and inserting the cutover anchor (`as_of` NULL) and the
-//!   pending activation basis, a re-read of both, `COMMIT`: v₁ + 2. Crash point
+//!   recalibrated base, with its exact receipt, in the live UTC month, and
+//!   inserting the cutover anchor (`as_of` NULL) and the pending activation
+//!   basis, a re-read of both, `COMMIT`: v₁ + 2. Crash point
 //!   `CUTOVER_AFTER_TX2`. No certificate is completed here (8m-5).
 //! - **Resume** (8, + 1 at v₁ + 2), one `REPEATABLE READ, READ ONLY` snapshot:
 //!   the run, the report's database part, the generation, the guard's read and
 //!   the expected-generation comparison. The report must pass with the stored
-//!   uid, month and quote total; the observed version and the recalibration's
-//!   presence give the stage (§6.5's table); the generation must equal the
-//!   run's as that stage leaves it. Any difference abandons.
+//!   uid, month and quote total; the observed version, the recalibration's
+//!   presence and its receipt give the stage (§6.5's table): v₁ + 1 and v₁ + 2
+//!   need the run's receipt of its exact event, so another writer's bump never
+//!   stands in for the apply, even when it leaves G2-G7 unchanged (a zero
+//!   basis). The generation must equal the run's as that stage leaves it, and
+//!   the last statement must still see the run's UTC month. Any difference
+//!   abandons.
 //! - **Abandonment** (4): `BEGIN`, the bounds, the run ended `abandoned` if
 //!   pending, `COMMIT`. It writes only the run, so it takes no key and bumps no
 //!   version; the anchor keeps `as_of` NULL and the activation stays pending
@@ -56,6 +68,7 @@ use robson_eventlog::{
     ActorType, EventEnvelope, EventLogError,
 };
 use robson_exec::order_journal::OrderJournal;
+use robson_projector::apply::apply_capital_base_recalibration_participating;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
@@ -65,7 +78,7 @@ use uuid::Uuid;
 
 use super::{commit_rejected, io, run_command_id, GENERATION};
 use crate::{
-    balance_accounting::{projector_step, AccountingRefusal, BalanceAccounting, BOUNDS},
+    balance_accounting::{AccountingRefusal, BalanceAccounting, BOUNDS},
     cutover_report::{self, RuntimeFacts, VenueFacts},
     event_streams::{EventStreams, MONTH_STREAM_PREFIX},
     ledger_connection::LedgerConnection,
@@ -84,28 +97,103 @@ const PENDING_RUN: &str =
         command_id, epoch_id, created_at
     FROM public.venue_cutovers WHERE tenant_id = $1 AND venue_id = $2 AND state = 'pending'";
 
-/// tx2a's guard, read only: run $1's state, the venue's version, and the
-/// events of stream $4 under command id $5 in seq order.
-const GUARD: &str = "SELECT (SELECT state FROM public.venue_cutovers WHERE cutover_id = $1),
+/// The apply receipt's namespace in `projection_checkpoints` (8m-4 PLAN-r2
+/// option A): `spot-cutover-apply:<cutover_id>:<event_id>`, at the event's
+/// tenant, stream and seq. The projection worker's cursor is another name.
+macro_rules! receipt_prefix {
+    () => {
+        "spot-cutover-apply:"
+    };
+}
+
+/// The live UTC month, from `clock_timestamp()` (never the transaction's
+/// `now()`), equal to run `c`'s stored month.
+macro_rules! fresh_month {
+    () => {
+        "(EXTRACT(YEAR FROM c.month), EXTRACT(MONTH FROM c.month)) = (SELECT EXTRACT(YEAR FROM clock.t), \
+         EXTRACT(MONTH FROM clock.t) FROM (SELECT pg_catalog.clock_timestamp() AT TIME ZONE 'UTC' AS t) clock)"
+    };
+}
+
+/// tx2a's guard, read only: run $1's state, the venue's version, the events
+/// of stream $4 under command id $5 in seq order, the tenant's apply receipts
+/// of run $1, and whether the live UTC month is still the run's.
+const GUARD: &str = concat!(
+    "SELECT (SELECT state FROM public.venue_cutovers WHERE cutover_id = $1),
     (SELECT version FROM public.accounting_state WHERE tenant_id = $2 AND venue_id = $3),
     (SELECT COALESCE(jsonb_agg(jsonb_build_object('event_id', e.event_id, 'event_type', e.event_type,
-            'payload', e.payload) ORDER BY e.seq), '[]'::JSONB)
-        FROM public.event_log e WHERE e.tenant_id = $2 AND e.stream_key = $4 AND e.command_id = $5)";
+            'payload', e.payload, 'seq', e.seq) ORDER BY e.seq), '[]'::JSONB)
+        FROM public.event_log e WHERE e.tenant_id = $2 AND e.stream_key = $4 AND e.command_id = $5),
+    (SELECT COALESCE(jsonb_agg(jsonb_build_object('projection_name', p.projection_name,
+            'stream_key', p.stream_key, 'last_seq', p.last_seq) ORDER BY p.projection_name), '[]'::JSONB)
+        FROM public.projection_checkpoints p
+        WHERE p.tenant_id = $2 AND starts_with(p.projection_name, '",
+    receipt_prefix!(),
+    "' || $1::UUID::TEXT || ':')),
+    COALESCE((SELECT ",
+    fresh_month!(),
+    " FROM public.venue_cutovers c WHERE c.cutover_id = $1), FALSE)"
+);
 
-/// The stored event, as the append path fetches it before its apply.
+/// The apply's exact event: event $1's stored envelope, only as the run's
+/// recalibration on tenant $2, stream $3 and command id $4.
 const ENVELOPE: &str = "SELECT event_id, tenant_id, stream_key, seq, event_type, payload, \
     payload_schema_version, occurred_at, ingested_at, idempotency_key, trace_id, causation_id, \
-    command_id, workflow_id, actor_type, actor_id, prev_hash, hash FROM event_log WHERE event_id = $1";
+    command_id, workflow_id, actor_type, actor_id, prev_hash, hash FROM public.event_log \
+    WHERE event_id = $1 AND tenant_id = $2 AND stream_key = $3 AND command_id = $4 \
+    AND event_type = 'capital_base_recalibrated'";
 
-/// tx2b's one write statement: run $1 pending and its month's base at the
-/// basis, then the cutover anchor $2 at the quote total with no observation
-/// and the pending activation basis, each only once per run. Its run's state,
-/// whether the guard held, and the rows each insert added.
-const ANCHOR_AND_ACTIVATION: &str = "WITH run AS (
+/// The apply's last statement, after its recalibration: run $1 pending in
+/// the live UTC month and event $2 its command's at tenant $3, stream $4 and
+/// seq $5, then the receipt inserted at exactly those. Never updated: a second
+/// receipt of the event is a key violation. The run's state, whether the
+/// month is fresh, and the receipts inserted.
+const RECEIPT: &str = concat!(
+    "WITH c AS (SELECT cutover_id, tenant_id, command_id, month, state FROM public.venue_cutovers
+        WHERE cutover_id = $1),
+    exact AS (
+        SELECT e.tenant_id, e.stream_key, e.seq FROM c JOIN public.event_log e
+            ON (e.event_id, e.tenant_id, e.stream_key, e.seq, e.command_id) = ($2, $3, $4, $5, c.command_id)
+                AND e.tenant_id = c.tenant_id
+        WHERE c.state = 'pending' AND ",
+    fresh_month!(),
+    "),
+    receipt AS (
+        INSERT INTO public.projection_checkpoints (projection_name, tenant_id, stream_key, last_seq, updated_at)
+        SELECT '",
+    receipt_prefix!(),
+    "' || $1::UUID::TEXT || ':' || $2::UUID::TEXT, tenant_id, stream_key, seq, now() FROM exact
+        RETURNING 1)
+    SELECT (SELECT state FROM c), COALESCE((SELECT ",
+    fresh_month!(),
+    " FROM c), FALSE), (SELECT count(*) FROM receipt)"
+);
+
+/// tx2b's one write statement: run $1 pending in the live UTC month, its
+/// apply receipt naming its exact event on stream $3, and its month's base at
+/// the basis; then the cutover anchor $2 at the quote total with no
+/// observation and the pending activation basis, each only once per run. Its
+/// run's state, whether the guard held, whether the month was fresh, whether
+/// the receipt was there, and the rows each insert added. One literal, as
+/// the source guard reads a writer's SQL; its month and receipt fragments are
+/// `fresh_month!`'s and `receipt_prefix!`'s (`tx2_tests.rs`).
+const ANCHOR_AND_ACTIVATION: &str = "WITH fresh AS (
+        SELECT 1 FROM public.venue_cutovers c WHERE c.cutover_id = $1
+            AND (EXTRACT(YEAR FROM c.month), EXTRACT(MONTH FROM c.month)) = (SELECT EXTRACT(YEAR FROM clock.t), EXTRACT(MONTH FROM clock.t) FROM (SELECT pg_catalog.clock_timestamp() AT TIME ZONE 'UTC' AS t) clock)),
+    witnessed AS (
+        SELECT 1 FROM public.venue_cutovers c
+        JOIN public.event_log e
+            ON e.tenant_id = c.tenant_id AND e.stream_key = $3 AND e.command_id = c.command_id
+        JOIN public.projection_checkpoints p
+            ON p.projection_name = 'spot-cutover-apply:' || c.cutover_id::TEXT || ':' || e.event_id::TEXT
+                AND (p.tenant_id, p.stream_key, p.last_seq) = (e.tenant_id, e.stream_key, e.seq)
+        WHERE c.cutover_id = $1),
+    run AS (
         SELECT c.tenant_id, c.venue_id, c.cutover_id, c.month, c.previous_basis, c.quote_total, c.basis
         FROM public.venue_cutovers c JOIN public.monthly_state s
             ON (s.year, s.month) = (EXTRACT(YEAR FROM c.month)::SMALLINT, EXTRACT(MONTH FROM c.month)::SMALLINT)
-        WHERE c.cutover_id = $1 AND c.state = 'pending' AND s.capital_base = c.basis),
+        WHERE c.cutover_id = $1 AND c.state = 'pending' AND s.capital_base = c.basis
+            AND EXISTS (SELECT 1 FROM fresh) AND EXISTS (SELECT 1 FROM witnessed)),
     anchor AS (
         INSERT INTO public.cash_anchors (anchor_id, tenant_id, venue_id, kind, cutover_id, quote)
         SELECT $2::UUID, tenant_id, venue_id, 'cutover', cutover_id, quote_total FROM run
@@ -117,26 +205,40 @@ const ANCHOR_AND_ACTIVATION: &str = "WITH run AS (
         FROM run
         ON CONFLICT (tenant_id, venue_id, cutover_id) DO NOTHING RETURNING 1)
     SELECT (SELECT state FROM public.venue_cutovers WHERE cutover_id = $1), (SELECT count(*) FROM run) = 1,
+        EXISTS (SELECT 1 FROM fresh), EXISTS (SELECT 1 FROM witnessed),
         (SELECT count(*) FROM anchor), (SELECT count(*) FROM activation)";
 
 /// Run $1's anchor and activation basis as tx2b writes them: the amounts as
-/// the run's, compared as text, with no observation and pending.
-const ROWS: &str = "SELECT EXISTS (SELECT 1 FROM public.cash_anchors a
+/// the run's, compared as text, with no observation and pending; then whether
+/// the live UTC month is still the run's (a resumed `Done`'s last check).
+const ROWS: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM public.cash_anchors a
             WHERE (a.tenant_id, a.venue_id, a.cutover_id) = (c.tenant_id, c.venue_id, c.cutover_id)
                 AND a.kind = 'cutover' AND a.quote::TEXT = c.quote_total::TEXT AND a.as_of IS NULL)
         AND EXISTS (SELECT 1 FROM public.activation_bases b
             WHERE (b.tenant_id, b.venue_id, b.cutover_id) = (c.tenant_id, c.venue_id, c.cutover_id)
                 AND b.state = 'pending' AND b.as_of IS NULL AND b.month = c.month
                 AND b.previous_basis::TEXT = c.previous_basis::TEXT
-                AND b.quote_total::TEXT = c.quote_total::TEXT AND b.basis::TEXT = c.basis::TEXT)
-    FROM public.venue_cutovers c WHERE c.cutover_id = $1";
+                AND b.quote_total::TEXT = c.quote_total::TEXT AND b.basis::TEXT = c.basis::TEXT),
+        COALESCE(",
+    fresh_month!(),
+    ", FALSE)
+    FROM public.venue_cutovers c WHERE c.cutover_id = $1"
+);
+
+/// The guard's row: the run's state, the venue's version, the events under
+/// the command id, the run's receipts, and whether the month is fresh.
+type Guarded = (Option<String>, Option<i64>, Json<Vec<Existing>>, Json<Vec<Receipt>>, bool);
 
 /// The fresh generation $2 against run $1's as a stage of tx2 leaves it
 /// (§6.5): G1 at v₁ + $3; G4 one more once the recalibration is appended
 /// ($4); G2's base at the basis and its carried risk 0 once it is applied
 /// ($5); everything else equal. G6's durable part always; its gate counter
-/// equal within the run's process ($6), else zero (§6.11.3).
-const STAGE: &str = "WITH r AS (SELECT generation, v1, basis FROM public.venue_cutovers WHERE cutover_id = $1),
+/// equal within the run's process ($6), else zero (§6.11.3). Then whether the
+/// live UTC month is still the run's: the last check of a resume short of
+/// `Done` (8m-4 PLAN-r2, month validation).
+const STAGE: &str = concat!(
+    "WITH r AS (SELECT generation, v1, basis FROM public.venue_cutovers WHERE cutover_id = $1),
     e AS (SELECT r.generation
             || jsonb_build_object('g1', (r.generation -> 'g1') || jsonb_build_object('version', r.v1 + $3::BIGINT))
             || CASE WHEN $4::BOOLEAN THEN jsonb_build_object('g4', (r.generation ->> 'g4')::BIGINT + 1)
@@ -150,7 +252,11 @@ const STAGE: &str = "WITH r AS (SELECT generation, v1, basis FROM public.venue_c
             AND ((e.doc -> 'g6') - 'gate_counter') = ((f.doc -> 'g6') - 'gate_counter')
             AND CASE WHEN $6::BOOLEAN THEN (e.doc -> 'g6' -> 'gate_counter') = (f.doc -> 'g6' -> 'gate_counter')
                      ELSE (f.doc -> 'g6' ->> 'gate_counter')::BIGINT = 0 END
-        FROM e, f), FALSE)";
+        FROM e, f), FALSE),
+        COALESCE((SELECT ",
+    fresh_month!(),
+    " FROM public.venue_cutovers c WHERE c.cutover_id = $1), FALSE)"
+);
 
 /// A pending run ended, with its reason, once.
 const ABANDON: &str = "UPDATE public.venue_cutovers SET state = 'abandoned', abandoned_at = now(),
@@ -359,6 +465,30 @@ pub(crate) struct Existing {
     pub event_id: Uuid,
     pub event_type: String,
     pub payload: Value,
+    pub seq: i64,
+}
+
+/// An apply receipt of the run, on the tenant (the guard's read).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct Receipt {
+    pub projection_name: String,
+    pub stream_key: String,
+    pub last_seq: i64,
+}
+
+/// The receipt's name for run `cutover_id`'s apply of event `event_id`.
+pub(crate) fn receipt_name(cutover_id: Uuid, event_id: Uuid) -> String {
+    format!(concat!(receipt_prefix!(), "{}:{}"), cutover_id, event_id)
+}
+
+impl Receipt {
+    /// Whether this is the run's receipt of exactly `event`: its name, the
+    /// run's stream and the event's seq. The tenant is the guard's filter.
+    fn witnesses(&self, cutover_id: Uuid, rebuilt: &Rebuilt, event: &Existing) -> bool {
+        self.projection_name == receipt_name(cutover_id, event.event_id)
+            && self.stream_key == rebuilt.stream_key
+            && self.last_seq == event.seq
+    }
 }
 
 /// The stream's events under the command id against the rebuilt one: none,
@@ -381,25 +511,40 @@ pub(crate) fn identity(existing: &[Existing], rebuilt: &Rebuilt) -> Identity {
 }
 
 /// §6.5's table: the observed version, the only arbiter, with the
-/// recalibration's presence. A different event under the command id abandons
-/// `check_failed`; any version but v₁, v₁ + 1 or v₁ + 2, or a bump without
-/// the recalibration, abandons `version_mismatch`.
+/// recalibration's presence and the run's apply receipt of it (8m-4 PLAN-r2).
+/// A different event under the command id, or a receipt of the run that is
+/// not exactly its event's (another event, stream or seq, or a second
+/// receipt), abandons `check_failed`. Any version but v₁, v₁ + 1 or v₁ + 2, a
+/// bump without the recalibration, v₁ + 1 or v₁ + 2 without the receipt
+/// (another writer's bump, even one that leaves G2-G7 unchanged), or a
+/// receipt at v₁, abandons `version_mismatch`.
 pub(crate) fn classify(
+    cutover_id: Uuid,
     v1: i64,
     observed: Option<i64>,
     existing: &[Existing],
+    receipts: &[Receipt],
     rebuilt: &Rebuilt,
 ) -> Result<Stage, AbandonReason> {
     let appended = match identity(existing, rebuilt) {
-        Identity::None => false,
-        Identity::Same(_) => true,
+        Identity::None => None,
+        Identity::Same(_) => existing.first(),
         Identity::Different => return Err(AbandonReason::CheckFailed),
     };
-    match (observed.and_then(|version| version.checked_sub(v1)), appended) {
-        (Some(0), false) => Ok(Stage::Append),
-        (Some(0), true) => Ok(Stage::Apply),
-        (Some(1), true) => Ok(Stage::Anchor),
-        (Some(2), true) => Ok(Stage::Done),
+    let applied = match (receipts, appended) {
+        ([], _) => false,
+        ([receipt], Some(event)) if receipt.witnesses(cutover_id, rebuilt, event) => true,
+        _ => return Err(AbandonReason::CheckFailed),
+    };
+    match (
+        observed.and_then(|version| version.checked_sub(v1)),
+        appended.is_some(),
+        applied,
+    ) {
+        (Some(0), false, false) => Ok(Stage::Append),
+        (Some(0), true, false) => Ok(Stage::Apply),
+        (Some(1), true, true) => Ok(Stage::Anchor),
+        (Some(2), true, true) => Ok(Stage::Done),
         _ => Err(AbandonReason::VersionMismatch),
     }
 }
@@ -490,19 +635,18 @@ async fn revalidate(
             .fetch_one(&mut *tx)
             .instrument(io(1))
             .await?;
-    let (_, observed, Json(existing)): (Option<String>, Option<i64>, Json<Vec<Existing>>) =
-        sqlx::query_as(GUARD)
-            .bind(run.cutover_id)
-            .bind(tenant)
-            .bind(venue)
-            .bind(&rebuilt.stream_key)
-            .bind(run.command_id)
-            .fetch_one(&mut *tx)
-            .instrument(io(1))
-            .await?;
+    let (_, observed, Json(existing), Json(receipts), _): Guarded = sqlx::query_as(GUARD)
+        .bind(run.cutover_id)
+        .bind(tenant)
+        .bind(venue)
+        .bind(&rebuilt.stream_key)
+        .bind(run.command_id)
+        .fetch_one(&mut *tx)
+        .instrument(io(1))
+        .await?;
     let now = Utc::now();
     let report = cutover_report::evaluate(&facts, input.venue, input.runtime, input.symbol, now);
-    let stage = classify(run.v1, observed, &existing, &rebuilt);
+    let stage = classify(run.cutover_id, run.v1, observed, &existing, &receipts, &rebuilt);
     let unapplied_basis = stage == Ok(Stage::Apply)
         && run.basis < run.previous_basis
         && facts.previous == Some(run.previous_basis)
@@ -517,7 +661,7 @@ async fn revalidate(
         Err(reason) => return Ok(Verdict::Abandon(run.cutover_id, reason)),
     };
     let (bumps, appended, applied) = stage.deltas();
-    let same: bool = sqlx::query_scalar(STAGE)
+    let (same, fresh): (bool, bool) = sqlx::query_as(STAGE)
         .bind(run.cutover_id)
         .bind(&generation)
         .bind(bumps)
@@ -530,8 +674,18 @@ async fn revalidate(
     if !same {
         return Ok(Verdict::Abandon(run.cutover_id, AbandonReason::GenerationChanged));
     }
-    if stage == Stage::Done && !rows_written(&mut tx, run.cutover_id).await? {
-        return Ok(Verdict::Abandon(run.cutover_id, AbandonReason::CheckFailed));
+    // The last statement's UTC month decides: the stage's, or `Done`'s rows'.
+    let fresh = if stage == Stage::Done {
+        let (written, fresh) = rows_written(&mut tx, run.cutover_id).await?;
+        if !written {
+            return Ok(Verdict::Abandon(run.cutover_id, AbandonReason::CheckFailed));
+        }
+        fresh
+    } else {
+        fresh
+    };
+    if !fresh {
+        return Ok(Verdict::Abandon(run.cutover_id, AbandonReason::MonthChanged));
     }
     tx.commit().instrument(io(3)).await?;
     held.finished = true;
@@ -570,16 +724,18 @@ pub(crate) fn changed(
     None
 }
 
+/// Whether run's rows are tx2b's, and whether the live UTC month is still the
+/// run's; both false for no run.
 async fn rows_written(
     connection: &mut sqlx::PgConnection,
     cutover_id: Uuid,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>(ROWS)
+) -> Result<(bool, bool), sqlx::Error> {
+    sqlx::query_as::<_, (bool, bool)>(ROWS)
         .bind(cutover_id)
         .fetch_optional(connection)
         .instrument(io(1))
         .await
-        .map(|rows| rows.unwrap_or(false))
+        .map(|rows| rows.unwrap_or((false, false)))
 }
 
 /// tx2a, the apply and tx2b, holding the month stream's lock through the
@@ -598,20 +754,20 @@ async fn from_append(ctx: Tx2Context<'_>, run: &StoredRun) -> Result<Tx2Done, Tx
             event_id
         },
         Appended::Reused(event_id) => event_id,
-        Appended::Different => {
-            return Err(settle(ctx.pool, run.cutover_id, AbandonReason::CheckFailed).await)
-        },
+        Appended::Abandon(reason) => return Err(settle(ctx.pool, run.cutover_id, reason).await),
     };
-    apply(ctx, &rebuilt, event_id).await?;
+    apply(ctx, run, &rebuilt, event_id).await?;
     drop(stream);
     anchor(ctx, run).await
 }
 
-/// What tx2a found under its guard.
+/// What tx2a found under its guard: the event appended or reused, or a run
+/// to abandon (another event under the command id, a receipt already there,
+/// or a month crossed).
 enum Appended {
     New(Uuid),
     Reused(Uuid),
-    Different,
+    Abandon(AbandonReason),
 }
 
 /// BEGIN, the bounds, the try-lock, the guard, the append (4), COMMIT. Any
@@ -634,26 +790,32 @@ async fn tx2a(
         }
         return Err(Tx2Refusal::CertificateInProgress);
     }
-    let (state, version, Json(existing)): (Option<String>, Option<i64>, Json<Vec<Existing>>) =
-        sqlx::query_as(GUARD)
-            .bind(run.cutover_id)
-            .bind(accounting.tenant_id)
-            .bind(accounting.venue.as_str())
-            .bind(&rebuilt.stream_key)
-            .bind(run.command_id)
-            .fetch_one(&mut *tx)
-            .instrument(io(1))
-            .await?;
+    let (state, version, Json(existing), Json(receipts), fresh): Guarded = sqlx::query_as(GUARD)
+        .bind(run.cutover_id)
+        .bind(accounting.tenant_id)
+        .bind(accounting.venue.as_str())
+        .bind(&rebuilt.stream_key)
+        .bind(run.command_id)
+        .fetch_one(&mut *tx)
+        .instrument(io(1))
+        .await?;
     if state.as_deref() != Some("pending") {
         return Err(Tx2Refusal::RunEnded(run.cutover_id));
     }
     if version != Some(run.v1) {
         return Err(Tx2Refusal::Moved(version));
     }
+    if !fresh {
+        return Ok(Appended::Abandon(AbandonReason::MonthChanged));
+    }
+    // At v₁ no apply of the run has landed, so no receipt of it can exist.
+    if !receipts.is_empty() {
+        return Ok(Appended::Abandon(AbandonReason::CheckFailed));
+    }
     match identity(&existing, rebuilt) {
         Identity::None => {},
         Identity::Same(event_id) => return Ok(Appended::Reused(event_id)),
-        Identity::Different => return Ok(Appended::Different),
+        Identity::Different => return Ok(Appended::Abandon(AbandonReason::CheckFailed)),
     }
     let appended = append_event_tx(&mut tx, &rebuilt.stream_key, None, rebuilt.event.clone()).await;
     let event_id = match appended {
@@ -675,22 +837,31 @@ async fn tx2a(
     Ok(Appended::New(event_id))
 }
 
-/// The recalibration applied through the daemon's balance apply; a failure
-/// suspends the month's stream and records it.
-async fn apply(ctx: Tx2Context<'_>, rebuilt: &Rebuilt, event_id: Uuid) -> Result<(), Tx2Refusal> {
+/// The recalibration applied with its receipt in one transaction within
+/// [`TX2_BOUND`] (8m-4 PLAN-r2 split C). A run guard's refusal (another
+/// writer's bump, the month crossed, no exact event) abandons the run with
+/// nothing landed. A deadline before `COMMIT`, nothing landed, and an
+/// unanswered `COMMIT`, which may have landed both, suspend nothing: the
+/// connection is retired raw and the next resume reads the receipt and the
+/// version. Any definite failure, a rejected `COMMIT` included, suspends the
+/// month's stream and records it, as every apply does.
+async fn apply(
+    ctx: Tx2Context<'_>,
+    run: &StoredRun,
+    rebuilt: &Rebuilt,
+    event_id: Uuid,
+) -> Result<(), Tx2Refusal> {
     let mut failed_seq = None;
-    let applied = async {
-        let fetch = sqlx::query_as::<_, EventEnvelope>(ENVELOPE).bind(event_id);
-        let fetched = fetch.fetch_one(ctx.pool).instrument(io(1)).await;
-        let envelope = fetched.map_err(|e| e.to_string())?;
-        failed_seq = Some(envelope.seq);
-        let step = projector_step(Some(ctx.accounting));
-        robson_projector::apply_event_to_projections_with(ctx.pool, &envelope, step)
-            .await
-            .map_err(|e| e.to_string())
-    };
-    let Err(error) = applied.await else {
-        return Ok(());
+    let committing = AtomicBool::new(false);
+    let applying = apply_tx(ctx, run, rebuilt, event_id, &mut failed_seq, &committing);
+    let outcome = bounded("apply", &committing, applying).await;
+    let error = match outcome {
+        Ok(Applied::Landed) => return Ok(()),
+        Ok(Applied::Abandon(reason)) => return Err(settle(ctx.pool, run.cutover_id, reason).await),
+        Err(
+            refusal @ (Tx2Refusal::Uncertain(_) | Tx2Refusal::Timeout(_) | Tx2Refusal::RunEnded(_)),
+        ) => return Err(refusal),
+        Err(refusal) => refusal,
     };
     let message = format!("applying the cutover recalibration {event_id}: {error}");
     if let Some(suspension) = ctx.streams.suspend(&rebuilt.stream_key, failed_seq, &message) {
@@ -701,7 +872,88 @@ async fn apply(ctx: Tx2Context<'_>, rebuilt: &Rebuilt, event_id: Uuid) -> Result
     Err(Tx2Refusal::ApplyFailed(message))
 }
 
-/// tx2b within its bound, abandoning the run on a moved version, a month base
+/// What the apply's transaction did.
+enum Applied {
+    /// v₁ + 1, the recalibration and its receipt committed together.
+    Landed,
+    /// A run guard refused before `COMMIT`; nothing landed.
+    Abandon(AbandonReason),
+}
+
+/// BEGIN, the bounds, the exact event, the key, the conditional bump from v₁
+/// (and the CAS), the recalibration's statement, the receipt, COMMIT. Any
+/// refusal before COMMIT drops the transaction and retires its connection.
+async fn apply_tx(
+    ctx: Tx2Context<'_>,
+    run: &StoredRun,
+    rebuilt: &Rebuilt,
+    event_id: Uuid,
+    failed_seq: &mut Option<i64>,
+    committing: &AtomicBool,
+) -> Result<Applied, Tx2Refusal> {
+    let accounting = ctx.accounting;
+    let mut held = LedgerConnection::new(ctx.pool.acquire().await?);
+    let mut tx = held.connection().begin().instrument(io(2)).await?;
+    sqlx::query(BOUNDS).execute(&mut *tx).instrument(io(1)).await?;
+    let envelope = sqlx::query_as::<_, EventEnvelope>(ENVELOPE)
+        .bind(event_id)
+        .bind(accounting.tenant_id)
+        .bind(&rebuilt.stream_key)
+        .bind(run.command_id)
+        .fetch_optional(&mut *tx)
+        .instrument(io(1))
+        .await?;
+    let Some(envelope) = envelope else {
+        return Ok(Applied::Abandon(AbandonReason::CheckFailed));
+    };
+    *failed_seq = Some(envelope.seq);
+    if envelope.payload != rebuilt.payload {
+        return Ok(Applied::Abandon(AbandonReason::CheckFailed));
+    }
+    let key = participate(&mut tx).await?;
+    // Another writer's bump since the guard is refused here, before the apply.
+    match accounting.advance_from(&mut tx, &key, run.v1).await {
+        Ok(_) => {},
+        Err(AccountingRefusal::VersionMoved) => {
+            return Ok(Applied::Abandon(AbandonReason::VersionMismatch))
+        },
+        Err(AccountingRefusal::Database(error)) => return Err(Tx2Refusal::Database(error)),
+        Err(refusal) => return Err(Tx2Refusal::Accounting(refusal)),
+    }
+    apply_capital_base_recalibration_participating(&mut tx, &key, &envelope)
+        .await
+        .map_err(|error| Tx2Refusal::ApplyFailed(error.to_string()))?;
+    let (state, fresh, receipts): (Option<String>, bool, i64) = sqlx::query_as(RECEIPT)
+        .bind(run.cutover_id)
+        .bind(event_id)
+        .bind(accounting.tenant_id)
+        .bind(&rebuilt.stream_key)
+        .bind(envelope.seq)
+        .fetch_one(&mut *tx)
+        .instrument(io(1))
+        .await?;
+    if state.as_deref() != Some("pending") {
+        return Err(Tx2Refusal::RunEnded(run.cutover_id));
+    }
+    if receipts != 1 {
+        let reason = if fresh {
+            AbandonReason::CheckFailed
+        } else {
+            AbandonReason::MonthChanged
+        };
+        return Ok(Applied::Abandon(reason));
+    }
+    committing.store(true, Ordering::Relaxed);
+    tx.commit()
+        .instrument(io(3))
+        .await
+        .map_err(|error| commit_refusal(error, "apply"))?;
+    held.finished = true;
+    Ok(Applied::Landed)
+}
+
+/// tx2b within its bound, abandoning the run on a moved version, a version
+/// with no receipt of the run's apply, a crossed UTC month, a month base
 /// other than the basis or rows other than the run's.
 async fn anchor(ctx: Tx2Context<'_>, run: &StoredRun) -> Result<Tx2Done, Tx2Refusal> {
     let committing = AtomicBool::new(false);
@@ -731,6 +983,7 @@ async fn tx2b(
         .v1
         .checked_add(1)
         .ok_or_else(|| Tx2Refusal::UnreadableRun(format!("v1 {}", run.v1)))?;
+    let stream_key = rebuild(ctx.accounting.tenant_id, run)?.stream_key;
     let mut held = LedgerConnection::new(ctx.pool.acquire().await?);
     let mut tx = held.connection().begin().instrument(io(2)).await?;
     sqlx::query(BOUNDS).execute(&mut *tx).instrument(io(1)).await?;
@@ -743,21 +996,29 @@ async fn tx2b(
         Err(AccountingRefusal::Database(error)) => return Err(Tx2Refusal::Database(error)),
         Err(refusal) => return Err(Tx2Refusal::Accounting(refusal)),
     }
-    let (state, guarded, _, _): (Option<String>, bool, i64, i64) =
+    let (state, guarded, fresh, witnessed, _, _): (Option<String>, bool, bool, bool, i64, i64) =
         sqlx::query_as(ANCHOR_AND_ACTIVATION)
             .bind(run.cutover_id)
             .bind(Uuid::now_v7())
+            .bind(&stream_key)
             .fetch_one(&mut *tx)
             .instrument(io(1))
             .await?;
     if state.as_deref() != Some("pending") {
         return Err(Tx2Refusal::RunEnded(run.cutover_id));
     }
+    if !fresh {
+        return Ok(Anchored::Abandon(AbandonReason::MonthChanged));
+    }
+    // v₁ + 1 without the run's receipt is another writer's bump, not its apply.
+    if !witnessed {
+        return Ok(Anchored::Abandon(AbandonReason::VersionMismatch));
+    }
     if !guarded {
         return Ok(Anchored::Abandon(AbandonReason::GenerationChanged));
     }
     // Inserted now or already there, each row must be the run's.
-    if !rows_written(&mut tx, run.cutover_id).await? {
+    if !rows_written(&mut tx, run.cutover_id).await?.0 {
         return Ok(Anchored::Abandon(AbandonReason::CheckFailed));
     }
     committing.store(true, Ordering::Relaxed);

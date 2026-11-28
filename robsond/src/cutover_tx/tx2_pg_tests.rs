@@ -3,10 +3,14 @@
 //! tables with the real handlers; a resume at each stage (append landed and
 //! not applied, applied and not anchored, done) acting once and never twice; a
 //! foreign version or a different event under the run's command id abandoning;
-//! tx2b only from v₁ + 1; a suspended stream and a completing certificate
-//! refusing with nothing written; abandonment leaving the activation pending
-//! and a second run writing its own rows; the statement counts; and, in
-//! crash-points builds, a kill at each 8m-4 crash point then a resume.
+//! another writer's bump at a zero basis never standing in for the apply; the
+//! apply's receipt landing with its bump or not at all, and a dropped apply
+//! COMMIT answer reconciled by the resume without a suspension (8m-4 PLAN-r2
+//! split C); tx2b only from v₁ + 1; a suspended stream and a completing
+//! certificate refusing with nothing written; abandonment leaving the
+//! activation pending and a second run writing its own rows; the statement
+//! counts; and, in crash-points builds, a kill at each 8m-4 crash point then a
+//! resume.
 use anyhow::{anyhow, ensure, Context as _, Result};
 use robson_exec::venue::VenueId;
 use robson_testkit::db_proxy::DbProxy;
@@ -136,6 +140,46 @@ impl Tx2Rig {
         )
         .fetch_one(&self.rig.pool)
         .await?)
+    }
+
+    /// Run `id`'s apply receipts on any tenant: name, tenant, stream, seq.
+    async fn receipts(&self, id: Uuid) -> Result<Vec<(String, Uuid, String, i64)>> {
+        Ok(sqlx::query_as(
+            "SELECT projection_name, tenant_id, stream_key, last_seq FROM projection_checkpoints
+             WHERE starts_with(projection_name, 'spot-cutover-apply:' || $1::UUID::TEXT)
+             ORDER BY projection_name",
+        )
+        .bind(id)
+        .fetch_all(&self.rig.pool)
+        .await?)
+    }
+
+    /// Wait until no session of the fixture database is inside a
+    /// transaction: a refusal retires its connection raw, and the server ends
+    /// that transaction (and its row locks) once it reads the closed socket.
+    async fn settled(&self) -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND pid <> pg_backend_pid()
+                AND state LIKE 'idle in transaction%'",
+        )
+        .fetch_one(&self.rig.pool)
+        .await?
+            > 0
+        {
+            ensure!(std::time::Instant::now() < deadline, "a retired transaction lingers");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+
+    /// The event's seq on its stream.
+    async fn seq(&self, event_id: Uuid) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT seq FROM event_log WHERE event_id = $1")
+            .bind(event_id)
+            .fetch_one(&self.rig.pool)
+            .await?)
     }
 
     async fn bump(&self, by: i64) -> Result<()> {
@@ -292,7 +336,7 @@ async fn resume_never_applies_the_recalibration_twice(pool: PgPool) -> Result<()
     else {
         return Err(anyhow!("tx2a appended nothing"));
     };
-    apply(t.ctx(), &rebuilt, event_id).await?;
+    apply(t.ctx(), &run, &rebuilt, event_id).await?;
     ensure!(t.version().await? == run.v1 + 1);
     let done = resume(t.ctx(), t.input(), Some(run.cutover_id)).await?;
     ensure!(done.version == run.v1 + 2 && t.version().await? == run.v1 + 2);
@@ -316,7 +360,7 @@ async fn tx2b_bumps_only_from_v1_plus_1(pool: PgPool) -> Result<()> {
     else {
         return Err(anyhow!("tx2a appended nothing"));
     };
-    apply(t.ctx(), &rebuilt, event_id).await?;
+    apply(t.ctx(), &run, &rebuilt, event_id).await?;
     t.bump(1).await?;
     let refused = anchor(t.ctx(), &run).await;
     ensure!(
@@ -348,6 +392,173 @@ async fn a_foreign_version_abandons_the_resume(pool: PgPool) -> Result<()> {
         ensure!(t.recalibrations(run.command_id).await?.is_empty());
         ensure!(t.rows(run.cutover_id).await? == (0, 0));
     }
+    Ok(())
+}
+
+/// Killer of "v₁ + 1 alone treated as the apply" (CODE r1 P2; 8m-4 PLAN-r2
+/// `a_foreign_bump_at_zero_never_substitutes_for_the_apply`): at basis 0 with
+/// carried risk 0 the apply leaves G2 as it was, so after the exact append
+/// another writer's one bump leaves G1-G7 just as the apply would. It never
+/// stands in for it: the resume abandons `version_mismatch`; tx2b called
+/// directly refuses without the receipt; and a bump between the append and
+/// the apply is refused by the apply's own conditional bump. Each time the
+/// run is abandoned with no receipt, anchor or month write, the version where
+/// the other writer left it and no stream suspended.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_foreign_bump_at_zero_never_substitutes_for_the_apply(pool: PgPool) -> Result<()> {
+    let t = Tx2Rig::new(pool).await?;
+    for path in ["resume", "anchor", "apply"] {
+        let run = t.run().await?;
+        ensure!(run.previous_basis.is_zero() && run.basis.is_zero(), "{run:?}");
+        let rebuilt = rebuild(t.rig.tenant(), &run)?;
+        let appended = tx2a(t.ctx(), &run, &rebuilt, &AtomicBool::new(false)).await?;
+        let Appended::New(event_id) = appended else {
+            return Err(anyhow!("{path}: tx2a appended nothing"));
+        };
+        let month = t.month().await?;
+        t.bump(1).await?;
+        let refused = match path {
+            "resume" => resume(t.ctx(), t.input(), Some(run.cutover_id)).await,
+            "anchor" => anchor(t.ctx(), &run).await,
+            _ => apply(t.ctx(), &run, &rebuilt, event_id).await.and_then(|()| done(&run)),
+        };
+        ensure!(
+            matches!(refused, Err(Tx2Refusal::Abandoned(AbandonReason::VersionMismatch))),
+            "{path}: {refused:?}"
+        );
+        t.settled().await?;
+        let state = t.state(run.cutover_id).await?;
+        ensure!(state == ("abandoned".into(), Some("version_mismatch".into())), "{path}");
+        ensure!(t.version().await? == run.v1 + 1, "{path}");
+        ensure!(t.receipts(run.cutover_id).await?.is_empty(), "{path}");
+        ensure!(t.rows(run.cutover_id).await? == (0, 0), "{path}");
+        ensure!(t.month().await? == month, "{path}");
+        ensure!(t.recalibrations(run.command_id).await? == [event_id], "{path}");
+        ensure!(!t.streams.is_suspended(&rebuilt.stream_key), "{path}");
+    }
+    Ok(())
+}
+
+/// 8m-4 PLAN-r2 `projection_receipt_and_version_are_atomic`, on a reducing
+/// basis so the month row shows whether the recalibration landed. A receipt
+/// the apply cannot insert (a row planted at its key) fails the whole
+/// transaction: neither the bump, the month's write nor a second receipt
+/// lands, the run stays pending and the stream is suspended as for any failed
+/// apply. With the stray row gone, the apply lands the bump, the month's base
+/// and exactly one receipt naming the run and its event at the event's
+/// tenant, stream and seq, and no other checkpoint; tx2b then accepts that
+/// witness.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn projection_receipt_and_version_are_atomic(pool: PgPool) -> Result<()> {
+    let mut rig = Rig::with_reset(pool, Decimal::from(3000)).await?;
+    rig.venue.account.as_mut().map_err(|error| anyhow!("{error}"))?.holdings[0]
+        .1
+        .free = Decimal::from(2100);
+    let t = Tx2Rig::from_report(rig).await?;
+    let run = t.run().await?;
+    ensure!(run.basis == Decimal::from(2100), "{run:?}");
+    let rebuilt = rebuild(t.rig.tenant(), &run)?;
+    let Appended::New(event_id) = tx2a(t.ctx(), &run, &rebuilt, &AtomicBool::new(false)).await?
+    else {
+        return Err(anyhow!("tx2a appended nothing"));
+    };
+    let seq = t.seq(event_id).await?;
+    let name = receipt_name(run.cutover_id, event_id);
+    let others = "SELECT count(*) FROM projection_checkpoints
+        WHERE NOT starts_with(projection_name, 'spot-cutover-apply:')";
+    let cursors: i64 = sqlx::query_scalar(others).fetch_one(&t.rig.pool).await?;
+    let month = t.month().await?;
+    sqlx::query(
+        "INSERT INTO projection_checkpoints (projection_name, tenant_id, stream_key, last_seq)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(&name)
+    .bind(t.rig.tenant())
+    .bind(&rebuilt.stream_key)
+    .bind(seq)
+    .execute(&t.rig.pool)
+    .await?;
+    let failed = apply(t.ctx(), &run, &rebuilt, event_id).await;
+    ensure!(matches!(failed, Err(Tx2Refusal::ApplyFailed(_))), "{failed:?}");
+    t.settled().await?;
+    ensure!(t.streams.is_suspended(&rebuilt.stream_key));
+    ensure!(t.version().await? == run.v1 && t.month().await? == month);
+    ensure!(t.receipts(run.cutover_id).await?.len() == 1);
+    ensure!(t.state(run.cutover_id).await? == ("pending".into(), None));
+
+    sqlx::query("DELETE FROM projection_checkpoints WHERE projection_name = $1")
+        .bind(&name)
+        .execute(&t.rig.pool)
+        .await?;
+    t.streams.clear(&rebuilt.stream_key);
+    apply(t.ctx(), &run, &rebuilt, event_id).await?;
+    ensure!(t.version().await? == run.v1 + 1);
+    ensure!(t.month().await?.0 == "2100.00000000");
+    let receipts = t.receipts(run.cutover_id).await?;
+    ensure!(
+        receipts == [(name, t.rig.tenant(), rebuilt.stream_key.clone(), seq)],
+        "{receipts:?}"
+    );
+    ensure!(sqlx::query_scalar::<_, i64>(others).fetch_one(&t.rig.pool).await? == cursors);
+    let done = anchor(t.ctx(), &run).await?;
+    ensure!(done.version == run.v1 + 2 && t.rows(run.cutover_id).await? == (1, 1));
+    Ok(())
+}
+
+/// 8m-4 PLAN-r2
+/// `lost_apply_commit_ack_reconciles_the_receipt_without_resuspending`:
+/// the apply's COMMIT reaches the server and its answer is dropped (the
+/// proxy's real fault on the transaction that inserted the receipt). The
+/// apply is `Uncertain`, never a definite failure: no stream is suspended.
+/// The bump and the receipt landed together, and the resume reads them and
+/// runs tx2b only: no second apply, one event, one receipt, v₁ + 2.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn lost_apply_commit_ack_reconciles_the_receipt_without_resuspending(
+    pool: PgPool,
+) -> Result<()> {
+    use robson_testkit::db_proxy::ProxyMode;
+
+    let t = Tx2Rig::new(pool).await?;
+    let run = t.run().await?;
+    let rebuilt = rebuild(t.rig.tenant(), &run)?;
+    let options = t.rig.pool.connect_options();
+    let upstream = tokio::net::lookup_host((options.get_host(), options.get_port()))
+        .await?
+        .next()
+        .context("local fixture address")?;
+    ensure!(upstream.ip().is_loopback());
+    let proxy = DbProxy::start(upstream).await?;
+    let url = robson_testkit::daemon_process::database_url_through(
+        &std::env::var("DATABASE_URL")?,
+        proxy.addr(),
+        options.get_database().context("fixture database")?,
+    )?;
+    let proxied = PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect(&url)
+        .await?;
+    drop(proxied.acquire().await?);
+    proxy.set_mode(ProxyMode::DropCommitAckOf("INSERT INTO public.projection_checkpoints"));
+    let lost = continue_run(t.on(&proxied), run.cutover_id).await;
+    ensure!(matches!(lost, Err(Tx2Refusal::Uncertain("apply"))), "{lost:?}");
+    ensure!(proxy.stats().commit_acks_dropped == 1 && proxy.mode() == ProxyMode::Pass);
+    ensure!(!t.streams.is_suspended(&rebuilt.stream_key));
+    let events = t.recalibrations(run.command_id).await?;
+    ensure!(events.len() == 1 && t.version().await? == run.v1 + 1);
+    ensure!(t.receipts(run.cutover_id).await?.len() == 1);
+    ensure!(t.rows(run.cutover_id).await? == (0, 0));
+    ensure!(t.state(run.cutover_id).await? == ("pending".into(), None));
+
+    let done = resume(t.ctx(), t.input(), Some(run.cutover_id)).await?;
+    ensure!(done.version == run.v1 + 2 && t.version().await? == run.v1 + 2);
+    ensure!(t.recalibrations(run.command_id).await? == events);
+    ensure!(t.receipts(run.cutover_id).await?.len() == 1);
+    ensure!(t.rows(run.cutover_id).await? == (1, 1));
+    ensure!(!t.streams.is_suspended(&rebuilt.stream_key));
     Ok(())
 }
 
@@ -471,9 +682,10 @@ async fn abandoned_run_leaves_the_activation_pending(pool: PgPool) -> Result<()>
 
 /// §7.2's counts on one connection, no generation installed: the run's read
 /// (1); tx2a, BEGIN, the bounds, the try-lock, the guard, the append's four,
-/// COMMIT (9); the apply's fetch and its BEGIN, bounds, key, bump, write,
-/// COMMIT (7); tx2b, BEGIN, bounds, key, conditional bump, the inserts, the
-/// re-read, COMMIT (7). The resume at v₁ + 2: BEGIN (read only), bounds, the
+/// COMMIT (9); the apply (8m-4 PLAN-r2 split C), BEGIN, bounds, the exact
+/// event, key, conditional bump, the recalibration, the receipt, COMMIT (8);
+/// tx2b, BEGIN, bounds, key, conditional bump, the inserts, the re-read,
+/// COMMIT (7). The resume at v₁ + 2: BEGIN (read only), bounds, the
 /// run, the report, the generation, the guard, the stage, the rows, COMMIT
 /// (9). Abandonment: BEGIN, bounds, the run, COMMIT (4).
 #[sqlx::test(migrations = "../migrations")]
@@ -506,7 +718,7 @@ async fn tx2_resume_and_abandonment_send_their_planned_statements(pool: PgPool) 
     proxy.enable_query_trace(64);
     continue_run(t.on(&proxied), run.cutover_id).await?;
     let sent = trace(&proxy);
-    ensure!(sent.len() == 24, "{sent:#?}");
+    ensure!(sent.len() == 25, "{sent:#?}");
     let starts = |at: usize, head: &str| sent[at].starts_with(head);
     ensure!(starts(0, "SELECT cutover_id, month, uid"), "{sent:#?}");
     // tx2a.
@@ -518,15 +730,15 @@ async fn tx2_resume_and_abandonment_send_their_planned_statements(pool: PgPool) 
     ensure!(starts(5, "SELECT next_seq(") && starts(6, "INSERT INTO event_idempotency"));
     ensure!(starts(7, "INSERT INTO event_log") && starts(8, "UPDATE stream_state"));
     ensure!(sent[9] == "COMMIT", "{sent:#?}");
-    // The apply.
-    ensure!(starts(10, "SELECT event_id, tenant_id, stream_key"), "{sent:#?}");
-    ensure!(sent[11] == "BEGIN" && sent[12] == BOUNDS && sent[13] == PARTICIPATE);
+    // The apply: one transaction, the receipt its last statement.
+    ensure!(sent[10] == "BEGIN" && sent[11] == BOUNDS, "{sent:#?}");
+    ensure!(starts(12, "SELECT event_id, tenant_id, stream_key") && sent[13] == PARTICIPATE);
     ensure!(starts(14, "WITH locked AS") && starts(15, "INSERT INTO monthly_state"));
-    ensure!(sent[16] == "COMMIT", "{sent:#?}");
+    ensure!(starts(16, "WITH c AS (SELECT cutover_id") && sent[17] == "COMMIT", "{sent:#?}");
     // tx2b.
-    ensure!(sent[17] == "BEGIN" && sent[18] == BOUNDS && sent[19] == PARTICIPATE);
-    ensure!(starts(20, "WITH locked AS") && starts(21, "WITH run AS"), "{sent:#?}");
-    ensure!(starts(22, "SELECT EXISTS") && sent[23] == "COMMIT", "{sent:#?}");
+    ensure!(sent[18] == "BEGIN" && sent[19] == BOUNDS && sent[20] == PARTICIPATE);
+    ensure!(starts(21, "WITH locked AS") && starts(22, "WITH fresh AS"), "{sent:#?}");
+    ensure!(starts(23, "SELECT EXISTS") && sent[24] == "COMMIT", "{sent:#?}");
 
     proxy.enable_query_trace(64);
     resume(t.on(&proxied), t.input(), Some(run.cutover_id)).await?;

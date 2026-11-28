@@ -1102,7 +1102,8 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // (8m-5's completion follows); the report is named only by its module
     // declaration, tx1 and tx2's resume, which have no production caller
     // (8m-6). tx2 is tx1's child module, declared there, and runs on the
-    // ledger's bounds.
+    // ledger's bounds: the resume, tx2a, the apply (8m-4 PLAN-r2 split C),
+    // tx2b and abandonment.
     let cutover_tx = only("cutover_tx.rs");
     let tx2_rs = "cutover_tx/tx2.rs";
     let runs: BTreeSet<String> =
@@ -1121,7 +1122,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(tx1.matches(".begin_with(").count(), 1, "{tx1}");
     assert_eq!(tx1.matches("pub(crate)modtx2;").count(), 1, "{tx1}");
     let tx2 = squeeze(&source(tx2_rs));
-    assert_eq!(tx2.matches("sqlx::query(BOUNDS)").count(), 4, "{tx2}");
+    assert_eq!(tx2.matches("sqlx::query(BOUNDS)").count(), 5, "{tx2}");
     assert!(!tx2.contains("set_config"), "only the ledger's bounds: {tx2}");
     // 8l-2: the barrier runs on its caller's connection, and neither it nor
     // the gate's invalidity marks has a production caller yet (8l-3, 8l-7,
@@ -1151,20 +1152,47 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert!(daemon.contains("Some(ready)=>{generation.publish(ready.generation().clone());"));
     // 8l-4b: every production projector apply passes the context's step (its
     // bounds first, on the projector's pool): the append path, the stream
-    // repair and the projection worker, which takes the manager's context;
-    // 8m-4's tx2 applies its recalibration the same way, with its own.
+    // repair and the projection worker, which takes the manager's context.
+    // 8m-4's tx2 (PLAN-r2 split C) applies its recalibration through the
+    // projector's keyed entry instead, inside its own bounded transaction on
+    // a LedgerConnection: the bounds, the key and its context's conditional
+    // bump first, its receipt after, so a late or failed apply retires raw.
     assert_eq!(naming("apply_event_to_projections("), none);
     let steps: BTreeSet<String> = [
         "event_streams.rs",
         "position_manager.rs",
         "projection_worker.rs",
-        "cutover_tx/tx2.rs",
     ]
     .map(String::from)
     .into();
     assert_eq!(outside("projector_step(", "balance_accounting.rs"), steps);
-    let tx2 = squeeze(&source("cutover_tx/tx2.rs"));
-    assert!(tx2.contains("letstep=projector_step(Some(ctx.accounting));"), "{tx2}");
+    assert_eq!(
+        naming("apply_capital_base_recalibration_participating("),
+        only("cutover_tx/tx2.rs")
+    );
+    let apply = squeeze(&function(&source("cutover_tx/tx2.rs"), "async fn apply_tx("));
+    assert!(
+        apply.contains(
+            "letmutheld=LedgerConnection::new(ctx.pool.acquire().await?);letmuttx=held.connection()\
+             .begin().instrument(io(2)).await?;sqlx::query(BOUNDS).execute(&mut*tx).instrument(io(1))\
+             .await?;"
+        ),
+        "{apply}"
+    );
+    // In order: the key, the conditional bump from v₁, the recalibration on
+    // the same transaction, the receipt, COMMIT, and only then finished.
+    let at =
+        |needle: &str| apply.find(needle).unwrap_or_else(|| panic!("`{needle}` not in {apply}"));
+    let order = [
+        at("letkey=participate(&muttx).await?;"),
+        at("matchaccounting.advance_from(&muttx,&key,run.v1).await{"),
+        at("apply_capital_base_recalibration_participating(&muttx,&key,&envelope).await"),
+        at("sqlx::query_as(RECEIPT)"),
+        at("tx.commit()"),
+        at("held.finished=true;"),
+    ];
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}: {apply}");
+    assert_eq!(apply.matches("held.finished=true;").count(), 1, "{apply}");
     assert!(
         daemon.contains("letaccounting=self.position_manager.read().await.balance_accounting();")
     );
