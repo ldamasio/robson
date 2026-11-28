@@ -1039,7 +1039,13 @@ fn package5a_owners_stay_dormant_or_bounded() {
     let leg_facts_sql = "venue_ledger_store/leg_facts.sql";
     let expected: BTreeSet<String> = cash_sql
         .iter()
-        .chain([&barrier, &trades, &leg_facts_sql])
+        .chain([
+            &barrier,
+            &trades,
+            &leg_facts_sql,
+            &"boundary/context.sql",
+            &"boundary/digest.sql",
+        ])
         .chain(&writer)
         .chain(&reanchor_sql)
         .map(|file| file.to_string())
@@ -1057,7 +1063,9 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(naming("INSERT INTO accounting_invalidations"), only(trades));
     // 8l-3a: E(t) and the cash predicates run on their caller's connection
     // and have no production caller yet (8l-3b, 8l-8, 8p, 8n).
-    assert_eq!(outside("read_cash_state", "venue_ledger_store/cash"), none);
+    let boundary_readers: BTreeSet<String> =
+        ["boundary/context.rs", "boundary/validity.rs"].map(String::from).into();
+    assert_eq!(outside("read_cash_state", "venue_ledger_store/cash"), boundary_readers);
     assert_eq!(outside("CASH_STATE", "venue_ledger_store/cash"), none);
     // 8l-3b: the cash writer is declared; 8k-3c's dormant route is its one
     // caller (8k-3d's task calls the route).
@@ -1073,18 +1081,27 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(outside("CashReanchor", "venue_ledger_store/cash"), only("api/cash_reanchor.rs"));
     let service: BTreeSet<String> = [reanchor, commit].map(String::from).into();
     assert_eq!(naming("CashReanchor {"), service);
-    // 8p-1: S8-5's tables are migrations; 8p-2's boundary owner is the one
-    // production text naming any of them. It inserts the pending snapshot
-    // rows and reads the activation basis 8m will write, on the bounds of
-    // balance_accounting.rs; the other three wait for 8p-5..9.
-    assert_eq!(naming("boundary_snapshots"), only("boundary.rs"));
-    assert_eq!(naming("activation_bases"), only("boundary.rs"));
-    let later = [
-        "boundary_reopenings",
-        "boundary_snapshot_revisions",
-        "boundary_carried_legs",
-    ];
-    assert_eq!(later.iter().flat_map(|table| naming(table)).collect::<BTreeSet<_>>(), none);
+    // 8p-2 writes pending rows; 8p-5 locks its exact row and writes its
+    // revision and carried legs; 8p-8 reads the revision and actual inputs.
+    let names = |files: &[&str]| files.iter().map(|file| file.to_string()).collect::<BTreeSet<_>>();
+    let context = "boundary/context.sql";
+    let writes = "boundary/completion_writes.rs";
+    let validity = "boundary/validity_head.sql";
+    assert_eq!(naming("boundary_snapshots"), names(&["boundary.rs", context, writes, validity]));
+    assert_eq!(naming("activation_bases"), names(&["boundary.rs", context, validity]));
+    assert_eq!(naming("boundary_snapshot_revisions"), names(&[context, writes, validity]));
+    assert_eq!(naming("boundary_carried_legs"), only(writes));
+    assert_eq!(naming("boundary_reopenings"), none);
+    assert_eq!(naming("write_completion("), only(writes));
+    assert_eq!(outside("boundary::validity", "boundary/"), none);
+    assert_eq!(outside("boundary::context", "boundary/"), none);
+    assert!(squeeze(&source(writes)).contains("_key:&Participating"));
+    let context_sql = source(context);
+    assert!(context_sql.contains("FOR UPDATE OF s"));
+    assert!(["INSERT INTO", "UPDATE public.", "DELETE FROM"]
+        .iter()
+        .all(|x| !context_sql.contains(x)));
+    assert_eq!(naming("digest.sql"), only("boundary/validity.rs"));
     let boundary = squeeze(&source("boundary.rs"));
     assert!(boundary.contains("sqlx::query(BOUNDS)"), "{boundary}");
     assert!(!boundary.contains("set_config"), "only the ledger's bounds: {boundary}");
@@ -1096,7 +1113,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // 8l-2: the barrier runs on its caller's connection, and neither it nor
     // the gate's invalidity marks has a production caller yet (8l-3, 8l-7,
     // 8l-8, 8n).
-    assert_eq!(outside("read_settlement", "venue_ledger_store/settlement.rs"), none);
+    assert_eq!(outside("read_settlement", "venue_ledger_store/settlement.rs"), boundary_readers);
     // 8l-3b's context read embeds the barrier (one statement, PLAN-r4 §6.4)
     // and its final qualification reads the marks; the writer is dormant.
     // 8k-3a's dormant capture reads them before pre and after post.
