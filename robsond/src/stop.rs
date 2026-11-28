@@ -873,7 +873,6 @@ mod tests {
         }
 
         let (backend, journal) = stub_journal();
-        let journal = Arc::new(journal);
         let marker = Marker::default();
         let spot = VenueId::new(VenueId::BINANCE_SPOT);
         let accounting = BalanceAccounting::for_daemon(
