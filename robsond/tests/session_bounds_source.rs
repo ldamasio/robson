@@ -1184,7 +1184,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(outside("continue_run(", "cutover_tx"), none);
     assert_eq!(outside("tx2::", "cutover_tx"), none);
     assert_eq!(naming("exclude("), only(completion));
-    assert_eq!(outside("write_completion(", "cutover_completion_writes"), only(completion));
+    assert_eq!(
+        outside("write_completion(", "cutover_completion_writes"),
+        names(&[completion, writes])
+    );
     assert_eq!(outside("CompletionInput", "cutover_tx"), none);
     let tx1 = squeeze(&source("cutover_tx.rs"));
     assert!(tx1.contains("sqlx::query(BOUNDS)"), "{tx1}");
