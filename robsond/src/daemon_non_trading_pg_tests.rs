@@ -1,8 +1,11 @@
 #![cfg(all(test, feature = "postgres"))]
 //! PS-1: the non-trading Spot start kind on the daemon (PLAN-r4 §6.1, §6.2,
-//! §6.9): the constructor's refusals, an ordinary epoch with F seeded, the
-//! stop before the TIME owner with no wire I/O, and the unchanged refusal of
-//! a Spot daemon built without a start kind.
+//! §6.9): the constructor's refusals, its epoch with F seeded, and the
+//! unchanged refusal of a Spot daemon built without a start kind. PS-6: the
+//! start composes its budget, TIME owner and reads on that epoch, hands the
+//! stop its owner, refuses whole on a refused bootstrap, and sends nothing
+//! before its first scheduled cycle. The cases that start it run only with
+//! crash-points, on a loopback client: none can reach a real venue.
 
 use std::sync::Arc;
 
@@ -10,16 +13,11 @@ use robson_connectors::{
     binance::{spot::BinanceSpotAdapter, usdm::BinanceExchangeAdapter},
     binance_rest::BinanceRestClient,
 };
-use robson_exec::{
-    gate::{IncidentReason, ReadOnlyReason},
-    StubOhlcv, StubTradeFeed,
-};
+use robson_exec::{gate::ReadOnlyReason, StubOhlcv, StubTradeFeed};
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use uuid::Uuid;
 
 use crate::{Config, Daemon, DaemonError};
-
-const NOT_WIRED: &str = "Spot TIME owner not wired";
 
 fn config(tenant: Option<Uuid>) -> Config {
     let mut config = Config::test();
@@ -120,136 +118,254 @@ async fn a_spot_daemon_without_a_start_kind_still_refuses(pool: PgPool) {
     assert_eq!(epochs, 0, "no epoch without a start kind");
 }
 
-/// A non-trading start inserts an ordinary epoch, seeds the gate and F from
-/// it, then stops before the TIME owner (until PS-6): no venue request, the
-/// epoch left unmarked. Each start is unclean, the first for want of a
-/// predecessor and the second for its unmarked one: `unclean_start` is open
-/// and the fence closed, and every mutation is refused.
-#[sqlx::test(migrations = "../migrations")]
-#[ignore = "requires DATABASE_URL"]
-async fn a_non_trading_start_inserts_an_ordinary_epoch_then_stops(pool: PgPool) {
-    #[cfg(feature = "crash-points")]
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    #[cfg(feature = "crash-points")]
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let tenant = Uuid::now_v7();
-    for (start, why) in [(1_i64, "no_predecessor"), (2, "no_marker")] {
-        #[cfg(feature = "crash-points")]
+/// PS-6: the non-trading start run on PG16 with a loopback client. Every
+/// start here is unclean, so its budget holds every request and its owner's
+/// first cycle until start + 120 s: no case waits that long, and each checks
+/// its listener took no connection.
+#[cfg(feature = "crash-points")]
+mod composed {
+    use std::time::Duration;
+
+    use robson_exec::gate::IncidentReason;
+    use tokio::{net::TcpListener, time::Instant};
+
+    use super::*;
+    use crate::{
+        stop::{run_stop_with_clock, MarkerWrite, StopRequest, StopResult, StopTimings},
+        venue_budget::BudgetError,
+        venue_clock_http::TimeError,
+        DaemonResult,
+    };
+
+    /// A non-trading daemon of `tenant` on `pool`, its closed client bound to
+    /// `listener`.
+    fn on_loopback(
+        listener: &TcpListener,
+        pool: &PgPool,
+        tenant: Uuid,
+    ) -> Daemon<BinanceSpotAdapter, robson_store::MemoryStore> {
         let closed = Arc::new(BinanceRestClient::with_harness_base_url(
-            base.clone(),
+            format!("http://{}", listener.local_addr().unwrap()),
             "fixture-key".into(),
             "fixture-secret".into(),
         ));
-        #[cfg(not(feature = "crash-points"))]
-        let closed = client();
         let venue = Arc::new(BinanceSpotAdapter::non_trading(Arc::clone(&closed)).unwrap());
-        let daemon = spot(Some(tenant), Arc::new(pool.clone()), closed, venue).unwrap();
+        spot(Some(tenant), Arc::new(pool.clone()), closed, venue).unwrap()
+    }
+
+    async fn sent_nothing(listener: &TcpListener) -> bool {
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    }
+
+    async fn count(pool: &PgPool, sql: &str, tenant: Uuid) -> i64 {
+        sqlx::query_scalar(sql).bind(tenant).fetch_one(pool).await.unwrap()
+    }
+
+    const EPOCHS: &str = "SELECT count(*) FROM process_epochs WHERE tenant_id=$1";
+    const MARKED: &str = "SELECT count(clean_stop_at) FROM process_epochs WHERE tenant_id=$1";
+    const BUDGET_EPOCHS: &str = "SELECT count(*) FROM budget_epochs b \
+         JOIN process_epochs p ON p.epoch_id = b.process_epoch WHERE p.tenant_id=$1";
+    const SAMPLES: &str = "SELECT count(*) FROM clock_samples c \
+         JOIN process_epochs p ON p.epoch_id = c.process_epoch WHERE p.tenant_id=$1";
+
+    /// Drive `run` until its start has written its budget epoch (the
+    /// `epochs`th of `tenant`), then a while longer with it still running,
+    /// for the rest of the composition (no further statement but a stored
+    /// pause's restoration), then ask for the stop: the run's result.
+    async fn stop_once_composed<F>(
+        run: &mut F,
+        stop: &StopRequest,
+        pool: &PgPool,
+        tenant: Uuid,
+        epochs: i64,
+    ) -> DaemonResult<()>
+    where
+        F: std::future::Future<Output = DaemonResult<()>> + Unpin,
+    {
+        let composed = async {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while count(pool, BUDGET_EPOCHS, tenant).await < epochs {
+                assert!(Instant::now() < deadline, "the start never wrote its budget epoch");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            started = &mut *run => panic!("the start ended before its stop: {started:?}"),
+            () = composed => {},
+        }
+        if let Ok(started) = tokio::time::timeout(Duration::from_millis(500), &mut *run).await {
+            panic!("the start ended before its stop: {started:?}");
+        }
+        stop.ask();
+        run.await
+    }
+
+    /// A non-trading start inserts its epoch, seeds the gate and F from it,
+    /// writes that epoch's budget row and runs its TIME owner until the stop,
+    /// which joins it. Each start is unclean, the first for want of a
+    /// predecessor and the second for its unmarked one: `unclean_start` is
+    /// open and the fence closed, so the stop leaves the epoch unmarked, and
+    /// every mutation is refused. Nothing is sent, no sample stored.
+    #[sqlx::test(migrations = "../migrations")]
+    #[ignore = "requires DATABASE_URL"]
+    async fn a_non_trading_start_runs_its_owner_until_the_stop(pool: PgPool) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let tenant = Uuid::now_v7();
+        for (start, why) in [(1_i64, "no_predecessor"), (2, "no_marker")] {
+            let daemon = on_loopback(&listener, &pool, tenant);
+            let journal = Arc::clone(&daemon.order_journal);
+            let stop = StopRequest::default();
+            let mut run = Box::pin(daemon.run_until(stop.clone()));
+            let started = stop_once_composed(&mut run, &stop, &pool, tenant, start).await;
+            assert!(started.is_ok(), "{started:?}");
+            let marked = count(&pool, MARKED, tenant).await;
+            assert_eq!((count(&pool, EPOCHS, tenant).await, marked), (start, 0), "unmarked");
+            assert_eq!(count(&pool, BUDGET_EPOCHS, tenant).await, start, "one budget epoch each");
+            let gate = journal.gate();
+            assert_eq!(gate.epoch().and_then(|view| view.unclean_reason), Some(why));
+            assert_eq!(gate.read_only(), Some(ReadOnlyReason::NonTrading));
+            let unclean =
+                gate.open_incidents().iter().any(|i| i.reason == IncidentReason::UncleanStart);
+            assert!(unclean && gate.fenced(), "start {start}");
+            assert!(gate.mutation("POST /api/v3/order").is_err());
+        }
+        assert_eq!(count(&pool, SAMPLES, tenant).await, 0, "no TIME sample");
+        assert!(sent_nothing(&listener).await, "a non-trading start sent nothing");
+    }
+
+    /// The start's preparation, alone: it hands back the epoch's marker, the
+    /// spawned TIME owner's closing and the reads together, never part of
+    /// them. The reads are on the start's budget (an unclean start's holds
+    /// every request), and the stop joins the owner before its final checks.
+    #[sqlx::test(migrations = "../migrations")]
+    #[ignore = "requires DATABASE_URL"]
+    async fn a_non_trading_preparation_hands_over_its_owner_and_reads(pool: PgPool) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let tenant = Uuid::now_v7();
+        let daemon = on_loopback(&listener, &pool, tenant);
         let journal = Arc::clone(&daemon.order_journal);
-        let started = Box::pin(daemon.run_until(crate::stop::StopRequest::default())).await;
-        assert!(
-            matches!(&started, Err(DaemonError::Config(reason)) if reason == NOT_WIRED),
-            "{started:?}"
-        );
-        let gate = journal.gate();
-        let (epochs, marked): (i64, i64) = sqlx::query_as(
-            "SELECT count(*), count(clean_stop_at) FROM process_epochs WHERE tenant_id=$1",
+        let prepared = daemon.prepare_start(&journal).await.unwrap();
+        let (Some(marker), Some(clock), Some(reads)) =
+            (prepared.marker, prepared.clock, prepared.reads)
+        else {
+            panic!("a partial attachment");
+        };
+        assert_eq!(count(&pool, BUDGET_EPOCHS, tenant).await, 1);
+        let read = reads.rules(Instant::now() + Duration::from_secs(1)).await;
+        assert!(matches!(read, Err(TimeError::Budget(BudgetError::Deferred))), "{read:?}");
+        let report = run_stop_with_clock(
+            &journal,
+            Instant::now(),
+            || {},
+            Some(&*marker),
+            Some(&*clock),
+            StopTimings::default(),
+        )
+        .await;
+        let ended = (report.result, report.marker);
+        assert_eq!(ended, (StopResult::IncidentOpen, MarkerWrite::NotAttempted));
+        drop(reads);
+        assert_eq!(count(&pool, MARKED, tenant).await, 0);
+        assert!(sent_nothing(&listener).await, "nothing sent");
+    }
+
+    /// A refused bootstrap (a stored `unresolved` pause) refuses the whole
+    /// start: its epoch is in, unmarked, but no budget epoch, no owner and
+    /// nothing sent.
+    #[sqlx::test(migrations = "../migrations")]
+    #[ignore = "requires DATABASE_URL"]
+    async fn a_refused_bootstrap_refuses_the_whole_start(pool: PgPool) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let tenant = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO venue_pauses(tenant_id,venue_id,status,code,pause_state,observation_id,
+                 original_domain,observed_tick,duration_ns,restoration_domain,restoration_anchor,
+                 deadline_tick,until_at,recorded_at)
+             VALUES ($1,'binance:spot',429,NULL,'unresolved',$2,
+                 NULL,NULL,NULL,NULL,NULL,NULL,NULL,now())",
         )
         .bind(tenant)
-        .fetch_one(&pool)
+        .bind(Uuid::now_v7())
+        .execute(&pool)
         .await
         .unwrap();
-        assert_eq!((epochs, marked), (start, 0), "an ordinary epoch, left unmarked");
-        assert_eq!(gate.epoch().and_then(|view| view.unclean_reason), Some(why));
-        assert_eq!(gate.read_only(), Some(ReadOnlyReason::NonTrading));
-        let unclean =
-            gate.open_incidents().iter().any(|i| i.reason == IncidentReason::UncleanStart);
-        assert!(unclean && gate.fenced(), "start {start}");
-        assert!(gate.mutation("POST /api/v3/order").is_err());
+        let daemon = on_loopback(&listener, &pool, tenant);
+        let started = Box::pin(daemon.run_until(StopRequest::default())).await;
+        assert!(
+            matches!(&started, Err(DaemonError::Config(reason))
+                if reason == "Spot non-trading budget refused: Deferred"),
+            "{started:?}"
+        );
+        assert_eq!(
+            (count(&pool, EPOCHS, tenant).await, count(&pool, MARKED, tenant).await),
+            (1, 0)
+        );
+        assert_eq!(count(&pool, BUDGET_EPOCHS, tenant).await, 0, "no budget epoch");
+        assert!(sent_nothing(&listener).await, "nothing sent");
     }
-    #[cfg(feature = "crash-points")]
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
-            .await
-            .is_err(),
-        "a non-trading start sent nothing"
-    );
-}
 
-/// 5a: a non-trading start's epoch is a balance account's (8l-3b's
-/// `start_balance_epoch` behind PS-1's seam). Its transaction takes the
-/// tenant's accounting rows first, so while another transaction holds them
-/// the start waits on exactly that statement and inserts no epoch; once they
-/// are released it inserts its epoch and stops as before.
-#[sqlx::test(migrations = "../migrations")]
-#[ignore = "requires DATABASE_URL"]
-async fn a_non_trading_start_takes_the_accounting_rows_before_its_epoch(pool: PgPool) {
-    use std::time::{Duration, Instant};
-    async fn epochs(pool: &PgPool, tenant: Uuid) -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM process_epochs WHERE tenant_id=$1")
-            .bind(tenant)
-            .fetch_one(pool)
-            .await
-            .unwrap()
-    }
-    let tenant = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO accounting_state (tenant_id, venue_id, budget_model) \
-         VALUES ($1, 'binance:spot', 'net_from_start_non_expanding_v1')",
-    )
-    .bind(tenant)
-    .execute(&pool)
-    .await
-    .unwrap();
-    let mut held = pool.begin().await.unwrap();
-    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *held)
+    /// 5a: a non-trading start's epoch is a balance account's (8l-3b's
+    /// `start_balance_epoch` behind PS-1's seam). Its transaction takes the
+    /// tenant's accounting rows first, so while another transaction holds
+    /// them the start waits on exactly that statement and inserts no epoch;
+    /// once they are released it inserts its epoch, composes and runs until
+    /// its stop.
+    #[sqlx::test(migrations = "../migrations")]
+    #[ignore = "requires DATABASE_URL"]
+    async fn a_non_trading_start_takes_the_accounting_rows_before_its_epoch(pool: PgPool) {
+        let tenant = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO accounting_state (tenant_id, venue_id, budget_model) \
+             VALUES ($1, 'binance:spot', 'net_from_start_non_expanding_v1')",
+        )
+        .bind(tenant)
+        .execute(&pool)
         .await
         .unwrap();
-    let rows = crate::balance_accounting::ACCOUNTING_ROWS;
-    sqlx::query(rows).bind(tenant).fetch_all(&mut *held).await.unwrap();
-    #[cfg(feature = "crash-points")]
-    let closed = Arc::new(BinanceRestClient::with_harness_base_url(
-        "http://127.0.0.1:9".into(),
-        "fixture-key".into(),
-        "fixture-secret".into(),
-    ));
-    #[cfg(not(feature = "crash-points"))]
-    let closed = client();
-    let venue = Arc::new(BinanceSpotAdapter::non_trading(Arc::clone(&closed)).unwrap());
-    let daemon = spot(Some(tenant), Arc::new(pool.clone()), closed, venue).unwrap();
-    let mut start = Box::pin(daemon.run_until(crate::stop::StopRequest::default()));
-    // The start's backend waits behind the holder on the accounting rows'
-    // statement: an ordinary epoch never runs it, and nothing else on this
-    // start's path does.
-    let waits = async {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let waiters: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity \
-                 WHERE $1 = ANY(pg_blocking_pids(pid)) AND query = $2",
-            )
-            .bind(holder)
-            .bind(rows)
-            .fetch_one(&pool)
+        let mut held = pool.begin().await.unwrap();
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *held)
             .await
             .unwrap();
-            if waiters == 1 {
-                break;
+        let rows = crate::balance_accounting::ACCOUNTING_ROWS;
+        sqlx::query(rows).bind(tenant).fetch_all(&mut *held).await.unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let daemon = on_loopback(&listener, &pool, tenant);
+        let stop = StopRequest::default();
+        let mut start = Box::pin(daemon.run_until(stop.clone()));
+        // The start's backend waits behind the holder on the accounting rows'
+        // statement: an ordinary epoch never runs it, and nothing else on this
+        // start's path does.
+        let waits = async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let waiters: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid)) AND query = $2",
+                )
+                .bind(holder)
+                .bind(rows)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if waiters == 1 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the start never waited on the accounting rows");
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            assert!(Instant::now() < deadline, "the start never waited on the accounting rows");
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        tokio::select! {
+            started = &mut start => panic!("the start ended while the rows were held: {started:?}"),
+            () = waits => {},
         }
-    };
-    tokio::select! {
-        started = &mut start => panic!("the start ended while the rows were held: {started:?}"),
-        () = waits => {},
+        assert_eq!(count(&pool, EPOCHS, tenant).await, 0, "no epoch while the rows are held");
+        held.rollback().await.unwrap();
+        let started = stop_once_composed(&mut start, &stop, &pool, tenant, 1).await;
+        assert!(started.is_ok(), "{started:?}");
+        assert_eq!(count(&pool, EPOCHS, tenant).await, 1, "its epoch once the rows are free");
+        assert!(sent_nothing(&listener).await, "nothing sent");
     }
-    assert_eq!(epochs(&pool, tenant).await, 0, "no epoch while the rows are held");
-    held.rollback().await.unwrap();
-    let started = start.await;
-    assert!(
-        matches!(&started, Err(DaemonError::Config(reason)) if reason == NOT_WIRED),
-        "{started:?}"
-    );
-    assert_eq!(epochs(&pool, tenant).await, 1, "its epoch once the rows are free");
 }

@@ -256,10 +256,9 @@ enum SpotStart {
     None,
     /// The epoch package 4's supervised startup already recorded (test-only).
     Supervised(crate::process_epoch::EpochStart),
-    /// An ordinary epoch with every venue mutation refused; the closed client
-    /// the TIME owner and the budgeted reads will use (PS-6).
+    /// A balance account's epoch with every venue mutation refused; the
+    /// closed client its TIME owner and its budgeted reads use (PS-6).
     NonTrading {
-        #[allow(dead_code, reason = "PS-6 builds the TIME owner and reads on it")]
         client: Arc<robson_connectors::BinanceRestClient>,
     },
 }
@@ -268,6 +267,10 @@ struct PreparedStart {
     marker: Option<Box<dyn StopMarker>>,
     #[cfg(feature = "postgres")]
     clock: Option<Arc<crate::venue_clock_owner::ClockClosing>>,
+    /// A non-trading start's budgeted reads, on its TIME owner's handle
+    /// (PS-6); `None` on every other start.
+    #[cfg(feature = "postgres")]
+    reads: Option<crate::venue_clock_owner::reads::SpotReads>,
 }
 
 /// Writes the clean-stop marker on this process's epoch.
@@ -283,6 +286,51 @@ impl StopMarker for EpochMarker {
     async fn mark_clean(&self) -> Result<(), String> {
         crate::process_epoch::mark_clean_stop(&self.pool, self.epoch).await
     }
+}
+
+/// A non-trading start's TIME owner and budgeted reads on its committed epoch
+/// (PS-6), in order: the native clock; the budget's bootstrap, which writes
+/// this epoch's `budget_epochs` row and restores a stored pause (5 s at
+/// most); the owner, its store bound to the epoch; the reads on its handle,
+/// its client and its budget. The owner is spawned last, once nothing more
+/// can fail, and the stop that joins it is its only owner; its first request
+/// is at start + 61 s (+ 121 s after an unclean start). A refusal on the way
+/// spawns nothing.
+#[cfg(feature = "postgres")]
+async fn non_trading_owner(
+    pool: &sqlx::PgPool,
+    tenant_id: uuid::Uuid,
+    start: &crate::process_epoch::EpochStart,
+    client: &Arc<robson_connectors::BinanceRestClient>,
+) -> DaemonResult<(
+    Arc<crate::venue_clock_owner::ClockClosing>,
+    crate::venue_clock_owner::reads::SpotReads,
+)> {
+    use crate::{
+        venue_budget::{bootstrap, Trace},
+        venue_clock_owner::{reads::SpotReads, ClockOwner},
+    };
+    let refused = |what: &str, reason: String| {
+        DaemonError::Config(format!("Spot non-trading {what} refused: {reason}"))
+    };
+    let native = robson_exec::venue_clock::NativeClock::initialize();
+    let clock = Arc::new(native.map_err(|error| refused("clock", format!("{error:?}")))?);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let budget =
+        bootstrap::non_trading(pool, tenant_id, start, &clock, deadline, &Trace::default())
+            .await
+            .map_err(|error| refused("budget", format!("{error:?}")))?;
+    let owner = ClockOwner::non_trading(
+        Arc::clone(&clock),
+        Arc::clone(client),
+        pool,
+        tenant_id,
+        start,
+        &budget,
+    )
+    .map_err(|error| refused("TIME owner", format!("{error:?}")))?;
+    let reads = SpotReads::new(owner.handle(), Arc::clone(client), budget);
+    Ok((owner.spawn(), reads))
 }
 
 /// Keep writing what did not land, and publish the journal's gauges.
@@ -685,7 +733,9 @@ impl<E: Venue + 'static> Daemon<E, MemoryStore> {
     /// is set and `client` (the venue's own, from the Spot adapter's
     /// non-trading constructor) is closed to unbudgeted requests.
     /// Its journal refuses every batch and its gate every mutation, from
-    /// before the journal is shared; its start inserts an ordinary epoch.
+    /// before the journal is shared. Its start inserts a balance account's
+    /// epoch, then composes its budget, its TIME owner and its budgeted reads
+    /// (PS-6), and runs neither the trading startup nor its workers.
     #[cfg(feature = "postgres")]
     pub fn non_trading_spot(
         config: Config,
@@ -1083,6 +1133,20 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
             stopping
         };
 
+        // PS-6: a non-trading start runs neither the trading startup nor its
+        // workers; its gate refuses every mutation and its client every
+        // unbudgeted request. It keeps its reads, and the stop its TIME owner,
+        // until the stop has its result.
+        #[cfg(feature = "postgres")]
+        if let Some(reads) = prepared_start.reads {
+            let report = stopping.await.map_err(|error| {
+                DaemonError::Config(format!("The stop task ended abnormally: {error}"))
+            })?;
+            drop(reads);
+            let _ = tokio::time::timeout_at(report.deadline, self.shutdown()).await;
+            return Ok(());
+        }
+
         // The startup phase holds the startup slot's permit throughout; the
         // startup scan and startup recovery run under it. Then the API, the
         // workers and the main loop. Neither is waited for once the stop has
@@ -1453,7 +1517,7 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
         let (Some(pool), Some(tenant_id)) = (&self.pg_pool, self.config.projection.tenant_id)
         else {
             refuse_an_epochless_venue(self.exchange.id())?;
-            return Ok(PreparedStart { marker: None, clock: None });
+            return Ok(PreparedStart { marker: None, clock: None, reads: None });
         };
         let spot = self.exchange.id().as_str() == robson_exec::venue::VenueId::BINANCE_SPOT;
         let ordinary =
@@ -1485,11 +1549,21 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
             .await
             .event_streams()
             .set_epoch(start.epoch.epoch_id);
-        // A non-trading start stops here until PS-6 wires its TIME owner, its
-        // budget and its reads: no wire I/O, its epoch left unmarked.
-        if matches!(self.spot_start, SpotStart::NonTrading { .. }) {
+        let marker: Box<dyn StopMarker> = Box::new(EpochMarker {
+            pool: Arc::clone(pool),
+            epoch: start.epoch,
+        });
+        // PS-6: a non-trading start's owner and reads on the epoch just
+        // committed. A refusal on the way spawns nothing, sends nothing and
+        // leaves the epoch unmarked.
+        if let SpotStart::NonTrading { client } = &self.spot_start {
             crate::metrics::REFUSED_MUTATIONS.with_label_values(&["non_trading"]);
-            return Err(DaemonError::Config("Spot TIME owner not wired".into()));
+            let (clock, reads) = non_trading_owner(pool, tenant_id, &start, client).await?;
+            return Ok(PreparedStart {
+                marker: Some(marker),
+                clock: Some(clock),
+                reads: Some(reads),
+            });
         }
         // I1's real component is exercised only from an isolated controlled
         // source. Production C2/2b/final audit is still unavailable: refuse
@@ -1500,11 +1574,9 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
             })?;
         }
         Ok(PreparedStart {
-            marker: Some(Box::new(EpochMarker {
-                pool: Arc::clone(pool),
-                epoch: start.epoch,
-            })),
+            marker: Some(marker),
             clock: None,
+            reads: None,
         })
     }
 

@@ -630,14 +630,14 @@ fn every_daemon_pool_and_connection_is_built_where_the_bounds_reach_it() {
         // and the pause restoration (300 ms lock, 1 s statement, 1 s idle at
         // startup).
         ("venue_budget/restore.rs", "", "existing_pause"),
-        // PS-2a's non-trading budget bootstrap (no production caller until
-        // PS-6 composes the non-trading start): one raw connection from the
+        // PS-2a's non-trading budget bootstrap (composed only by PS-6's
+        // non-trading start, which `main` does not build): one raw connection from the
         // pool's options with 300 ms lock, 1 s statement and 1 s idle at
         // startup, then sql/settings.sql checked; 5 s overall with the
         // restoration.
         ("venue_budget/bootstrap.rs", "", "observe_non_trading"),
         // PS-2b's pause keeper write (spawned only by PS-3's non-trading
-        // TIME owner, itself without a production caller until PS-6): one
+        // TIME owner, built only by PS-6's non-trading start): one
         // raw connection at a time from the pool's options with 300 ms lock,
         // 1 s statement and 1 s idle at startup, sql/settings.sql checked,
         // 2 s per write; its lost-ACK confirmation opens one fresh one alike.
@@ -1183,22 +1183,25 @@ fn package5a_owners_stay_dormant_or_bounded() {
 }
 
 /// PS-2a's non-trading budget bootstrap (its connection owner is allowed
-/// above), the budget it builds and PS-3's TIME owner on it have no
-/// production caller until PS-6 composes the non-trading start.
+/// above), the budget it builds, PS-3's TIME owner on it and PS-5b's reads
+/// are composed only by the daemon's non-trading start (PS-6), which `main`
+/// does not build.
 #[test]
-fn ps2a_non_trading_budget_stays_dormant() {
+fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
     let sources = production_sources();
     // PS-3: the TIME owner's non-trading constructor takes the budget and its
-    // TIME handle; nothing else does, and nothing calls the constructor yet.
-    // PS-5b: the read owner holds the same budget; nothing constructs it yet.
+    // TIME handle; nothing else does. PS-5b: the read owner holds the same
+    // budget. PS-6: the daemon's non-trading start alone builds all three.
     let (clock, reads) = ("venue_clock_owner.rs", "venue_clock_owner/reads.rs");
+    let daemon = "daemon.rs";
     for (needle, owners) in [
         ("observe_non_trading", &[][..]),
-        ("bootstrap::non_trading(", &[]),
+        ("bootstrap::non_trading(", &[daemon]),
         ("NonTradingBudget", &[clock, reads]),
         (".time_owner()", &[clock]),
-        ("ClockOwner::non_trading(", &[]),
-        ("SpotReads::new(", &[]),
+        ("ClockOwner::non_trading(", &[daemon]),
+        ("SpotReads::new(", &[daemon]),
+        ("non_trading_spot(", &[daemon]),
     ] {
         let outside: BTreeSet<&str> = sources
             .iter()
@@ -1210,6 +1213,37 @@ fn ps2a_non_trading_budget_stays_dormant() {
     }
     let owner = source("venue_clock_owner.rs");
     assert_eq!(owner.matches(".time_owner()").count(), 1, "{owner}");
+    // PS-6's order, once each, in one function: the budget, the owner on it,
+    // the reads on the owner's handle, then the owner's spawn as its result.
+    let text = source(daemon);
+    for needle in [
+        "bootstrap::non_trading(",
+        "ClockOwner::non_trading(",
+        "SpotReads::new(",
+    ] {
+        assert_eq!(text.matches(needle).count(), 1, "{needle}");
+    }
+    let at = |text: &str, needle: &str| {
+        text.find(needle).unwrap_or_else(|| panic!("`{needle}` not in {text}"))
+    };
+    let compose = squeeze(&function(&text, "async fn non_trading_owner("));
+    let steps = [
+        "NativeClock::initialize()",
+        "bootstrap::non_trading(",
+        "ClockOwner::non_trading(",
+        "SpotReads::new(owner.handle(),",
+    ];
+    assert!(steps.windows(2).all(|w| at(&compose, w[0]) < at(&compose, w[1])), "{compose}");
+    assert!(compose.ends_with("Ok((owner.spawn(),reads))}"), "{compose}");
+    // Its only caller is the non-trading branch of the epoch's start, after
+    // the gate's epoch; a non-trading start then waits only for the stop.
+    let start = squeeze(&function(&text, "async fn start_epoch(&self)"));
+    let branch = at(&start, "ifletSpotStart::NonTrading{client}=&self.spot_start{");
+    let composed = at(&start, "non_trading_owner(pool,tenant_id,&start,client)");
+    assert!(at(&start, "begin_epoch(") < branch && branch < composed, "{start}");
+    let run = squeeze(&function(&text, "pub async fn run_until("));
+    let waits = at(&run, "ifletSome(reads)=prepared_start.reads{");
+    assert!(waits < at(&run, "journal.acquire(OperationKind::Startup)"), "{run}");
     // Its one connection inherits the pool's bounds and tightens them at
     // startup, before its first statement.
     let observe = squeeze(&function(

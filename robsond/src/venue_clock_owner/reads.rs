@@ -8,7 +8,10 @@
 //! At most four reads are in flight: a fifth is refused at once, never
 //! queued. Every wait ends at the caller's deadline, and dropping a read
 //! returns its slot and permits and refunds a charge not yet handed off.
-#![allow(dead_code, reason = "no production caller until PS-6")]
+#![allow(
+    dead_code,
+    reason = "PS-6 builds it; no production read until its consumers"
+)]
 
 use std::{future::Future, pin::Pin, task::Poll};
 
@@ -116,7 +119,7 @@ impl Read {
 
 impl SpotReads {
     /// The read owner of a non-trading start, on its TIME owner's handle,
-    /// its closed client and its budget. No production caller until PS-6.
+    /// its closed client and its budget, built by that start (PS-6).
     pub(crate) fn new(
         handle: ClockHandle,
         client: Arc<BinanceRestClient>,
