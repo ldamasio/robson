@@ -142,7 +142,7 @@ pub(crate) async fn complete(
         Ok(result) => result?,
         Err(_) if committing.load(Ordering::Relaxed) => {
             return Err(Refusal::Uncertain(
-                "commit acknowledgement exceeded the client deadline".into(),
+                "boundary completion acknowledgement exceeded the client deadline".into(),
             ));
         },
         Err(_) => return Err(Refusal::Deadline),
