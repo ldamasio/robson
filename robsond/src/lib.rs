@@ -106,6 +106,11 @@ mod cutover_report;
 #[cfg(feature = "postgres")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod cutover_observation;
+// ADR-0056 step 8m-5b: the completion's writes on its caller's transaction;
+// 8m-5's completion transaction calls them.
+#[cfg(feature = "postgres")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod cutover_completion_writes;
 #[cfg(feature = "postgres")]
 pub mod db_session;
 #[cfg(feature = "postgres")]
