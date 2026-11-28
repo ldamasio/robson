@@ -124,8 +124,22 @@ async fn send(app: &Router, token: Option<&str>, post: Option<Value>) -> (Status
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn the_api_certifies_a_zero_basis_cutover_and_stops_cleanly(pool: PgPool) -> Result<()> {
-    let mut rig = Rig::new(pool).await?;
-    set_rehearsal_quote(&mut rig)?;
+    certify_through_api(pool, Decimal::ZERO).await
+}
+
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn the_api_certifies_a_positive_basis_without_a_cutover_month_snapshot(
+    pool: PgPool,
+) -> Result<()> {
+    certify_through_api(pool, Decimal::from(2000)).await
+}
+
+async fn certify_through_api(pool: PgPool, previous: Decimal) -> Result<()> {
+    let mut rig = Rig::with_reset(pool, previous).await?;
+    if previous.is_zero() {
+        set_rehearsal_quote(&mut rig)?;
+    }
     let tenant = rig.tenant();
     let spot = VenueId::new(VenueId::BINANCE_SPOT);
     let epochs: Vec<(Uuid, i64, Option<i16>)> = sqlx::query_as(
@@ -182,6 +196,7 @@ async fn the_api_certifies_a_zero_basis_cutover_and_stops_cleanly(pool: PgPool) 
         .filter(|(asset, _)| asset == rig.symbol.quote())
         .map(|(_, held)| held.free + held.locked)
         .sum();
+    let expected_basis = quote.min(previous);
     let wire = CutoverWire::start(&rig.pool, tenant, &start, &account.uid, quote).await;
     let evidence = Arc::new(Loopback {
         venue: rig.venue.clone(),
@@ -251,7 +266,10 @@ async fn the_api_certifies_a_zero_basis_cutover_and_stops_cleanly(pool: PgPool) 
     .bind(cutover_id)
     .fetch_one(&rig.pool)
     .await?;
-    ensure!(state == ("complete".into(), Decimal::ZERO, true, true, true, 3, 1), "{state:?}");
+    ensure!(
+        state == ("complete".into(), expected_basis, true, true, true, 3, 1),
+        "{state:?}"
+    );
 
     // Stopping: no new run; the report still shows the complete run.
     let again = json!({ "report_hash": hash });
@@ -311,13 +329,43 @@ async fn the_api_certifies_a_zero_basis_cutover_and_stops_cleanly(pool: PgPool) 
         Vec::new(),
     );
 
-    rehearse_first_boundary(
-        &rig,
-        &EventStreams::default(),
-        &journal,
-        wire,
-        observed.sample_id,
-        quote,
-    )
-    .await
+    let streams = EventStreams::default();
+    if expected_basis.is_zero() {
+        rehearse_first_boundary(&rig, &streams, &journal, wire, observed.sample_id, quote).await
+    } else {
+        use chrono::Datelike as _;
+
+        use crate::{boundary::validity, venue_ledger_store::settlement::CommissionAssets};
+
+        let now = chrono::Utc::now();
+        let month = now.date_naive().with_day(1).unwrap();
+        let assets = [CommissionAssets {
+            symbol: "BTCUSDT",
+            base: "BTC",
+            quote: "USDT",
+        }];
+        let valid = validity::read(&rig.pool, &rig.accounting, &streams, month, now, &assets)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        ensure!(valid.invalid.is_none(), "{valid:?}");
+        ensure!(
+            valid.effective_basis == Some(expected_basis)
+                && valid.halt_basis == Some(expected_basis)
+        );
+        let snapshots: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM public.boundary_snapshots WHERE (tenant_id, venue_id, month) = ($1, $2, $3)",
+        )
+        .bind(tenant)
+        .bind(spot.as_str())
+        .bind(month)
+        .fetch_one(&rig.pool)
+        .await?;
+        ensure!(snapshots == 0);
+        ensure!(
+            journal.gate().mutation("rehearsal")
+                == Err(MutationRefused::ReadOnly(ReadOnlyReason::PreActivation))
+        );
+        wire.verify_and_stop(1).await;
+        Ok(())
+    }
 }

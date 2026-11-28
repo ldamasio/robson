@@ -1243,7 +1243,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // 8l-2: the barrier runs on its caller's connection, and neither it nor
     // the gate's invalidity marks has a production caller yet (8l-3, 8l-7,
     // 8l-8, 8n).
-    assert_eq!(outside("read_settlement", "venue_ledger_store/settlement.rs"), boundary_readers);
+    assert_eq!(
+        outside("read_settlement", "venue_ledger_store/settlement.rs"),
+        names(&["boundary/context.rs", "boundary/validity.rs"])
+    );
     // 8l-3b's context read embeds the barrier (one statement, PLAN-r4 §6.4)
     // and its final qualification reads the marks; the writer is dormant.
     // 8k-3a's dormant capture reads them before pre and after post.
