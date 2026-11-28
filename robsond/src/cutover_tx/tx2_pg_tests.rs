@@ -1328,13 +1328,14 @@ const CRASH_CHILD: &str = "cutover_tx::tx2::pg_tests::tx2_crash_child";
 #[cfg(feature = "crash-points")]
 const CRASH_APP: &str = "robson-8m4-crash";
 
-/// A child running tx1 and tx2 is killed at `CUTOVER_AFTER_TX1`,
+/// A child running the certificate is killed at `CUTOVER_AFTER_TX1`,
 /// `CUTOVER_AFTER_TX2_APPEND` and `CUTOVER_AFTER_TX2` in turn; each time the
 /// durable state is the point's (pending at v₁ with no event; one event at
 /// v₁; the rows at v₁ + 2), a resume ends it at v₁ + 2 with one recalibration
 /// under the command id, and the operator abandons it for the next round.
 /// After each, no second recalibration exists and the version never passes
-/// v₁ + 2 (completion's v₁ + 3 is 8m-5's).
+/// v₁ + 2. A fourth kill, after completion itself, recovers the one
+/// certificate at v₁ + 3 with pre-activation selected and no pending run.
 #[cfg(feature = "crash-points")]
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
@@ -1355,6 +1356,7 @@ async fn a_kill_at_each_crash_point_then_resume_completes_tx2(pool: PgPool) -> R
         robson_exec::crash_points::CUTOVER_AFTER_TX1,
         robson_exec::crash_points::CUTOVER_AFTER_TX2_APPEND,
         robson_exec::crash_points::CUTOVER_AFTER_TX2,
+        robson_exec::crash_points::CUTOVER_AFTER_COMPLETE,
     ] {
         let before = t.version().await?;
         let marker = std::env::temp_dir().join(format!("robson-8m4-crash-{}", t.rig.tenant()));
@@ -1386,6 +1388,37 @@ async fn a_kill_at_each_crash_point_then_resume_completes_tx2(pool: PgPool) -> R
         {
             ensure!(std::time::Instant::now() < deadline, "the child's session lingers");
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        if point == robson_exec::crash_points::CUTOVER_AFTER_COMPLETE {
+            let (id, command, state, basis): (Uuid, Uuid, String, String) = sqlx::query_as(
+                "SELECT r.cutover_id, r.command_id, r.state, b.state FROM public.venue_cutovers r
+                 JOIN public.activation_bases b USING (tenant_id, venue_id, cutover_id)
+                 WHERE r.tenant_id = $1 AND r.venue_id = $2 AND r.state = 'complete'",
+            )
+            .bind(t.rig.tenant())
+            .bind(SPOT)
+            .fetch_one(&t.rig.pool)
+            .await?;
+            ensure!((state.as_str(), basis.as_str()) == ("complete", "certified"));
+            ensure!(t.version().await? == before + 3);
+            ensure!(t.recalibrations(command).await?.len() == 1);
+            ensure!(matches!(
+                completion::status(&t.rig.pool, t.rig.tenant(), SPOT, id).await?,
+                completion::RunStatus::Complete
+            ));
+            ensure!(read_pending(&t.rig.pool, t.rig.tenant(), SPOT).await?.is_none());
+            let mode = crate::cutover_mode::read(
+                &t.rig.pool,
+                robson_exec::venue::AccountKind::BalanceAccount,
+                t.rig.tenant(),
+                SPOT,
+                &t.rig.accounting.account_scope,
+                t.rig.epoch,
+            )
+            .await?
+            .context("complete run binds pre-activation")?;
+            ensure!(mode.gate_reason() == robson_exec::gate::ReadOnlyReason::PreActivation);
+            continue;
         }
         let run = read_pending(&t.rig.pool, t.rig.tenant(), SPOT)
             .await?
@@ -1456,8 +1489,26 @@ fn tx2_crash_child() -> Result<()> {
                 streams: EventStreams::default(),
                 journal: OrderJournal::unpersisted(),
             };
+            if std::env::var(robson_exec::crash_points::POINT_ENV)?
+                == robson_exec::crash_points::CUTOVER_AFTER_COMPLETE
+            {
+                let hash = t.rig.approve().await?;
+                let pending = crate::cutover_tx::tx1(&t.rig.pool, crate::cutover_tx::Tx1Input {
+                    accounting: &t.rig.accounting,
+                    epoch: t.rig.epoch,
+                    symbol: &t.rig.symbol,
+                    venue: &t.rig.venue,
+                    runtime: CLEAN,
+                    approved_hash: &hash,
+                    gate_generation: t.journal.gate().generation(),
+                })
+                .await?;
+                continue_run(t.ctx(), pending.cutover_id).await?;
+                return completion::complete_at_armed_crash_point(t.rig, t.streams, t.journal)
+                    .await;
+            }
             let run = t.run().await?;
-            let done = continue_run(t.ctx(), run.cutover_id).await;
+            let done = continue_run(t.ctx(), run.cutover_id).await?;
             anyhow::bail!("the child must die at its crash point: {done:?}")
         })
 }

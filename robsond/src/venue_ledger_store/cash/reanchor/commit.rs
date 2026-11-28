@@ -42,6 +42,10 @@ use crate::{
 #[cfg(test)]
 mod pg_tests;
 
+#[cfg(all(test, feature = "crash-points"))]
+pub(crate) use pg_tests::withdraw_after_certified_cutover;
+
+
 /// The context read (`context.sql`): the barrier, `E_old` at both cuts and
 /// the open discrepancy embedded.
 static CONTEXT: LazyLock<String> = LazyLock::new(|| {

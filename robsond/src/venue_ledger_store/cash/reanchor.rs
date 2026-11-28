@@ -287,5 +287,8 @@ pub(crate) fn near_boundary(cut: DateTime<Utc>, end: DateTime<Utc>) -> bool {
 }
 
 mod commit;
+#[cfg(all(test, feature = "crash-points"))]
+pub(crate) use commit::withdraw_after_certified_cutover;
+
 #[cfg(test)]
 mod pg_tests;

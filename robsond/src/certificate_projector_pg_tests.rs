@@ -5203,7 +5203,9 @@ fn every_production_input_writer_participates() {
     // lends from its exclusive key (`certificate::Excluding`).
     // Both transactional append entry points delegate to the same body;
     // those two delegation sites retain the caller's participation proof.
-    assert_eq!(sites, 71, "the reviewed inventory of input write sites changed");
+    // 8p adds the keyed completion context's row lock and the
+    // guarded first reset's append and monthly-state projection.
+    assert_eq!(sites, 74, "the reviewed inventory of input write sites changed");
     // Every SQL file in the four crates that writes an input is one of those
     // sites: reached from production by a literal include.
     let roots = [

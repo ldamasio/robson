@@ -1093,6 +1093,68 @@ async fn rehearsal_withdrawal_is_fenced_until_the_next_boundary(pool: PgPool) ->
     Ok(())
 }
 
+/// 8m-7: a first ordinary scan on the opening checkpoint created by the
+/// actual certificate. Only its market observations are supplied as fixtures.
+#[cfg(feature = "crash-points")]
+pub(crate) async fn withdraw_after_certified_cutover(
+    pool: &PgPool,
+    accounting: &BalanceAccounting,
+    gate: &Arc<robson_exec::gate::OperationGate>,
+    epoch: Uuid,
+    sample: Uuid,
+    uid: &str,
+) -> Result<()> {
+    let (opening, quote): (DateTime<Utc>, Decimal) = sqlx::query_as(
+        "SELECT p.cut, a.quote FROM public.cash_checkpoints p
+         JOIN public.cash_anchors a USING (tenant_id, venue_id, anchor_id)
+         JOIN public.activation_bases b USING (tenant_id, venue_id, cutover_id)
+         WHERE p.tenant_id = $1 AND p.venue_id = $2 AND p.source = 'cutover'
+           AND b.state = 'certified' AND b.as_of = p.cut AND a.as_of = p.cut",
+    )
+    .bind(accounting.tenant_id)
+    .bind(accounting.venue.as_str())
+    .fetch_one(pool)
+    .await?;
+    let rig = Rig {
+        book: Book {
+            tenant: accounting.tenant_id,
+            scope: accounting.account_scope.clone(),
+            sample,
+            epoch,
+            leg: Uuid::nil(),
+        },
+        reanchor: CashReanchor {
+            pool: pool.clone(),
+            accounting: accounting.clone(),
+            gate: Arc::clone(gate),
+            epoch,
+            uid: uid.to_string(),
+            pair: ASSETS[0],
+            venue: Arc::new(Unused),
+            read_only: false,
+            flight: Default::default(),
+        },
+    };
+    let first = Utc::now().max(opening + TimeDelta::seconds(10));
+    let wallet = quote - dec!(100);
+    rig.scan(pool, first, wallet).await?;
+    let detected = rig.book.state(pool, first, first).await?;
+    ensure!(detected.open_missing && !detected.withdrawal_fence, "{detected:?}");
+
+    let repair = first + TimeDelta::seconds(15);
+    rig.reanchor(pool, repair, wallet).await?;
+    ensure!(rig.flows(pool).await? == [("withdrawal".into(), dec!(100), opening)]);
+    let later = repair + TimeDelta::minutes(1);
+    let reconciled = rig.book.state(pool, later, later).await?;
+    ensure!(
+        reconciled.expected.value == Some(wallet)
+            && !reconciled.open_missing
+            && reconciled.withdrawal_fence,
+        "{reconciled:?}"
+    );
+    Ok(())
+}
+
 // ---- crash across B (crash-points builds) ----
 
 #[cfg(feature = "crash-points")]
