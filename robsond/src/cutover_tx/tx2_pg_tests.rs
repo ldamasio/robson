@@ -744,10 +744,9 @@ async fn a_receipt_must_name_the_exact_run_event_and_sequence(pool: PgPool) -> R
     for stage in [Stage::Anchor, Stage::Done] {
         for (mutation, classified) in mutations {
             for path in ["resume", "anchor"] {
-                // At v₁ + 2 tx2b's own bump refuses first; beside the exact
-                // receipt a second one leaves tx2b's witness in place, and only
-                // the classification reads every receipt of the run.
-                if path == "anchor" && (stage == Stage::Done || mutation == "extra") {
+                // At v₁ + 2 tx2b's own bump refuses before it can inspect the
+                // witness. Exercise the receipt guard directly at v₁ + 1.
+                if path == "anchor" && stage == Stage::Done {
                     continue;
                 }
                 let case = format!("{stage:?} {mutation} {path}");
