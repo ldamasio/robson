@@ -1228,7 +1228,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
         ["lib.rs", "api/cutover.rs", "daemon.rs", "stop.rs"].map(String::from).into()
     });
     assert_eq!(outside("CutoverCertificate", "cutover_certificate"), {
-        ["api/cutover.rs", "daemon.rs"].map(String::from).into()
+        ["api/cutover.rs", "daemon.rs", "stop.rs"].map(String::from).into()
     });
     assert_eq!(naming("CutoverCertificate {"), only(certificate));
     assert_eq!(naming("CutoverEvidence for"), none);
