@@ -647,7 +647,9 @@ async fn rejected_apply_commit_retires_and_records_suspension(pool: PgPool) -> R
     ensure!(t.receipts(run.cutover_id).await?.is_empty());
     ensure!(t.version().await? == run.v1);
     ensure!(t.streams.is_suspended(&rebuilt.stream_key));
-    ensure!(t.journal.flush_pending().await == 1);
+    // The failure queues its incident as well as its stream suspension.
+    t.journal.flush_pending().await;
+    ensure!(t.journal.retry_set_depth() == 0);
     let durable: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM public.stream_suspensions
          WHERE tenant_id = $1 AND stream_key = $2 AND failed_seq = $3",
@@ -675,19 +677,24 @@ async fn stalled_apply_retires_under_bound(pool: PgPool) -> Result<()> {
         return Err(anyhow!("fixture append failed"));
     };
     let (proxy, proxied) = proxied_pool(&t.rig.pool).await?;
-    let mut lock = t.rig.pool.begin().await?;
-    sqlx::query("SELECT version FROM public.accounting_state WHERE tenant_id = $1 AND venue_id = $2 FOR UPDATE")
-        .bind(t.rig.tenant())
-        .bind(SPOT)
-        .fetch_one(&mut *lock)
-        .await?;
+    // The test-only trigger keeps the statement active until the server's
+    // statement timeout. A row-lock wait would hit the shorter lock timeout
+    // and retire the session server-side before the 2 s client deadline.
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_delay_apply() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_sleep(3); RETURN NEW; END $$;
+         CREATE TRIGGER test_delay_apply BEFORE UPDATE ON public.accounting_state
+         FOR EACH ROW EXECUTE FUNCTION test_delay_apply();",
+    )
+    .execute(&t.rig.pool)
+    .await?;
     let closed = proxy.closed_relays();
     let fault = async {
         let pid = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 let pid = sqlx::query_scalar::<_, i32>(
                     "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
-                     AND wait_event_type = 'Lock' AND query LIKE '%UPDATE public.accounting_state%'",
+                     AND wait_event = 'PgSleep' AND query LIKE '%UPDATE public.accounting_state%'",
                 )
                 .fetch_optional(&t.rig.pool)
                 .await?;
@@ -696,9 +703,10 @@ async fn stalled_apply_retires_under_bound(pool: PgPool) -> Result<()> {
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-        }).await.context("raw apply did not reach the guarded write")??;
+        })
+        .await
+        .context("raw apply did not reach the guarded write")??;
         proxy.set_mode(ProxyMode::Blackhole);
-        lock.rollback().await?;
         Ok::<_, anyhow::Error>(pid)
     };
     let (result, pid) = tokio::join!(apply(t.on(&proxied), &run, &rebuilt, event_id), fault);
