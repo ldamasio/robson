@@ -951,12 +951,45 @@ async fn first_boundary_validity_requires_the_exact_reset(pool: PgPool) -> Resul
             == Some(Invalid::MissingReset)
     );
 
-    // Seed the landed projection as the positive control. The reset's actual
-    // append/apply and replay are exercised by the separate 8p-6 tests.
+    // The cutover month's prior zero projection provides the approved model
+    // inherited by the real reset projector. The pointer above is a fixture;
+    // 8p-6 will produce the pointer and append atomically in the rehearsal.
     sqlx::query("INSERT INTO public.monthly_state (year, month, capital_base, monthly_budget_model, boundary_reset_at)
-        VALUES (2027, 1, 1805, 'net_from_start_non_expanding_v1', $1),
-               (2026, 12, 0, 'net_from_start_non_expanding_v1', $1)")
-        .bind(now).execute(&pool).await?;
+        VALUES (2026, 12, 0, 'net_from_start_non_expanding_v1', $1)")
+        .bind(cut()).execute(&pool).await?;
+    let reset = robson_domain::Event::MonthBoundaryReset {
+        capital_base: dec!(1805),
+        carried_positions_risk: Decimal::ZERO,
+        month: 1,
+        year: 2027,
+        timestamp: now,
+    };
+    let stream = "system:month_boundary:2027-01";
+    let command = super::super::reset_command_id(SPOT, 2027, 1);
+    let event = robson_eventlog::Event::new(
+        rig.tenant,
+        stream,
+        reset.event_type(),
+        serde_json::to_value(&reset)?,
+    )
+    .with_command_id(command);
+    let event_id = robson_eventlog::append_event(&pool, stream, None, event).await?;
+    ensure!(
+        read(january()).await.map_err(|e| anyhow::anyhow!("{e}"))?.invalid
+            == Some(Invalid::MissingReset)
+    );
+    let mut connection = pool.acquire().await?;
+    let envelope = sqlx::query_as(super::super::ENVELOPE)
+        .bind(event_id)
+        .fetch_one(&mut *connection)
+        .await?;
+    robson_projector::apply::apply_month_boundary_reset_on(
+        &mut connection,
+        &envelope,
+        &rig.accounting,
+    )
+    .await?;
+    drop(connection);
     let exact = read(january()).await.map_err(|e| anyhow::anyhow!("{e}"))?;
     ensure!(
         exact.invalid.is_none()
@@ -974,5 +1007,27 @@ async fn first_boundary_validity_requires_the_exact_reset(pool: PgPool) -> Resul
     ensure!(
         read(january()).await.map_err(|e| anyhow::anyhow!("{e}"))?.invalid == Some(Invalid::Basis)
     );
+    Ok(())
+}
+
+/// A stored revision whose digest no longer equals the ledger's census
+/// must refuse before it can qualify the reset.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn first_boundary_validity_recounts_the_revision_inputs(pool: PgPool) -> Result<()> {
+    use crate::{
+        boundary::validity::{self, Invalid},
+        event_streams::EventStreams,
+    };
+
+    let rig = Rig::new(&pool).await?;
+    let now = minutes(5);
+    let (_, written) = rig.complete(&pool, now, dec!(97000.5), None, |_| {}).await?;
+    written?;
+    let validity =
+        validity::read(&pool, &rig.accounting, &EventStreams::default(), january(), now, ASSETS)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    ensure!(validity.invalid == Some(Invalid::ChangedInputs), "{validity:?}");
     Ok(())
 }
