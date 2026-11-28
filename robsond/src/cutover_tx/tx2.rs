@@ -115,21 +115,56 @@ macro_rules! fresh_month {
     };
 }
 
+/// The events of tenant `$tenant`'s stream `$stream` under command id
+/// `$command`, in seq order, as [`Existing`]s: tx2a's guard's and
+/// completion's fresh read's (8m-5b).
+macro_rules! command_events {
+    ($tenant:literal, $stream:literal, $command:literal) => {
+        concat!(
+            "(SELECT COALESCE(jsonb_agg(jsonb_build_object('event_id', e.event_id, 'event_type', e.event_type,
+            'payload', e.payload, 'seq', e.seq) ORDER BY e.seq), '[]'::JSONB)
+        FROM public.event_log e WHERE e.tenant_id = ",
+            $tenant,
+            " AND e.stream_key = ",
+            $stream,
+            " AND e.command_id = ",
+            $command,
+            ")"
+        )
+    };
+}
+
+/// Tenant `$tenant`'s apply receipts of run `$run`, as [`Receipt`]s: tx2a's
+/// guard's and completion's fresh read's (8m-5b).
+macro_rules! run_receipts {
+    ($run:literal, $tenant:literal) => {
+        concat!(
+            "(SELECT COALESCE(jsonb_agg(jsonb_build_object('projection_name', p.projection_name,
+            'stream_key', p.stream_key, 'last_seq', p.last_seq) ORDER BY p.projection_name), '[]'::JSONB)
+        FROM public.projection_checkpoints p
+        WHERE p.tenant_id = ",
+            $tenant,
+            " AND starts_with(p.projection_name, '",
+            receipt_prefix!(),
+            "' || ",
+            $run,
+            "::UUID::TEXT || ':'))"
+        )
+    };
+}
+
 /// tx2a's guard, read only: run $1's state, the venue's version, the events
 /// of stream $4 under command id $5 in seq order, the tenant's apply receipts
 /// of run $1, and whether the live UTC month is still the run's.
 const GUARD: &str = concat!(
     "SELECT (SELECT state FROM public.venue_cutovers WHERE cutover_id = $1),
     (SELECT version FROM public.accounting_state WHERE tenant_id = $2 AND venue_id = $3),
-    (SELECT COALESCE(jsonb_agg(jsonb_build_object('event_id', e.event_id, 'event_type', e.event_type,
-            'payload', e.payload, 'seq', e.seq) ORDER BY e.seq), '[]'::JSONB)
-        FROM public.event_log e WHERE e.tenant_id = $2 AND e.stream_key = $4 AND e.command_id = $5),
-    (SELECT COALESCE(jsonb_agg(jsonb_build_object('projection_name', p.projection_name,
-            'stream_key', p.stream_key, 'last_seq', p.last_seq) ORDER BY p.projection_name), '[]'::JSONB)
-        FROM public.projection_checkpoints p
-        WHERE p.tenant_id = $2 AND starts_with(p.projection_name, '",
-    receipt_prefix!(),
-    "' || $1::UUID::TEXT || ':')),
+    ",
+    command_events!("$2", "$4", "$5"),
+    ",
+    ",
+    run_receipts!("$1", "$2"),
+    ",
     COALESCE((SELECT ",
     fresh_month!(),
     " FROM public.venue_cutovers c WHERE c.cutover_id = $1), FALSE)"
@@ -208,18 +243,29 @@ const ANCHOR_AND_ACTIVATION: &str = "WITH fresh AS (
         EXISTS (SELECT 1 FROM fresh), EXISTS (SELECT 1 FROM witnessed),
         (SELECT count(*) FROM anchor), (SELECT count(*) FROM activation)";
 
-/// Run $1's anchor and activation basis as tx2b writes them: the amounts as
-/// the run's, compared as text, with no observation and pending; then whether
-/// the live UTC month is still the run's (a resumed `Done`'s last check).
-const ROWS: &str = concat!(
-    "SELECT EXISTS (SELECT 1 FROM public.cash_anchors a
+/// Whether run `c`'s anchor and activation basis are as tx2b writes them:
+/// the amounts as the run's, compared as text, with no observation and
+/// pending. [`ROWS`]'s and completion's fresh read's (8m-5b).
+macro_rules! tx2_rows {
+    () => {
+        "EXISTS (SELECT 1 FROM public.cash_anchors a
             WHERE (a.tenant_id, a.venue_id, a.cutover_id) = (c.tenant_id, c.venue_id, c.cutover_id)
                 AND a.kind = 'cutover' AND a.quote::TEXT = c.quote_total::TEXT AND a.as_of IS NULL)
         AND EXISTS (SELECT 1 FROM public.activation_bases b
             WHERE (b.tenant_id, b.venue_id, b.cutover_id) = (c.tenant_id, c.venue_id, c.cutover_id)
                 AND b.state = 'pending' AND b.as_of IS NULL AND b.month = c.month
                 AND b.previous_basis::TEXT = c.previous_basis::TEXT
-                AND b.quote_total::TEXT = c.quote_total::TEXT AND b.basis::TEXT = c.basis::TEXT),
+                AND b.quote_total::TEXT = c.quote_total::TEXT AND b.basis::TEXT = c.basis::TEXT)"
+    };
+}
+
+/// Run $1's anchor and activation basis as tx2b writes them (`tx2_rows!`);
+/// then whether the live UTC month is still the run's (a resumed `Done`'s
+/// last check).
+const ROWS: &str = concat!(
+    "SELECT ",
+    tx2_rows!(),
+    ",
         COALESCE(",
     fresh_month!(),
     ", FALSE)
@@ -230,6 +276,45 @@ const ROWS: &str = concat!(
 /// the command id, the run's receipts, and whether the month is fresh.
 type Guarded = (Option<String>, Option<i64>, Json<Vec<Existing>>, Json<Vec<Receipt>>, bool);
 
+/// Run `r`'s stored generation as a stage leaves it: G1 at v₁ + `$bumps`,
+/// G4 one more when `$appended`, G2's base at the basis and its carried risk
+/// 0 when `$applied`; [`STAGE`]'s and completion's fresh read's (8m-5b).
+macro_rules! expected_generation {
+    ($bumps:literal, $appended:literal, $applied:literal) => {
+        concat!(
+            "r.generation
+            || jsonb_build_object('g1', (r.generation -> 'g1') || jsonb_build_object('version', r.v1 + ",
+            $bumps,
+            "))
+            || CASE WHEN ",
+            $appended,
+            " THEN jsonb_build_object('g4', (r.generation ->> 'g4')::BIGINT + 1)
+                    ELSE '{}'::JSONB END
+            || CASE WHEN ",
+            $applied,
+            " THEN jsonb_build_object('g2', (r.generation -> 'g2')
+                        || jsonb_build_object('capital_base', r.basis, 'carried_risk', 0))
+                    ELSE '{}'::JSONB END"
+        )
+    };
+}
+
+/// The expected generation `e.doc` equal to the fresh one `f.doc`: G6's
+/// durable part always, its gate counter equal when `$same_epoch`, else
+/// zero (§6.11.3); [`STAGE`]'s and completion's fresh read's (8m-5b).
+macro_rules! same_generation {
+    ($same_epoch:literal) => {
+        concat!(
+            "(e.doc - 'g6') = (f.doc - 'g6')
+            AND ((e.doc -> 'g6') - 'gate_counter') = ((f.doc -> 'g6') - 'gate_counter')
+            AND CASE WHEN ",
+            $same_epoch,
+            " THEN (e.doc -> 'g6' -> 'gate_counter') = (f.doc -> 'g6' -> 'gate_counter')
+                     ELSE (f.doc -> 'g6' ->> 'gate_counter')::BIGINT = 0 END"
+        )
+    };
+}
+
 /// The fresh generation $2 against run $1's as a stage of tx2 leaves it
 /// (§6.5): G1 at v₁ + $3; G4 one more once the recalibration is appended
 /// ($4); G2's base at the basis and its carried risk 0 once it is applied
@@ -239,19 +324,14 @@ type Guarded = (Option<String>, Option<i64>, Json<Vec<Existing>>, Json<Vec<Recei
 /// `Done` (8m-4 PLAN-r2, month validation).
 const STAGE: &str = concat!(
     "WITH r AS (SELECT generation, v1, basis FROM public.venue_cutovers WHERE cutover_id = $1),
-    e AS (SELECT r.generation
-            || jsonb_build_object('g1', (r.generation -> 'g1') || jsonb_build_object('version', r.v1 + $3::BIGINT))
-            || CASE WHEN $4::BOOLEAN THEN jsonb_build_object('g4', (r.generation ->> 'g4')::BIGINT + 1)
-                    ELSE '{}'::JSONB END
-            || CASE WHEN $5::BOOLEAN THEN jsonb_build_object('g2', (r.generation -> 'g2')
-                        || jsonb_build_object('capital_base', r.basis, 'carried_risk', 0))
-                    ELSE '{}'::JSONB END AS doc
+    e AS (SELECT ",
+    expected_generation!("$3::BIGINT", "$4::BOOLEAN", "$5::BOOLEAN"),
+    " AS doc
         FROM r),
     f AS (SELECT $2::JSONB AS doc)
-    SELECT COALESCE((SELECT (e.doc - 'g6') = (f.doc - 'g6')
-            AND ((e.doc -> 'g6') - 'gate_counter') = ((f.doc -> 'g6') - 'gate_counter')
-            AND CASE WHEN $6::BOOLEAN THEN (e.doc -> 'g6' -> 'gate_counter') = (f.doc -> 'g6' -> 'gate_counter')
-                     ELSE (f.doc -> 'g6' ->> 'gate_counter')::BIGINT = 0 END
+    SELECT COALESCE((SELECT ",
+    same_generation!("$6::BOOLEAN"),
+    "
         FROM e, f), FALSE),
         COALESCE((SELECT ",
     fresh_month!(),
@@ -335,7 +415,8 @@ impl Stage {
     }
 }
 
-/// The reasons this module ends a run with (migration 55's CHECK).
+/// The reasons this module and completion (8m-5b) end a run with (migration
+/// 55's CHECK).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AbandonReason {
     CheckFailed,
@@ -344,6 +425,16 @@ pub(crate) enum AbandonReason {
     MonthChanged,
     VersionMismatch,
     Operator,
+    /// O1 or O2 unread, partial, of another uid, or holding the base asset.
+    ObservationFailed,
+    /// A total more than 0.01 from the run's, or from the other observation's.
+    ObservationsDisagree,
+    /// Clock evidence invalid, stale, or O1 and O2 under 5 s apart.
+    ClockInvalid,
+    /// A cash discrepancy of the venue is open at completion.
+    DiscrepancyOpen,
+    /// Completion's key wait, a statement or its client deadline expired.
+    Timeout,
 }
 
 impl AbandonReason {
@@ -355,6 +446,11 @@ impl AbandonReason {
             Self::MonthChanged => "month_changed",
             Self::VersionMismatch => "version_mismatch",
             Self::Operator => "operator",
+            Self::ObservationFailed => "observation_failed",
+            Self::ObservationsDisagree => "observations_disagree",
+            Self::ClockInvalid => "clock_invalid",
+            Self::DiscrepancyOpen => "discrepancy_open",
+            Self::Timeout => "timeout",
         }
     }
 }
@@ -1091,10 +1187,32 @@ async fn bounded<T>(
     committing: &AtomicBool,
     work: impl Future<Output = Result<T, Tx2Refusal>>,
 ) -> Result<T, Tx2Refusal> {
-    match tokio::time::timeout(TX2_BOUND, work).await {
-        Ok(result) => result,
-        Err(_) if committing.load(Ordering::Relaxed) => Err(Tx2Refusal::Uncertain(what)),
-        Err(_) => Err(Tx2Refusal::Timeout(what)),
+    bounded_by(TX2_BOUND, committing, work).await?.map_err(|expired| match expired {
+        Expired::Committing => Tx2Refusal::Uncertain(what),
+        Expired::Before => Tx2Refusal::Timeout(what),
+    })
+}
+
+/// Where a client deadline expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Expired {
+    /// Before `COMMIT` was sent: nothing landed.
+    Before,
+    /// With `COMMIT` sent: it may have landed.
+    Committing,
+}
+
+/// `work` within `bound`, its future (and so its connection) dropped raw at
+/// the deadline; the inner result, or where the deadline found it.
+async fn bounded_by<T, E>(
+    bound: Duration,
+    committing: &AtomicBool,
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<Result<T, Expired>, E> {
+    match tokio::time::timeout(bound, work).await {
+        Ok(result) => result.map(Ok),
+        Err(_) if committing.load(Ordering::Relaxed) => Ok(Err(Expired::Committing)),
+        Err(_) => Ok(Err(Expired::Before)),
     }
 }
 
@@ -1106,6 +1224,9 @@ fn commit_refusal(error: sqlx::Error, what: &'static str) -> Tx2Refusal {
         Tx2Refusal::Uncertain(what)
     }
 }
+
+// The exclusive completion (8m-5b), on this module's run state and SQL.
+pub(crate) mod completion;
 
 #[cfg(test)]
 #[path = "tx2_tests.rs"]

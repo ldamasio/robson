@@ -127,8 +127,8 @@ async fn attempt(
     stamp: &Stamp,
 ) -> Result<Result<(), CompletionWriteError>> {
     let mut tx = pool.begin().await?;
-    sqlx::query(robson_eventlog::certificate::EXCLUSIVE).execute(&mut *tx).await?;
-    let done = write(&mut tx, scope, stamp).await;
+    let key = robson_eventlog::certificate::exclude(&mut tx).await?;
+    let done = write(&mut tx, key.participating(), scope, stamp).await;
     match done {
         Ok(()) => tx.commit().await?,
         Err(_) => tx.rollback().await?,

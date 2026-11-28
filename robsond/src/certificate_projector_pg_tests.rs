@@ -5156,6 +5156,8 @@ fn every_production_input_writer_participates() {
         "robsond/src/daemon_non_trading_pg_tests.rs",
         "robsond/src/venue_budget/n5_claim/commission_tests.rs",
         "robsond/src/venue_clock_owner/ps3_pg_tests.rs",
+        "robsond/src/cutover_completion_writes_tests.rs",
+        "robsond/src/cutover_tx/tx2/completion_tests.rs",
     ] {
         let path = ws.join(test_only);
         let path = path.canonicalize().unwrap_or(path);
@@ -5171,6 +5173,8 @@ fn every_production_input_writer_participates() {
         "robsond/src/order_journal_store.rs",
         "robsond/src/balance_accounting.rs",
         "robsond/src/venue_ledger_store/cash/writer.rs",
+        "robsond/src/cutover_completion_writes.rs",
+        "robsond/src/cutover_tx/tx2/completion.rs",
     ] {
         let path = ws.join(production);
         assert!(canonical.contains(&path.canonicalize().unwrap()), "{production} not walked");
@@ -5191,10 +5195,14 @@ fn every_production_input_writer_participates() {
     // accounting-row insert and 6 bumps; the balance context's 3
     // `accounting_state` statements; 3 cash statements and the re-anchor's
     // included SQL; 8m-4's tx2a month-guarded append and tx2b's cutover
-    // anchor and activation basis inserts (one statement, two sites).
+    // anchor and activation basis inserts (one statement, two sites); 8m-5b's
+    // completion statement's anchor and activation basis updates and venue
+    // account insert (one statement, three sites), covered only by the
+    // `&Participating` its writers require, which the completion transaction
+    // lends from its exclusive key (`certificate::Excluding`).
     // Both transactional append entry points delegate to the same body;
     // those two delegation sites retain the caller's participation proof.
-    assert_eq!(sites, 68, "the reviewed inventory of input write sites changed");
+    assert_eq!(sites, 71, "the reviewed inventory of input write sites changed");
     // Every SQL file in the four crates that writes an input is one of those
     // sites: reached from production by a literal include.
     let roots = [

@@ -173,6 +173,16 @@ impl EventStreams {
         self.suspended_table().contains_key(stream_key)
     }
 
+    /// Whether any stream is suspended in memory (C7's process part; the
+    /// cutover completion's check, 8m-5b).
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "8m-6 calls the cutover completion")
+    )]
+    pub(crate) fn any_suspended(&self) -> bool {
+        !self.suspended_table().is_empty()
+    }
+
     /// Suspend `stream_key`, under its lock. The row to record durably, or
     /// `None` when it already was suspended or is no managed stream.
     pub(crate) fn suspend(
