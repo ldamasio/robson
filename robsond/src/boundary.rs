@@ -48,6 +48,12 @@ pub(crate) mod mark;
     allow(dead_code, reason = "8p-5's completion is the first caller")
 )]
 pub(crate) mod context;
+// 8p-5's guarded writes of a completion; its transaction is the first caller.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "8p-5's completion is the first caller")
+)]
+pub(crate) mod completion_writes;
 
 /// Why a boundary step wrote nothing (but after an unanswered `COMMIT`,
 /// which may have landed, PLAN-r3 §7.1); the next poll retries.
