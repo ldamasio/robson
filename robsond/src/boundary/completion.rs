@@ -138,14 +138,15 @@ pub(crate) async fn complete(
     }
     let committing = AtomicBool::new(false);
     let work = transact(pool, accounting, gate, attempt, now, &committing);
-    let written = tokio::time::timeout(DEADLINE, work).await.unwrap_or_else(|_| {
-        Err(match committing.load(Ordering::Relaxed) {
-            true => {
-                Refusal::Uncertain("commit acknowledgement exceeded the client deadline".into())
-            },
-            false => Refusal::Deadline,
-        })
-    })?;
+    let written = match tokio::time::timeout(DEADLINE, work).await {
+        Ok(result) => result?,
+        Err(_) if committing.load(Ordering::Relaxed) => {
+            return Err(Refusal::Uncertain(
+                "commit acknowledgement exceeded the client deadline".into(),
+            ));
+        },
+        Err(_) => return Err(Refusal::Deadline),
+    };
     tracing::info!(month = %attempt.month, revision = written.revision,
         effective_basis = %written.effective_basis, carried = written.carried,
         "boundary snapshot completed");

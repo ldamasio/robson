@@ -1,11 +1,12 @@
 //! ADR-0056 step 8p-5: the read side of month K's completion (8p PLAN-r3
 //! §6.5 steps 3 to 5). On the caller's completion transaction, after its
 //! bounds, the certificate's shared key, the bump and the CAS (step 2), three
-//! read-only statements: the context ([`CONTEXT`]), locking only K's snapshot
-//! row; 8l-2's barrier; 8l-3's `E(B)` and V6. Each is qualified before the
-//! next is sent, and any refusal leaves K pending without a write: the caller
-//! rolls back and the next poll retries. No venue call, no Rust lock and no
-//! loop of statements. No production caller until 8p-5's transaction.
+//! read-only statements: the context ([`BOUNDARY_COMPLETION_CONTEXT`]), locking
+//! only K's snapshot row; 8l-2's barrier; 8l-3's `E(B)` and V6. Each is
+//! qualified before the next is sent, and any refusal leaves K pending without
+//! a write: the caller rolls back and the next poll retries. No venue call, no
+//! Rust lock and no loop of statements. No production caller until 8p-5's
+//! transaction.
 //!
 //! What it returns is what 8p-3's common computation and the revision row
 //! need: B, the revision to compute and its reopening, the certified
@@ -35,7 +36,8 @@ use crate::{
 
 /// The statement; `boundary_completion_context.sql` documents its parameters
 /// and rows.
-pub(crate) const CONTEXT: &str = include_str!("boundary_completion_context.sql");
+pub(crate) const BOUNDARY_COMPLETION_CONTEXT: &str =
+    include_str!("boundary_completion_context.sql");
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Refusal {
@@ -113,7 +115,7 @@ impl BoundaryContext {
     }
 }
 
-/// One row of [`CONTEXT`].
+/// One row of [`BOUNDARY_COMPLETION_CONTEXT`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ContextRow {
     pub(crate) as_of: DateTime<Utc>,
@@ -284,7 +286,7 @@ pub(crate) async fn read_context(
     assets: &[CommissionAssets<'_>],
 ) -> Result<BoundaryContext, Refusal> {
     let b = qualify_clock(month, now)?;
-    let rows = sqlx::query(CONTEXT)
+    let rows = sqlx::query(BOUNDARY_COMPLETION_CONTEXT)
         .bind(accounting.tenant_id)
         .bind(accounting.venue.as_str())
         .bind(month)

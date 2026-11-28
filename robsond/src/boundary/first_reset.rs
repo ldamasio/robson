@@ -593,7 +593,7 @@ pub(crate) async fn apply(
                 // the same event to its projection resolves the uncertainty.
                 let durable = view(pool, accounting, month, stream, command).await;
                 if let Ok(Some(row)) = durable {
-                    if row.bound_ids.as_deref() == Some(&[event_id])
+                    if matches!(row.bound.as_slice(), [(id, _)] if *id == event_id)
                         && matches!(classify(Some(&row)), Ok(Step::Reflected))
                     {
                         return Ok(());
