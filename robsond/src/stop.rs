@@ -834,6 +834,95 @@ mod tests {
         assert_eq!(marker.marked.load(Ordering::SeqCst), 0);
     }
 
+    /// The cutover worker can report a failed apply as it winds down.
+    /// The stop must include that evidence in its final flush and checks.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(start_paused = true)]
+    async fn cutover_worker_is_joined_before_final_flush_and_marker() {
+        use std::sync::Arc;
+
+        use robson_exec::{gate::IncidentReason, venue::AccountKind};
+        use uuid::Uuid;
+
+        use crate::{
+            balance_accounting::{BalanceAccounting, GenerationCell},
+            cutover_certificate::{CutoverCertificate, CutoverEvidence},
+            cutover_report::{
+                tests::{green, symbol},
+                VenueFacts,
+            },
+            event_streams::EventStreams,
+            venue_clock_http::TimeError,
+            venue_clock_owner::reads::ReadReceipt,
+        };
+
+        struct NoReads;
+        #[async_trait::async_trait]
+        impl CutoverEvidence for NoReads {
+            async fn venue(&self) -> VenueFacts {
+                green().1
+            }
+
+            async fn account(&self, _: Instant) -> Result<ReadReceipt, TimeError> {
+                Err(TimeError::Closing)
+            }
+
+            fn still_holds(&self, _: &ReadReceipt) -> Result<(), TimeError> {
+                Err(TimeError::Closing)
+            }
+        }
+
+        let (backend, journal) = stub_journal();
+        let journal = Arc::new(journal);
+        let marker = Marker::default();
+        let spot = VenueId::new(VenueId::BINANCE_SPOT);
+        let accounting = BalanceAccounting::for_daemon(
+            AccountKind::BalanceAccount,
+            Uuid::now_v7(),
+            &spot,
+            &GenerationCell::default(),
+        )
+        .unwrap();
+        let stop = StopRequest::default();
+        let certificate = CutoverCertificate::new(
+            crate::capability::worker_venue::disconnected_pool(),
+            accounting,
+            Uuid::now_v7(),
+            symbol(),
+            Arc::clone(&journal),
+            Arc::new(EventStreams::default()),
+            Arc::new(NoReads),
+            stop.clone(),
+        );
+        let closing = Arc::new(tokio::sync::Notify::new());
+        *certificate.worker.lock().unwrap() = Some(tokio::spawn({
+            let closing = Arc::clone(&closing);
+            let journal = Arc::clone(&journal);
+            async move {
+                closing.notified().await;
+                journal.gate().record(IncidentReason::UncertainOutcome);
+            }
+        }));
+
+        stop.ask();
+        let report = run_stop_with_participants(
+            &journal,
+            Instant::now(),
+            || closing.notify_one(),
+            Some(&marker),
+            None,
+            Some(&certificate),
+            StopTimings::default(),
+        )
+        .await;
+        assert_eq!(
+            (report.result, report.marker),
+            (StopResult::IncidentOpen, MarkerWrite::NotAttempted)
+        );
+        assert_eq!(backend.incidents().len(), 1, "late worker incident reached the final flush");
+        assert_eq!(marker.marked.load(Ordering::SeqCst), 0);
+    }
+
     /// ADR-0056 step 7, PR F: an open incident leaves the epoch unmarked even
     /// with nothing else wrong; once released at the current generation, with
     /// its upsert landed, the same stop marks it. The incident's upsert is part

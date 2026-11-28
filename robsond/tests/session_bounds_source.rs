@@ -1225,7 +1225,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(outside("write_completion(", "cutover_completion_writes"), only(completion));
     assert_eq!(outside("CompletionInput", "cutover_tx"), only(certificate));
     assert_eq!(outside("cutover_certificate", "cutover_certificate"), {
-        ["lib.rs", "api/cutover.rs", "daemon.rs"].map(String::from).into()
+        ["lib.rs", "api/cutover.rs", "daemon.rs", "stop.rs"].map(String::from).into()
     });
     assert_eq!(outside("CutoverCertificate", "cutover_certificate"), {
         ["api/cutover.rs", "daemon.rs"].map(String::from).into()
