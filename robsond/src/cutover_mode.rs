@@ -27,7 +27,7 @@
 //! startup and API wiring.
 use axum::http::{Method, StatusCode};
 use robson_exec::{gate::ReadOnlyReason, venue::AccountKind};
-use sqlx::PgPool;
+use sqlx::{Connection as _, PgPool};
 use uuid::Uuid;
 
 #[cfg(test)]
