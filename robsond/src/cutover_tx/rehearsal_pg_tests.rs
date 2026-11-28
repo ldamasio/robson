@@ -211,6 +211,23 @@ async fn no_capital_cutover_core_rehearsal(pool: PgPool) -> Result<()> {
     .await
 }
 
+/// A clean predecessor and its zero reset, before the daemon owns an epoch.
+pub(crate) async fn seed_daemon_rehearsal(pool: &PgPool) -> Result<Uuid> {
+    let rig = Rig::new(pool.clone()).await?;
+    sqlx::query("DELETE FROM public.process_epochs WHERE epoch_id = $1")
+        .bind(rig.epoch)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO public.stream_state (stream_key, tenant_id, last_seq)
+         SELECT 'system:month_boundary:' || to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM'), $1, 1",
+    )
+    .bind(rig.tenant())
+    .execute(pool)
+    .await?;
+    Ok(rig.tenant())
+}
+
 /// The simulated quote is exactly representable in monthly_state (scale 8).
 pub(super) fn set_rehearsal_quote(rig: &mut Rig) -> Result<()> {
     let account = rig.venue.account.as_mut().map_err(|e| anyhow!("{e}"))?;

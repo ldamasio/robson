@@ -143,6 +143,8 @@ pub struct Daemon<E: Venue + 'static, S: Store + 'static> {
     /// cutover API absent on every production daemon.
     #[cfg(feature = "postgres")]
     cutover_evidence: Option<CutoverEvidenceBuilder>,
+    #[cfg(all(test, feature = "postgres"))]
+    cutover_test_api: Option<(GoogleAuthConfig, tokio::sync::watch::Sender<Option<SocketAddr>>)>,
     /// Bounds of the two-phase stop.
     stop_timings: StopTimings,
 }
@@ -517,6 +519,8 @@ impl Daemon<StubExchange, MemoryStore> {
             spot_reads: tokio::sync::watch::channel(None).0,
             #[cfg(feature = "postgres")]
             cutover_evidence: None,
+            #[cfg(all(test, feature = "postgres"))]
+            cutover_test_api: None,
             stop_timings: StopTimings::default(),
         }
     }
@@ -602,6 +606,8 @@ impl Daemon<StubExchange, MemoryStore> {
             spot_reads: tokio::sync::watch::channel(None).0,
             #[cfg(feature = "postgres")]
             cutover_evidence: None,
+            #[cfg(all(test, feature = "postgres"))]
+            cutover_test_api: None,
             stop_timings: StopTimings::default(),
         })
     }
@@ -712,6 +718,8 @@ impl Daemon<StubExchange, MemoryStore> {
             spot_reads: tokio::sync::watch::channel(None).0,
             #[cfg(feature = "postgres")]
             cutover_evidence: None,
+            #[cfg(all(test, feature = "postgres"))]
+            cutover_test_api: None,
             stop_timings: StopTimings::default(),
         }
     }
@@ -796,6 +804,8 @@ impl<E: Venue + 'static> Daemon<E, MemoryStore> {
             spot_reads: tokio::sync::watch::channel(None).0,
             #[cfg(feature = "postgres")]
             cutover_evidence: None,
+            #[cfg(all(test, feature = "postgres"))]
+            cutover_test_api: None,
             stop_timings: StopTimings::default(),
         }
     }
@@ -1040,6 +1050,8 @@ impl<E: Venue + 'static> Daemon<E, MemoryStore> {
             spot_reads: tokio::sync::watch::channel(None).0,
             #[cfg(feature = "postgres")]
             cutover_evidence: None,
+            #[cfg(all(test, feature = "postgres"))]
+            cutover_test_api: None,
             stop_timings: StopTimings::default(),
         }
     }
@@ -2844,6 +2856,9 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
             None => None,
         };
 
+        #[cfg(all(test, feature = "postgres"))]
+        let google_auth =
+            self.cutover_test_api.as_ref().map(|(auth, _)| auth.clone()).or(google_auth);
         let state = Arc::new(ApiState {
             exchange: self.exchange.clone(),
             position_manager: self.position_manager.clone(),
@@ -2874,6 +2889,11 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
         let local_addr = listener
             .local_addr()
             .map_err(|e| DaemonError::Config(format!("Failed to get local address: {}", e)))?;
+
+        #[cfg(all(test, feature = "postgres"))]
+        if let Some((_, bound)) = &self.cutover_test_api {
+            bound.send_replace(Some(local_addr));
+        }
 
         // Spawn the server task
         tokio::spawn(async move {

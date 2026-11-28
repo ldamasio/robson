@@ -519,4 +519,4 @@ impl crate::boundary::mark::MarkVenue for SpotReads {
 mod tests;
 
 #[cfg(all(test, feature = "crash-points", feature = "postgres"))]
-pub(crate) use tests::CutoverWire;
+pub(crate) use tests::{CutoverRuntimeVenue, CutoverWire};

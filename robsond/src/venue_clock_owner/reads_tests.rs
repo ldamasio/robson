@@ -670,6 +670,50 @@ async fn a_completion_observation_qualifies_on_the_owners_receipt() {
 const COMMISSION: &str = r#"{"symbol":"BTCUSDT","standardCommission":{"maker":"0.001","taker":"0.001","buyer":"0","seller":"0"},"specialCommission":{"maker":"0","taker":"0","buyer":"0","seller":"0"},"taxCommission":{"maker":"0","taker":"0","buyer":"0","seller":"0"},"discount":{"enabledForAccount":false,"enabledForSymbol":false,"discountAsset":"BNB","discount":"0.25"}}"#;
 
 
+/// The same loopback venue on the daemon's actual clock and budget owner.
+#[cfg(feature = "postgres")]
+pub(crate) struct CutoverRuntimeVenue(Venue);
+
+#[cfg(feature = "postgres")]
+impl CutoverRuntimeVenue {
+    pub(crate) async fn start(uid: u64, quote: rust_decimal::Decimal) -> Self {
+        let venue = venue().await;
+        venue.wire().serve_clock = true;
+        let mut response: serde_json::Value = serde_json::from_str(CUTOVER_ACCOUNT).unwrap();
+        response["uid"] = serde_json::json!(uid);
+        response["balances"][1]["free"] = serde_json::json!(quote.to_string());
+        response["balances"][1]["locked"] = serde_json::json!("0");
+        for _ in 0..2 {
+            venue.script_next("/api/v3/account", 200, &response.to_string());
+        }
+        Self(venue)
+    }
+
+    pub(crate) fn client(&self) -> Arc<BinanceRestClient> {
+        Arc::new(BinanceRestClient::with_harness_base_url(
+            self.0.url(),
+            API_KEY.into(),
+            API_SECRET.into(),
+        ))
+    }
+
+    pub(crate) fn observed_time(&self) -> bool {
+        self.0.requests().iter().any(|request| request.path == "/api/v3/time")
+    }
+
+    pub(crate) async fn verify_and_stop(self) {
+        let requests = self.0.requests();
+        assert_eq!(requests.iter().filter(|request| request.path == "/api/v3/account").count(), 2);
+        assert!(requests.iter().all(|request| match request.path.as_str() {
+            "/api/v3/time" => request.signature.is_none(),
+            "/api/v3/account" => request.signature == Some(true),
+            _ => false,
+        }));
+        assert_eq!(self.0.unserved_total(), 0);
+        self.0.shutdown().await.unwrap();
+    }
+}
+
 /// A budgeted clock and ACCOUNT reader on a fake venue for the certificate
 /// rehearsal. The expired startup grant is fixture time; the owner, clock,
 /// PostgreSQL clock store, signatures and receipt validation are real.

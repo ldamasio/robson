@@ -565,3 +565,152 @@ mod composed {
         assert!(sent_nothing(&listener).await, "nothing sent");
     }
 }
+
+/// An actual daemon on loopback and its mounted certificate. All Binance
+/// reads use the local fixture, and the operator test JWT verifies with its
+/// local fixture key. No factory caller or trading mode is installed.
+#[cfg(feature = "crash-points")]
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn the_running_daemon_serves_cutover_and_stops_with_one_certificate(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    Box::pin(rehearse_running_cutover_daemon(pool)).await
+}
+
+#[cfg(feature = "crash-points")]
+async fn rehearse_running_cutover_daemon(pool: PgPool) -> anyhow::Result<()> {
+    use std::time::Duration;
+
+    use anyhow::{ensure, Context as _};
+    use rust_decimal::Decimal;
+    use serde_json::{json, Value};
+    use tokio::time::Instant;
+
+    use crate::{
+        api::tests::{test_google_auth_config, verified_cutover_test_token},
+        cutover_certificate::{CutoverEvidence, STOP_CAUSE},
+        cutover_report::{tests::green, VenueFacts},
+        cutover_tx::seed_daemon_rehearsal,
+        stop::StopRequest,
+        venue_clock_http::TimeError,
+        venue_clock_owner::reads::{CutoverRuntimeVenue, ReadReceipt, SpotReads},
+    };
+
+    struct Evidence {
+        facts: VenueFacts,
+        reads: SpotReads,
+    }
+
+    #[async_trait::async_trait]
+    impl CutoverEvidence for Evidence {
+        async fn venue(&self) -> VenueFacts {
+            self.facts.clone()
+        }
+
+        async fn account(&self, deadline: Instant) -> Result<ReadReceipt, TimeError> {
+            self.reads.account_observation(deadline).await
+        }
+
+        fn still_holds(&self, receipt: &ReadReceipt) -> Result<(), TimeError> {
+            self.reads.still_holds(receipt)
+        }
+    }
+
+    let tenant = seed_daemon_rehearsal(&pool).await?;
+    let facts = green().1;
+    let report_account = facts.account.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let quote: Decimal = report_account
+        .holdings
+        .iter()
+        .filter(|(asset, _)| asset == "USDT")
+        .map(|(_, funds)| funds.free + funds.locked)
+        .sum();
+    let fake = CutoverRuntimeVenue::start(report_account.uid.parse()?, quote).await;
+    let client = fake.client();
+    let venue = Arc::new(BinanceSpotAdapter::non_trading(Arc::clone(&client))?);
+    let mut config = config(Some(tenant));
+    config.api.host = "127.0.0.1".to_string();
+    config.api.port = 0;
+    config.market_data.symbols = vec!["BTCUSDT".to_string()];
+    let mut daemon = Daemon::non_trading_spot(
+        config,
+        venue,
+        Arc::new(StubTradeFeed::default()),
+        Arc::new(StubOhlcv::default()),
+        None,
+        Arc::new(pool.clone()),
+        client,
+    )?
+    .with_cutover_evidence(Arc::new(move |reads, _| {
+        Arc::new(Evidence { facts: facts.clone(), reads })
+    }));
+    let (bound, mut listening) = tokio::sync::watch::channel(None);
+    daemon.cutover_test_api = Some((test_google_auth_config(), bound));
+    let journal = Arc::clone(&daemon.order_journal);
+    let stop = StopRequest::default();
+    let task = tokio::spawn(Box::pin(daemon.run_until(stop.clone())));
+    let addr = *tokio::time::timeout(Duration::from_secs(8), listening.wait_for(Option::is_some))
+        .await??;
+    let addr = addr.context("the actual daemon API listener")?;
+    ensure!(addr.ip().is_loopback());
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(25)).build()?;
+    let base = format!("http://{addr}");
+    let report_url = format!("{base}/venue/cutover");
+    ensure!(http.get(&report_url).send().await?.status() == 401);
+    let forbidden = http
+        .post(format!("{base}/positions"))
+        .bearer_auth(verified_cutover_test_token())
+        .body("invalid json")
+        .send()
+        .await?;
+    ensure!(forbidden.status() == 409);
+    ensure!(forbidden.json::<Value>().await?["error"] == "cutover_mode");
+
+    let report: Value = http
+        .get(&report_url)
+        .bearer_auth(verified_cutover_test_token())
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    ensure!(report["passed"] == true && report["state"] == "no_certificate", "{report}");
+    ensure!(journal.gate().read_only() == Some(ReadOnlyReason::Cutover));
+
+    // Wait for the production startup budget's first allowed TIME, observing
+    // the real owner on the fake venue. The grant and deadlines are unchanged.
+    tokio::time::timeout(Duration::from_secs(75), async {
+        while !fake.observed_time() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?;
+    let done: Value = http
+        .post(format!("{base}/venue/cutover/certify"))
+        .bearer_auth(verified_cutover_test_token())
+        .json(&json!({"report_hash":report["report"]["hash"]}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    ensure!(done["outcome"] == "complete", "{done}");
+    ensure!(stop.cause() == STOP_CAUSE);
+    tokio::time::timeout(Duration::from_secs(25), task).await???;
+
+    let result: (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT count(*) FROM public.venue_cutovers c WHERE c.tenant_id = $1 AND c.state = 'complete'),
+            (SELECT count(*) FROM public.activation_bases b WHERE b.tenant_id = $1 AND b.state = 'certified' AND b.basis = 0),
+            (SELECT count(*) FROM public.process_epochs p WHERE p.tenant_id = $1 AND p.marker_version = 2
+                AND p.epoch_seq = (SELECT max(epoch_seq) FROM public.process_epochs WHERE tenant_id = $1))",
+    )
+    .bind(tenant)
+    .fetch_one(&pool)
+    .await?;
+    ensure!(result == (1, 1, 1), "{result:?}");
+    ensure!(journal.gate().read_only() == Some(ReadOnlyReason::Cutover));
+    fake.verify_and_stop().await;
+    Ok(())
+}
