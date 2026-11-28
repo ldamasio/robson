@@ -1489,14 +1489,26 @@ fn tx2_crash_child() -> Result<()> {
                 streams: EventStreams::default(),
                 journal: OrderJournal::unpersisted(),
             };
-            let run = t.run().await?;
-            let done = continue_run(t.ctx(), run.cutover_id).await?;
             if std::env::var(robson_exec::crash_points::POINT_ENV)?
                 == robson_exec::crash_points::CUTOVER_AFTER_COMPLETE
             {
+                let hash = t.rig.approve().await?;
+                let pending = crate::cutover_tx::tx1(&t.rig.pool, crate::cutover_tx::Tx1Input {
+                    accounting: &t.rig.accounting,
+                    epoch: t.rig.epoch,
+                    symbol: &t.rig.symbol,
+                    venue: &t.rig.venue,
+                    runtime: CLEAN,
+                    approved_hash: &hash,
+                    gate_generation: t.journal.gate().generation(),
+                })
+                .await?;
+                continue_run(t.ctx(), pending.cutover_id).await?;
                 return completion::complete_at_armed_crash_point(t.rig, t.streams, t.journal)
                     .await;
             }
+            let run = t.run().await?;
+            let done = continue_run(t.ctx(), run.cutover_id).await?;
             anyhow::bail!("the child must die at its crash point: {done:?}")
         })
 }
