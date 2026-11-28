@@ -717,7 +717,16 @@ async fn stalled_cutover_reads_retire_their_connection_without_a_write(pool: PgP
         .await?;
 
     for name in ["pending read", "revalidation"] {
+        // SQLx pings when it returns a clean connection to the pool. Wait
+        // for the idle slot before faulting the application's next read.
         drop(proxied.acquire().await?);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while proxied.num_idle() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("{name}: fixture idle checkout"))?;
         let closed = proxy.closed_relays();
         proxy.set_mode(ProxyMode::Blackhole);
         let stalled = async {
@@ -728,13 +737,16 @@ async fn stalled_cutover_reads_retire_their_connection_without_a_write(pool: PgP
         };
         let result = tokio::time::timeout(Duration::from_secs(4), stalled).await;
         proxy.set_mode(ProxyMode::Pass);
-        ensure!(matches!(result?, Err(Tx2Refusal::Timeout(actual)) if actual == name));
+        ensure!(
+            matches!(result.with_context(|| format!("{name}: application limit failed"))?, Err(Tx2Refusal::Timeout(actual)) if actual == name)
+        );
         tokio::time::timeout(Duration::from_secs(2), async {
             while proxy.closed_relays() == closed {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
-        .await?;
+        .await
+        .with_context(|| format!("{name}: detached relay remained open"))?;
         ensure!(t.recalibrations(run.command_id).await?.is_empty());
         ensure!(t.version().await? == run.v1 && t.rows(run.cutover_id).await? == (0, 0));
     }
