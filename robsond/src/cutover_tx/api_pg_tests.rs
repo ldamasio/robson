@@ -28,7 +28,10 @@ use tokio::time::Instant;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{pg_tests::Rig, rehearsal_pg_tests::rehearse_first_boundary};
+use super::{
+    pg_tests::Rig,
+    rehearsal_pg_tests::{rehearse_first_boundary, set_rehearsal_quote},
+};
 use crate::{
     api::{create_router, ApiState, VenueFeedView},
     balance_accounting::{BalanceAccounting, GenerationCell},
@@ -118,7 +121,8 @@ async fn send(app: &Router, token: Option<&str>, post: Option<Value>) -> (Status
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn the_api_certifies_a_zero_basis_cutover_and_stops_cleanly(pool: PgPool) -> Result<()> {
-    let rig = Rig::new(pool).await?;
+    let mut rig = Rig::new(pool).await?;
+    set_rehearsal_quote(&mut rig)?;
     let tenant = rig.tenant();
     let spot = VenueId::new(VenueId::BINANCE_SPOT);
     let epochs: Vec<(Uuid, i64, Option<i16>)> = sqlx::query_as(

@@ -25,7 +25,8 @@ use crate::{
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn no_capital_cutover_core_rehearsal(pool: PgPool) -> Result<()> {
-    let rig = Rig::new(pool).await?;
+    let mut rig = Rig::new(pool).await?;
+    set_rehearsal_quote(&mut rig)?;
     let tenant = rig.tenant();
     let venue = "binance:spot";
     let epochs: Vec<(Uuid, i64, Option<i16>)> = sqlx::query_as(
@@ -208,6 +209,19 @@ async fn no_capital_cutover_core_rehearsal(pool: PgPool) -> Result<()> {
         expected.quote_total,
     )
     .await
+}
+
+/// The simulated quote is exactly representable in monthly_state (scale 8).
+pub(super) fn set_rehearsal_quote(rig: &mut Rig) -> Result<()> {
+    let account = rig.venue.account.as_mut().map_err(|e| anyhow!("{e}"))?;
+    let (_, held) = account
+        .holdings
+        .iter_mut()
+        .find(|(asset, _)| asset == rig.symbol.quote())
+        .ok_or_else(|| anyhow!("the rehearsal account has its quote asset"))?;
+    held.free = Decimal::from(1805);
+    held.locked = Decimal::ZERO;
+    Ok(())
 }
 
 /// The certificate's real anchor, followed across a fixture month boundary.

@@ -100,6 +100,8 @@ pub(crate) enum Refusal {
     Foreign,
     #[error("first reset refused: revision {0} has no stored row")]
     NoRevision(i32),
+    #[error("first reset refused: revision {0} cannot be represented exactly in monthly_state")]
+    Inexact(i32),
     #[error(
         "first reset refused: revision {revision}'s inputs changed (stored digest {stored:?}, \
          observed {observed:?}); its durable reopen is 8p-7's, not wired here, so nothing is \
@@ -328,9 +330,16 @@ pub(crate) fn qualify_guard(rows: &[GuardRow], n: i32) -> Result<Approved, Refus
             observed: row.observed,
         });
     }
+    let basis = effective.max(Decimal::ZERO);
+    let exact = |amount: Decimal| {
+        amount.normalize().scale() <= 8 && amount.abs() < Decimal::from(10_i64.pow(12))
+    };
+    if !exact(basis) || !exact(risk) {
+        return Err(Refusal::Inexact(n));
+    }
     Ok(Approved {
         revision: n,
-        basis: effective.max(Decimal::ZERO),
+        basis,
         risk,
         anchor,
         quote_b,

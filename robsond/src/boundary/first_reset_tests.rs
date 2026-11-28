@@ -243,6 +243,13 @@ fn cash(
 }
 
 #[test]
+fn refuses_an_inexact_base_before_appending_a_reset() {
+    let mut row = guard();
+    row.effective_basis = Some(dec!(1805.000000001));
+    assert!(matches!(qualify_guard(&[row], 1), Err(Refusal::Inexact(1))));
+}
+
+#[test]
 fn e_b_must_still_be_revision_ns_quote() {
     let approved = qualify_guard(&[guard()], 1).unwrap();
     let anchor = Some((ANCHOR, cut()));

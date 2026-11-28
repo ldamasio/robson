@@ -155,7 +155,7 @@ pub(crate) async fn read(
             .bind(month)
             .bind(b)
             .bind(super::reset_command_id(query.venue.as_str(), month.year(), month.month()))
-            .bind(format!("system:month_boundary:{month:%Y-%m}"))
+            .bind(format!("system:month_boundary:{}", month.format("%Y-%m")))
             .fetch_one(&mut *tx)
             .instrument(io(1))
             .await?;
