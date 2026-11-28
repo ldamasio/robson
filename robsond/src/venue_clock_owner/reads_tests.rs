@@ -734,19 +734,17 @@ impl CutoverWire {
         }
     }
 
-    pub(crate) async fn verify_and_stop(self) {
+    pub(crate) async fn verify_and_stop(self, observations: u64) {
         self.closing.begin_closing();
         assert!(self.closing.join(soon(5_000)).await);
-        assert_eq!(self.budget.usage(|| self.clock.capture().ok()).unwrap().0, 42);
-        assert_eq!(self.budget.handoffs().unwrap(), 4);
+        assert_eq!(self.budget.usage(|| self.clock.capture().ok()).unwrap().0, 21 * observations);
+        assert_eq!(self.budget.handoffs().unwrap(), 2 * observations);
         let requests = self.venue.requests();
         let observed: Vec<_> = requests.iter().map(|r| (r.path.as_str(), r.signature)).collect();
-        assert_eq!(observed, [
-            ("/api/v3/time", None),
-            ("/api/v3/account", Some(true)),
-            ("/api/v3/time", None),
-            ("/api/v3/account", Some(true)),
-        ]);
+        assert_eq!(observed.len() as u64, 2 * observations);
+        for pair in observed.chunks_exact(2) {
+            assert_eq!(pair, [("/api/v3/time", None), ("/api/v3/account", Some(true))]);
+        }
         assert_eq!(self.venue.unserved_total(), 0);
         self.venue.shutdown().await.unwrap();
     }
@@ -787,7 +785,7 @@ async fn cutover_observation_pair_uses_four_loopback_reads_and_weight_42(pool: s
     .await
     .unwrap();
     assert_eq!(count, 2);
-    wire.verify_and_stop().await;
+    wire.verify_and_stop(2).await;
 }
 
 /// HMAC-SHA256 in hex, independent of the client's signer (the fixed test
