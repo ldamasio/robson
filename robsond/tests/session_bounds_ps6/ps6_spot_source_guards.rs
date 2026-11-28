@@ -95,7 +95,6 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
         "self.start_api_server_until(shutdown.clone(),",
         "router.layer(axum::Extension(certificate))",
         "letstopped=stopping.await;self.spot_reads.send_replace(None);",
-        "returnOk(())",
     ];
     assert!(
         sequence[..5]

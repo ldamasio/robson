@@ -591,7 +591,7 @@ async fn rehearse_running_cutover_daemon(pool: PgPool) -> anyhow::Result<()> {
         api::tests::{test_google_auth_config, verified_cutover_test_token},
         cutover_certificate::{CutoverEvidence, STOP_CAUSE},
         cutover_report::{tests::green, VenueFacts},
-        cutover_tx::seed_daemon_rehearsal,
+        cutover_tx::{rehearse_daemon_first_boundary, seed_daemon_rehearsal},
         stop::StopRequest,
         venue_clock_http::TimeError,
         venue_clock_owner::reads::{CutoverRuntimeVenue, ReadReceipt, SpotReads},
@@ -618,15 +618,17 @@ async fn rehearse_running_cutover_daemon(pool: PgPool) -> anyhow::Result<()> {
     }
 
     let tenant = seed_daemon_rehearsal(&pool).await?;
-    let facts = green().1;
-    let report_account = facts.account.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let quote: Decimal = report_account
+    let mut facts = green().1;
+    let report_account = facts.account.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let uid = report_account.uid.clone();
+    let quote = Decimal::from(1805);
+    let (_, held) = report_account
         .holdings
-        .iter()
-        .filter(|(asset, _)| asset == "USDT")
-        .map(|(_, funds)| funds.free + funds.locked)
-        .sum();
-    let fake = CutoverRuntimeVenue::start(report_account.uid.parse()?, quote).await;
+        .iter_mut()
+        .find(|(asset, _)| asset == "USDT")
+        .context("the fixture's quote asset")?;
+    held.free = quote;
+    let fake = CutoverRuntimeVenue::start(uid.parse()?, quote).await;
     let client = fake.client();
     let venue = Arc::new(BinanceSpotAdapter::non_trading(Arc::clone(&client))?);
     let mut config = config(Some(tenant));
@@ -654,7 +656,7 @@ async fn rehearse_running_cutover_daemon(pool: PgPool) -> anyhow::Result<()> {
         .await??;
     let addr = addr.context("the actual daemon API listener")?;
     ensure!(addr.ip().is_loopback());
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(25)).build()?;
+    let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(25)).build()?;
     let base = format!("http://{addr}");
     let report_url = format!("{base}/venue/cutover");
     ensure!(http.get(&report_url).send().await?.status() == 401);
@@ -712,5 +714,5 @@ async fn rehearse_running_cutover_daemon(pool: PgPool) -> anyhow::Result<()> {
     ensure!(result == (1, 1, 1), "{result:?}");
     ensure!(journal.gate().read_only() == Some(ReadOnlyReason::Cutover));
     fake.verify_and_stop().await;
-    Ok(())
+    rehearse_daemon_first_boundary(&pool, tenant, &uid, quote).await
 }

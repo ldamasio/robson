@@ -228,6 +228,82 @@ pub(crate) async fn seed_daemon_rehearsal(pool: &PgPool) -> Result<Uuid> {
     Ok(rig.tenant())
 }
 
+/// Continue the actual daemon's certificate on its own durable database.
+pub(crate) async fn rehearse_daemon_first_boundary(
+    pool: &PgPool,
+    tenant: Uuid,
+    uid: &str,
+    quote: Decimal,
+) -> Result<()> {
+    use robson_exec::venue::VenueId;
+
+    use crate::{
+        balance_accounting::{BalanceAccounting, GenerationCell},
+        cutover_report::tests::{green, symbol},
+    };
+
+    let venue = VenueId::new(VenueId::BINANCE_SPOT);
+    let restarted =
+        crate::process_epoch::start_balance_epoch(pool, tenant, "8m7-runtime-resume").await?;
+    ensure!(restarted.predecessor_epoch_id.is_some() && restarted.unclean_generation.is_none());
+    let rig = Rig {
+        pool: pool.clone(),
+        accounting: BalanceAccounting::for_daemon(
+            AccountKind::BalanceAccount,
+            tenant,
+            &venue,
+            &GenerationCell::default(),
+        )
+        .ok_or_else(|| anyhow!("the restarted Spot accounting scope"))?,
+        epoch: restarted.epoch.epoch_id,
+        symbol: symbol(),
+        venue: green().1,
+    };
+    let selected = cutover_mode::read(
+        pool,
+        AccountKind::BalanceAccount,
+        tenant,
+        venue.as_str(),
+        &rig.accounting.account_scope,
+        rig.epoch,
+    )
+    .await?
+    .ok_or_else(|| anyhow!("pre-activation mode of the restarted certificate"))?;
+    let wire = CutoverWire::start(pool, tenant, &restarted, uid, quote).await;
+    let observed = observe(&wire.reads, &Expected {
+        uid,
+        quote_total: quote,
+        epoch: rig.epoch,
+        pair: &rig.symbol,
+    })
+    .await
+    .map_err(|e| anyhow!("ordinary ACCOUNT qualification: {e:?}"))?;
+    let mode = selected.qualify(FreshUid::new(observed.epoch_id, observed.uid()))?;
+    ensure!(mode.gate_reason() == ReadOnlyReason::PreActivation);
+    let journal = OrderJournal::unpersisted();
+    journal
+        .gate()
+        .refuse_mutations(mode.gate_reason())
+        .map_err(|_| anyhow!("set read-only before the restarted epoch"))?;
+    journal.gate().begin_epoch(
+        EpochView {
+            epoch_seq: restarted.epoch.epoch_seq,
+            unclean_reason: None,
+        },
+        None,
+        Vec::new(),
+    );
+    rehearse_first_boundary(
+        &rig,
+        &EventStreams::default(),
+        &journal,
+        wire,
+        observed.sample_id,
+        quote,
+    )
+    .await
+}
+
 /// The simulated quote is exactly representable in monthly_state (scale 8).
 pub(super) fn set_rehearsal_quote(rig: &mut Rig) -> Result<()> {
     let account = rig.venue.account.as_mut().map_err(|e| anyhow!("{e}"))?;

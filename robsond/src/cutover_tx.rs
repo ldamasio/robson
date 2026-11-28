@@ -312,7 +312,7 @@ mod pg_tests;
 #[path = "cutover_tx/rehearsal_pg_tests.rs"]
 mod rehearsal_pg_tests;
 #[cfg(all(test, feature = "crash-points"))]
-pub(crate) use rehearsal_pg_tests::seed_daemon_rehearsal;
+pub(crate) use rehearsal_pg_tests::{rehearse_daemon_first_boundary, seed_daemon_rehearsal};
 
 
 // 8m-6: the same zero-basis run through the daemon's router and service, on
