@@ -981,8 +981,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // 8l-3b's dormant cash writer takes 8k-2's qualified verdict and its
     // interval (`BaseVerdict`, `ObservationInterval`) as its input.
     // 8l-5a's dormant re-anchor runs O1 and O2 through 8k-3a's capture.
+    // 8m-5a's dormant cutover observer reuses only the receipt interval.
     let detector_users = BTreeSet::from(
         [
+            "cutover_observation.rs",
             "lib.rs",
             "venue_ledger_store/cash/writer.rs",
             "venue_ledger_store/cash/reanchor.rs",
@@ -992,6 +994,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(outside("balance_reconciliation", "balance_reconciliation/"), detector_users);
     assert_eq!(source("lib.rs").matches("mod balance_reconciliation;").count(), 1);
     assert_eq!(outside("read_pre", "balance_reconciliation/"), none);
+    assert_eq!(outside("cutover_observation", "cutover_observation"), only("lib.rs"));
     // 8l-1: S8-4's tables are migrations only; the production texts that
     // name any of them are 8l-2's read-only barrier statement, 8l-3a's
     // read-only cash statements, record_trades' one write, the
