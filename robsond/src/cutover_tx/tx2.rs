@@ -180,14 +180,23 @@ const RECEIPT: &str = concat!(
 const ANCHOR_AND_ACTIVATION: &str = "WITH fresh AS (
         SELECT 1 FROM public.venue_cutovers c WHERE c.cutover_id = $1
             AND (EXTRACT(YEAR FROM c.month), EXTRACT(MONTH FROM c.month)) = (SELECT EXTRACT(YEAR FROM clock.t), EXTRACT(MONTH FROM clock.t) FROM (SELECT pg_catalog.clock_timestamp() AT TIME ZONE 'UTC' AS t) clock)),
-    witnessed AS (
-        SELECT 1 FROM public.venue_cutovers c
-        JOIN public.event_log e
+    events AS (
+        SELECT e.event_id, e.tenant_id, e.stream_key, e.seq, e.event_type, e.payload
+        FROM public.venue_cutovers c JOIN public.event_log e
             ON e.tenant_id = c.tenant_id AND e.stream_key = $3 AND e.command_id = c.command_id
-        JOIN public.projection_checkpoints p
-            ON p.projection_name = 'spot-cutover-apply:' || c.cutover_id::TEXT || ':' || e.event_id::TEXT
-                AND (p.tenant_id, p.stream_key, p.last_seq) = (e.tenant_id, e.stream_key, e.seq)
         WHERE c.cutover_id = $1),
+    receipts AS (
+        SELECT p.projection_name, p.tenant_id, p.stream_key, p.last_seq
+        FROM public.venue_cutovers c JOIN public.projection_checkpoints p
+            ON p.tenant_id = c.tenant_id
+            AND starts_with(p.projection_name, 'spot-cutover-apply:' || c.cutover_id::TEXT || ':')
+        WHERE c.cutover_id = $1),
+    witnessed AS (
+        SELECT 1 FROM events e JOIN receipts p
+            ON p.projection_name = 'spot-cutover-apply:' || $1::UUID::TEXT || ':' || e.event_id::TEXT
+            AND (p.tenant_id, p.stream_key, p.last_seq) = (e.tenant_id, e.stream_key, e.seq)
+        WHERE (SELECT count(*) FROM events) = 1 AND (SELECT count(*) FROM receipts) = 1
+            AND e.event_type = 'capital_base_recalibrated' AND e.payload = $4::JSONB),
     run AS (
         SELECT c.tenant_id, c.venue_id, c.cutover_id, c.month, c.previous_basis, c.quote_total, c.basis
         FROM public.venue_cutovers c JOIN public.monthly_state s
@@ -994,7 +1003,7 @@ async fn tx2b(
         .v1
         .checked_add(1)
         .ok_or_else(|| Tx2Refusal::UnreadableRun(format!("v1 {}", run.v1)))?;
-    let stream_key = rebuild(ctx.accounting.tenant_id, run)?.stream_key;
+    let rebuilt = rebuild(ctx.accounting.tenant_id, run)?;
     let mut held = LedgerConnection::new(ctx.pool.acquire().await?);
     let mut tx = held.connection().begin().instrument(io(2)).await?;
     sqlx::query(BOUNDS).execute(&mut *tx).instrument(io(1)).await?;
@@ -1011,7 +1020,8 @@ async fn tx2b(
         sqlx::query_as(ANCHOR_AND_ACTIVATION)
             .bind(run.cutover_id)
             .bind(Uuid::now_v7())
-            .bind(&stream_key)
+            .bind(&rebuilt.stream_key)
+            .bind(&rebuilt.payload)
             .fetch_one(&mut *tx)
             .instrument(io(1))
             .await?;
