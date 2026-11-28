@@ -25,6 +25,7 @@ use robson_eventlog::certificate::Participating;
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 use crate::{
@@ -202,6 +203,11 @@ async fn write(
     scope: &Scope<'_>,
     stamp: &Stamp,
 ) -> Result<(), CompletionWriteError> {
+    let statement = || {
+        tracing::info_span!(
+            target: "robson_operation", "operation_io", io_kind = 1_u64,
+        )
+    };
     let o2 = &stamp.observed;
     let (run, anchor, activation, account): (i64, i64, i64, i64) = sqlx::query_as(COMPLETE)
         .bind(scope.tenant_id)
@@ -220,6 +226,7 @@ async fn write(
         .bind(stamp.depends_start)
         .bind(&stamp.audit)
         .fetch_one(&mut **tx)
+        .instrument(statement())
         .await?;
     let counts = |checkpoint| CompletionWriteError::Counts {
         run,
@@ -238,6 +245,7 @@ async fn write(
         .bind(scope.anchor_id)
         .bind(o2.cut)
         .execute(&mut **tx)
+        .instrument(statement())
         .await?
         .rows_affected();
     if checkpoint != 1 {

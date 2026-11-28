@@ -467,6 +467,23 @@ async fn proxied_pool(pool: &PgPool) -> Result<(DbProxy, PgPool)> {
     Ok((proxy, client))
 }
 
+/// Observe the application's IO spans independently of the wire proxy.
+struct IoCount(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for IoCount {
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _: &tracing::Id,
+        _: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let meta = attrs.metadata();
+        if meta.target() == "robson_operation" && meta.name() == "operation_io" {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Killer of "an uncertain COMMIT abandoned or treated as failed": the real
 /// answer to completion's `COMMIT` is dropped; the attempt is `Uncertain`
 /// and abandons nothing; the status read names the exact run complete, at
@@ -474,16 +491,32 @@ async fn proxied_pool(pool: &PgPool) -> Result<(DbProxy, PgPool)> {
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_lost_completion_ack_is_uncertain_and_reads_complete(pool: PgPool) -> Result<()> {
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::prelude::*;
+
     let t = Ready::new(pool).await?;
     let observations = t.observations().await?;
     let (proxy, proxied) = proxied_pool(&t.rig.pool).await?;
+    proxy.enable_query_trace(32);
     proxy.set_mode(ProxyMode::DropCommitAckOf("INSERT INTO public.venue_accounts"));
-    let lost = enter(t.on(&proxied), t.input(), &t.run, &observations, &Holds(true)).await;
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tally = tracing_subscriber::registry().with(IoCount(count.clone()));
+    let lost = enter(t.on(&proxied), t.input(), &t.run, &observations, &Holds(true))
+        .with_subscriber(tally)
+        .await;
     ensure!(
         matches!(lost, Err(CompletionRefusal::Uncertain(id)) if id == t.run.cutover_id),
         "{lost:?}"
     );
     ensure!(proxy.stats().commit_acks_dropped == 1 && proxy.mode() == ProxyMode::Pass);
+    let queries = proxy.query_trace();
+    let commands: Vec<_> = queries.iter().map(|q| q.trim()).filter(|q| !q.is_empty()).collect();
+    ensure!(commands.len() == 8 && count.load(Ordering::Relaxed) == 8, "{commands:#?}");
+    ensure!(commands[0] == "BEGIN ISOLATION LEVEL READ COMMITTED");
+    ensure!(commands[2] == robson_eventlog::certificate::EXCLUSIVE);
+    ensure!(commands[5].contains("INSERT INTO public.venue_accounts"));
+    ensure!(commands[6].starts_with("INSERT INTO public.cash_checkpoints"));
+    ensure!(commands[7] == "COMMIT");
     let read = status(&t.rig.pool, t.rig.tenant(), SPOT, t.run.cutover_id).await?;
     ensure!(read == RunStatus::Complete, "{read:?}");
     ensure!(t.rows().await? == ("complete".into(), None, "certified".into(), true));
