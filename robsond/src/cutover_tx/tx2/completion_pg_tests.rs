@@ -10,7 +10,9 @@
 //! never abandoned, then read complete.
 use anyhow::{anyhow, ensure, Context as _, Result};
 use chrono::Utc;
-use robson_connectors::binance::spot::{SpotAccount, SpotAccountBalance, SpotPreparedRead};
+use robson_connectors::binance::spot::{
+    SpotAccount, SpotAccountBalance, SpotPreparedRead, SpotReadBody,
+};
 use robson_eventlog::certificate::{PARTICIPATE, TRY_PARTICIPATE};
 use robson_exec::{
     clock_records::RawClockCapture,
@@ -29,7 +31,7 @@ use crate::{
     cutover_tx::{pg_tests::Rig, tx1, tx2::continue_run, Tx1Input},
     event_streams::EventStreams,
     venue_clock_http::TimeError,
-    venue_clock_owner::reads::{Read, ReadReceipt},
+    venue_clock_owner::reads::{Read, ReadBody, ReadReceipt},
 };
 
 const SPOT: &str = "binance:spot";
