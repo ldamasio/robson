@@ -217,8 +217,9 @@ fn backend(error: sqlx::Error) -> LedgerError {
 
 /// Only a nonfatal integrity-constraint rejection proves COMMIT rolled back.
 /// Unknown SQLSTATEs (including 08007/40003), FATAL and lost answers stay
-/// uncertain.
-fn commit_error(error: sqlx::Error) -> LedgerError {
+/// uncertain. 8p-5's boundary completion reads its `COMMIT` answer the same
+/// way.
+pub(crate) fn commit_error(error: sqlx::Error) -> LedgerError {
     let rejected = match &error {
         sqlx::Error::Database(database) => database
             .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()

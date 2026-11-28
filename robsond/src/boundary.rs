@@ -38,22 +38,28 @@ use crate::{
     operation_observation::{job, Job},
 };
 
-// 8p-4's mark and owner seams; 8p-5's completion is their first caller.
+// 8p-4's mark and owner seams; 8p-5's completion takes their answers.
 #[cfg_attr(not(test), allow(dead_code, reason = "8p-5 is the first caller"))]
 pub(crate) mod mark;
-// 8p-5's read-side context of a completion; its transaction is the first
-// caller.
+// 8p-5's read-side context of a completion, read by its transaction.
 #[cfg_attr(
     not(test),
     allow(dead_code, reason = "8p-5's completion is the first caller")
 )]
 pub(crate) mod context;
-// 8p-5's guarded writes of a completion; its transaction is the first caller.
+// 8p-5's guarded writes of a completion, written by its transaction.
 #[cfg_attr(
     not(test),
     allow(dead_code, reason = "8p-5's completion is the first caller")
 )]
 pub(crate) mod completion_writes;
+// 8p-5's completion transaction; the boundary tick calls it once the 5a
+// composition binds the mark venue, the owner and the gate.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the 5a composition binds its inputs")
+)]
+pub(crate) mod completion;
 
 /// Why a boundary step wrote nothing (but after an unanswered `COMMIT`,
 /// which may have landed, PLAN-r3 §7.1); the next poll retries.

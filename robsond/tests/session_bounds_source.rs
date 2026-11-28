@@ -1124,6 +1124,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
     let names = |files: &[&str]| files.iter().map(|file| file.to_string()).collect::<BTreeSet<_>>();
     let context = "boundary/context.sql";
     let writes = "boundary/completion_writes.rs";
+    let boundary_completion = "boundary/completion.rs";
     let validity = "boundary/validity_head.sql";
     assert_eq!(naming("boundary_snapshots"), names(&["boundary.rs", context, writes, validity]));
     assert_eq!(
@@ -1140,7 +1141,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(naming("boundary_snapshot_revisions"), names(&[context, writes, validity]));
     assert_eq!(naming("boundary_carried_legs"), only(writes));
     assert_eq!(naming("boundary_reopenings"), none);
-    assert_eq!(naming("write_completion("), names(&[writes, completion, completion_writes]));
+    assert_eq!(
+        naming("write_completion("),
+        names(&[writes, completion, completion_writes, boundary_completion])
+    );
     assert_eq!(outside("boundary::validity", "boundary/"), none);
     assert_eq!(outside("boundary::context", "boundary/"), none);
     assert!(squeeze(&source(writes)).contains("_key:&Participating"));
@@ -1149,7 +1153,8 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert!(["INSERT INTO", "UPDATE public.", "DELETE FROM"]
         .iter()
         .all(|x| !context_sql.contains(x)));
-    assert_eq!(naming("digest.sql"), only("boundary/validity.rs"));
+    assert_eq!(naming("digest.sql"), names(&["boundary/validity.rs", boundary_completion]));
+    assert_eq!(outside("boundary::completion", "boundary/"), none);
     let boundary = squeeze(&source("boundary.rs"));
     assert!(boundary.contains("sqlx::query(BOUNDS)"), "{boundary}");
     assert!(!boundary.contains("set_config"), "only the ledger's bounds: {boundary}");
@@ -1186,7 +1191,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(naming("exclude("), only(completion));
     assert_eq!(
         outside("write_completion(", "cutover_completion_writes"),
-        names(&[completion, writes])
+        names(&[completion, writes, boundary_completion])
     );
     assert_eq!(outside("CompletionInput", "cutover_tx"), none);
     let tx1 = squeeze(&source("cutover_tx.rs"));
@@ -1210,7 +1215,11 @@ fn package5a_owners_stay_dormant_or_bounded() {
         writer_rs.iter().cloned().chain([commit.to_string()]).collect();
     assert_eq!(outside("SETTLEMENT_BARRIER", "venue_ledger_store/settlement.rs"), barrier_users);
     let capture = "balance_reconciliation/capture.rs".to_string();
-    let marks = barrier_users.iter().cloned().chain([capture]).collect::<BTreeSet<_>>();
+    let marks = barrier_users
+        .iter()
+        .cloned()
+        .chain([capture, boundary_completion.to_string()])
+        .collect::<BTreeSet<_>>();
     assert_eq!(naming("invalidity_marks"), marks);
     assert_eq!(naming(".pending_evidence("), none);
     // 8l-4a: its writers run on the journal's and the clear's bounded
@@ -1311,7 +1320,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // connection its caller passes, so it opens none and sets no bound; nothing
     // outside it calls it or names its statement until 8p-5.
     let reader = "venue_ledger_store/leg_facts.rs";
-    assert_eq!(outside("read_leg_facts", reader), none);
+    assert_eq!(outside("read_leg_facts", reader), only(boundary_completion));
     assert_eq!(outside("LEG_FACTS", reader), none);
 }
 
