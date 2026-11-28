@@ -68,11 +68,14 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
     ];
     assert!(order.windows(2).all(|w| at(&built, w[0]) < at(&built, w[1])), "{built}");
     // Its only caller is the non-trading branch of the epoch's start, after
-    // the gate's epoch and returning before `production_input()`.
+    // the gate's epoch and 8m-6's mode label (§6.9 step 1), and returning
+    // before `production_input()`.
     let start = squeeze(&function(&text, "async fn start_epoch(&self)"));
     let branch = at(&start, "ifletSpotStart::NonTrading{client,clock}=&self.spot_start{");
+    let labelled = at(&start, "letmode=select_mode(self.order_journal.gate(),pool,");
     let composed = at(&start, "non_trading_owner(pool,tenant_id,&start,client,clock)");
-    assert!(at(&start, "begin_epoch(") < branch && branch < composed, "{start}");
+    assert!(at(&start, "begin_epoch(") < branch && branch < labelled, "{start}");
+    assert!(labelled < composed && text.matches("select_mode(").count() == 2, "{start}");
     // A non-trading start publishes its reads, waits only for the stop, and
     // withdraws them once the stop has its result.
     let run = squeeze(&function(&text, "pub async fn run_until("));

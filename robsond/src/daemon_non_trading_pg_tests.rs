@@ -4,7 +4,9 @@
 //! unchanged refusal of a Spot daemon built without a start kind. PS-6: the
 //! start composes its budget, TIME owner and reads on that epoch, hands the
 //! stop its owner, refuses whole on a refused bootstrap, and sends nothing
-//! before its first scheduled cycle. The cases that start it run only with
+//! before its first scheduled cycle. 8m-6: its mode read labels the refusal
+//! before the owner, and a binding that binds no mode refuses the start
+//! before it. The cases that start it run only with
 //! crash-points, on a loopback client: none can reach a real venue.
 
 use std::sync::Arc;
@@ -214,7 +216,8 @@ mod composed {
     /// which joins it. Each start is unclean, the first for want of a
     /// predecessor and the second for its unmarked one: `unclean_start` is
     /// open and the fence closed, so the stop leaves the epoch unmarked, and
-    /// every mutation is refused. Nothing is sent, no sample stored.
+    /// every mutation is refused, labelled cutover by 8m-6's mode read (no
+    /// run). Nothing is sent, no sample stored.
     #[sqlx::test(migrations = "../migrations")]
     #[ignore = "requires DATABASE_URL"]
     async fn a_non_trading_start_runs_its_owner_until_the_stop(pool: PgPool) {
@@ -234,7 +237,7 @@ mod composed {
             assert_eq!(count(&pool, BUDGET_EPOCHS, tenant).await, start, "one budget epoch each");
             let gate = journal.gate();
             assert_eq!(gate.epoch().and_then(|view| view.unclean_reason), Some(why));
-            assert_eq!(gate.read_only(), Some(ReadOnlyReason::NonTrading));
+            assert_eq!(gate.read_only(), Some(ReadOnlyReason::Cutover));
             let unclean =
                 gate.open_incidents().iter().any(|i| i.reason == IncidentReason::UncleanStart);
             assert!(unclean && gate.fenced(), "start {start}");
@@ -312,6 +315,123 @@ mod composed {
             (1, 0)
         );
         assert_eq!(count(&pool, BUDGET_EPOCHS, tenant).await, 0, "no budget epoch");
+        assert!(sent_nothing(&listener).await, "nothing sent");
+    }
+
+    /// `tenant`'s accounting row and one cutover run of `state` at `scope`,
+    /// its venue account bound to it when complete (migrations 55 and 56).
+    async fn certificate(pool: &PgPool, tenant: Uuid, scope: &str, complete: bool) -> Uuid {
+        let run = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO accounting_state (tenant_id,venue_id,budget_model) \
+             VALUES ($1,'binance:spot','net_from_start_non_expanding_v1')",
+        )
+        .bind(tenant)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO venue_cutovers (cutover_id,tenant_id,venue_id,account_scope,state,month,\
+             uid,report,report_hash,generation,generation_hash,v1,budget_model,previous_basis,\
+             quote_total,basis,command_id,epoch_id,created_at) VALUES ($1,$2,'binance:spot',$3,\
+             'pending',DATE '2026-12-01','4242','{}',repeat('0',64),'{\"schema_version\": 1}',\
+             repeat('0',64),0,'net_from_start_non_expanding_v1',0,0,0,gen_random_uuid(),\
+             gen_random_uuid(),TIMESTAMPTZ '2026-12-10T11:00:00Z')",
+        )
+        .bind(run)
+        .bind(tenant)
+        .bind(scope)
+        .execute(pool)
+        .await
+        .unwrap();
+        if complete {
+            sqlx::query(
+                "UPDATE venue_cutovers SET state='complete',completed_at=now(),observations='{}' \
+                 WHERE cutover_id=$1",
+            )
+            .bind(run)
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO venue_accounts (venue_id,account_scope,tenant_id,uid,bound_at,\
+                 cutover_id) VALUES ('binance:spot',$1,$2,'4242',now(),$3)",
+            )
+            .bind(scope)
+            .bind(tenant)
+            .bind(run)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        run
+    }
+
+    /// 8m-6, §6.9 step 1: the mode read labels the refusal on the committed
+    /// epoch and before the owner. A pending run stays cutover; a complete
+    /// run bound to its account labels pre-activation before step 5. Either
+    /// way every mutation is refused and nothing is sent.
+    #[sqlx::test(migrations = "../migrations")]
+    #[ignore = "requires DATABASE_URL"]
+    async fn the_mode_read_labels_the_refusal_before_the_owner(pool: PgPool) {
+        use robson_exec::gate::MutationRefused;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        for (state, complete, reason) in [
+            ("pending", false, ReadOnlyReason::Cutover),
+            ("complete", true, ReadOnlyReason::PreActivation),
+        ] {
+            let tenant = Uuid::now_v7();
+            certificate(&pool, tenant, "operated", complete).await;
+            let daemon = on_loopback(&listener, &pool, tenant);
+            let journal = Arc::clone(&daemon.order_journal);
+            let prepared = daemon.prepare_start(&journal).await.unwrap();
+            assert_eq!(journal.gate().read_only(), Some(reason), "{state}");
+            let refused = journal.gate().mutation("POST /api/v3/order").err();
+            assert_eq!(refused, Some(MutationRefused::ReadOnly(reason)), "{state}");
+            let report = run_stop_with_clock(
+                &journal,
+                Instant::now(),
+                || {},
+                prepared.marker.as_deref(),
+                prepared.clock.as_deref(),
+                StopTimings::default(),
+            )
+            .await;
+            assert_eq!(report.marker, MarkerWrite::NotAttempted, "{state}: unclean");
+            drop(prepared.reads);
+        }
+        assert!(sent_nothing(&listener).await, "nothing sent");
+    }
+
+    /// A stored binding that binds no mode (a complete run and its account at
+    /// another scope) refuses the start after its epoch and before its
+    /// owner: the refusal keeps its `NonTrading` label, no budget epoch is
+    /// written, so no sampler ever runs, and nothing is sent.
+    #[sqlx::test(migrations = "../migrations")]
+    #[ignore = "requires DATABASE_URL"]
+    async fn a_broken_binding_refuses_before_the_owner(pool: PgPool) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let tenant = Uuid::now_v7();
+        certificate(&pool, tenant, "elsewhere", true).await;
+        let daemon = on_loopback(&listener, &pool, tenant);
+        let journal = Arc::clone(&daemon.order_journal);
+        let published = daemon.spot_reads_published();
+        let started = Box::pin(daemon.run_until(StopRequest::default())).await;
+        assert!(
+            matches!(&started, Err(DaemonError::Config(reason))
+                if reason == "Spot mode refused: the mode read binds no mode: \
+                    the complete cutover run certifies another account scope"),
+            "{started:?}"
+        );
+        assert_eq!(journal.gate().read_only(), Some(ReadOnlyReason::NonTrading));
+        assert!(journal.gate().epoch().is_some(), "refused on its epoch");
+        assert_eq!(
+            (count(&pool, EPOCHS, tenant).await, count(&pool, MARKED, tenant).await),
+            (1, 0)
+        );
+        assert_eq!(count(&pool, BUDGET_EPOCHS, tenant).await, 0, "no owner");
+        assert!(published.borrow().is_none(), "no reads published");
         assert!(sent_nothing(&listener).await, "nothing sent");
     }
 

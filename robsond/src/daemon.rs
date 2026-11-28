@@ -338,6 +338,34 @@ async fn non_trading_owner(
     Ok((owner.spawn(), reads))
 }
 
+/// A non-trading start's mode on its committed epoch (8m-6, 8m PLAN-r4 §6.9
+/// step 1), read while its gate refuses every mutation and before its TIME
+/// owner exists, so before its first venue request. The label replaces
+/// `NonTrading` on that refusal and lifts nothing: no run or a pending one
+/// labels cutover, a complete run bound to its account pre-activation until
+/// step 5 qualifies it. A read that fails or binds no mode refuses the start:
+/// nothing spawned, nothing sent, the epoch unmarked.
+#[cfg(feature = "postgres")]
+async fn select_mode(
+    gate: &robson_exec::gate::OperationGate,
+    pool: &sqlx::PgPool,
+    kind: robson_exec::venue::AccountKind,
+    tenant_id: uuid::Uuid,
+    venue: &str,
+    epoch_id: uuid::Uuid,
+) -> DaemonResult<crate::cutover_mode::ModeRead> {
+    let refused = |reason: String| DaemonError::Config(format!("Spot mode refused: {reason}"));
+    let scope = robson_exec::order_journal::DEFAULT_ACCOUNT_SCOPE;
+    let read = crate::cutover_mode::read(pool, kind, tenant_id, venue, scope, epoch_id)
+        .await
+        .map_err(|error| refused(error.to_string()))?
+        .ok_or_else(|| refused("not a balance account".into()))?;
+    if !gate.label_read_only(read.gate_reason()) {
+        return Err(refused("no read-only refusal to label".into()));
+    }
+    Ok(read)
+}
+
 /// Keep writing what did not land, and publish the journal's gauges.
 async fn run_order_journal_retry(
     journal: Arc<OrderJournal>,
@@ -1600,10 +1628,20 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
             epoch: start.epoch,
         });
         // PS-6: a non-trading start's owner and reads on the epoch just
-        // committed. A refusal on the way spawns nothing, sends nothing and
-        // leaves the epoch unmarked.
+        // committed, after 8m-6's mode labels its refusal. A refusal on the
+        // way spawns nothing, sends nothing and leaves the epoch unmarked.
         if let SpotStart::NonTrading { client, clock } = &self.spot_start {
-            crate::metrics::REFUSED_MUTATIONS.with_label_values(&["non_trading"]);
+            let mode = select_mode(
+                self.order_journal.gate(),
+                pool,
+                self.exchange.capabilities().account_kind,
+                tenant_id,
+                self.exchange.id().as_str(),
+                start.epoch.epoch_id,
+            )
+            .await?;
+            let label = mode.gate_reason().as_str();
+            crate::metrics::REFUSED_MUTATIONS.with_label_values(&[label]);
             let (clock, reads) = non_trading_owner(pool, tenant_id, &start, client, clock).await?;
             return Ok(PreparedStart {
                 marker: Some(marker),

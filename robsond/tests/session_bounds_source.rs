@@ -1005,7 +1005,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
     let observation_users: BTreeSet<_> =
         ["lib.rs", completion, completion_writes].map(String::from).into();
     assert_eq!(outside("cutover_observation", "cutover_observation"), observation_users);
-    assert_eq!(outside("cutover_mode", "cutover_mode"), only("lib.rs"));
+    // 8m-6: the daemon's non-trading start reads and labels its mode (§6.9
+    // step 1); nothing else names the module.
+    let mode_users: BTreeSet<String> = ["daemon.rs", "lib.rs"].map(String::from).into();
+    assert_eq!(outside("cutover_mode", "cutover_mode"), mode_users);
     // 8l-1: S8-4's tables are migrations only; the production texts that
     // name any of them are 8l-2's read-only barrier statement, 8l-3a's
     // read-only cash statements, record_trades' one write, the

@@ -115,8 +115,9 @@ mod cutover_observation;
 #[cfg(feature = "postgres")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod cutover_completion_writes;
-// ADR-0056 step 8m-6: the balance daemon's mode and route policy; uncalled
-// until 8m-6's startup and API wiring.
+// ADR-0056 step 8m-6: the balance daemon's mode and route policy. Only the
+// non-trading start's mode read and label are called (§6.9 step 1); the
+// UID qualification and the routes wait for 8m-6's step 5 and API wiring.
 #[cfg(feature = "postgres")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod cutover_mode;
