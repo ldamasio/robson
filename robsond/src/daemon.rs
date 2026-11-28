@@ -318,30 +318,6 @@ impl StopMarker for EpochMarker {
     }
 }
 
-/// A cutover-mode epoch's marker: written only once the certificate's last
-/// worker ended (8m-7). The service refuses new runs once the stop is asked,
-/// under the lock its join takes, so none registers after the join. The
-/// stop's own deadline bounds the wait; a worker still running leaves the
-/// epoch unmarked.
-#[cfg(feature = "postgres")]
-struct CertificateMarker {
-    certificate: Arc<crate::cutover_certificate::CutoverCertificate>,
-    inner: EpochMarker,
-    deadline: Duration,
-}
-
-#[cfg(feature = "postgres")]
-#[async_trait::async_trait]
-impl StopMarker for CertificateMarker {
-    async fn mark_clean(&self) -> Result<(), String> {
-        let deadline = tokio::time::Instant::now() + self.deadline;
-        if !self.certificate.join(deadline).await {
-            return Err("the cutover run's worker did not end".into());
-        }
-        self.inner.mark_clean().await
-    }
-}
-
 /// A non-trading start's TIME owner and budgeted reads on its committed epoch
 /// (PS-6), in order, on the native clock its construction initialized: the
 /// budget's bootstrap, which writes this epoch's `budget_epochs` row and
@@ -1268,6 +1244,7 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
                 close,
                 prepared_start.marker,
                 prepared_start.clock,
+                prepared_start.certificate.clone(),
                 self.stop_timings,
             ));
             #[cfg(not(feature = "postgres"))]
@@ -1287,8 +1264,8 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
         // reads are published until the stop, which owns its TIME owner and
         // joins the reads' slots, has its result.
         // 8m-7: a cutover-mode start given fixture evidence also serves its
-        // certificate on the API until the stop's Closing; its marker waits
-        // for the certificate's last worker.
+        // certificate on the API until the stop's Closing. The stop joins
+        // that worker before the final journal flush.
         #[cfg(feature = "postgres")]
         if let Some(reads) = prepared_start.reads {
             self.spot_reads.send_replace(Some(reads));
@@ -1764,7 +1741,7 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
             let (clock, reads) = non_trading_owner(pool, tenant_id, &start, client, clock).await?;
             // Nothing below can fail: the service is built on the same
             // streams, journal, gate and epoch the daemon runs on.
-            let (marker, certificate) = match cutover {
+            let certificate = match cutover {
                 Some((build, (accounting, symbol, streams))) => {
                     let certificate =
                         Arc::new(crate::cutover_certificate::CutoverCertificate::new(
@@ -1777,17 +1754,12 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
                             build(reads.clone(), start.epoch.epoch_id),
                             stop.clone(),
                         ));
-                    let marker = CertificateMarker {
-                        certificate: Arc::clone(&certificate),
-                        inner: epoch_marker,
-                        deadline: self.stop_timings.deadline,
-                    };
-                    (Box::new(marker) as Box<dyn StopMarker>, Some(certificate))
+                    Some(certificate)
                 },
-                None => (Box::new(epoch_marker) as Box<dyn StopMarker>, None),
+                None => None,
             };
             return Ok(PreparedStart {
-                marker: Some(marker),
+                marker: Some(Box::new(epoch_marker)),
                 clock: Some(clock),
                 reads: Some(reads),
                 certificate,
