@@ -74,11 +74,11 @@ impl CutoverEvidence for Loopback {
     }
 }
 
-async fn router(pool: &PgPool, tenant: Uuid) -> Router {
+async fn router(pool: &PgPool, tenant: Uuid, order_journal: Arc<OrderJournal>) -> Router {
     let exchange = Arc::new(WorkerVenue::new(AccountKind::BalanceAccount, false));
     let position_manager = manager(&exchange, Arc::new(NoAccessStore));
     let held = position_manager.read().await;
-    let (circuit_breaker, order_journal) = (held.circuit_breaker(), held.order_journal());
+    let circuit_breaker = held.circuit_breaker();
     drop(held);
     create_router(Arc::new(ApiState {
         exchange,
@@ -202,13 +202,22 @@ async fn the_api_certifies_a_zero_basis_cutover_and_stops_cleanly(pool: PgPool) 
         evidence,
         stop.clone(),
     ));
-    let app = router(&rig.pool, tenant).await.layer(Extension(Arc::clone(&certificate)));
+    let app = router(&rig.pool, tenant, Arc::clone(&journal))
+        .await
+        .layer(Extension(Arc::clone(&certificate)));
 
     // Anonymous: 401 before any read or write.
     let anonymous = json!({ "report_hash": "0".repeat(64) });
     ensure!(send(&app, None, Some(anonymous)).await.0 == StatusCode::UNAUTHORIZED);
     ensure!(send(&app, None, None).await.0 == StatusCode::UNAUTHORIZED);
     ensure!(runs(&rig.pool, tenant).await? == 0);
+    let forbidden = Request::post("/positions")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Body::from("not json"))?;
+    let response = app.clone().oneshot(forbidden).await?;
+    ensure!(response.status() == StatusCode::CONFLICT);
+    let body = response.into_body().collect().await?.to_bytes();
+    ensure!(serde_json::from_slice::<Value>(&body)?["error"] == "cutover_mode");
 
     // The operator's report: green at basis 0, no certificate yet.
     let (status, shown) = send(&app, Some(TOKEN), None).await;

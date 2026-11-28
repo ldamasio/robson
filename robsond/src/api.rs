@@ -789,6 +789,27 @@ where
         .route("/venue/cash-reanchor", post(cash_reanchor::handler))
         .route("/venue/cutover", get(cutover::status_handler))
         .route("/venue/cutover/certify", post(cutover::certify_handler));
+    #[cfg(feature = "postgres")]
+    let authenticated = {
+        let gate = Arc::clone(state.order_journal.gate());
+        authenticated.route_layer(axum::middleware::from_fn(move |req: Request, next: Next| {
+            let gate = Arc::clone(&gate);
+            async move {
+                if let Some(reason) = gate.read_only() {
+                    if let Err(refusal) =
+                        crate::cutover_mode::admit_read_only(reason, req.method(), req.uri().path())
+                    {
+                        return (
+                            crate::cutover_mode::RouteRefusal::STATUS,
+                            Json(ErrorResponse { error: refusal.error.to_string() }),
+                        )
+                            .into_response();
+                    }
+                }
+                next.run(req).await
+            }
+        }))
+    };
     let authenticated = authenticated.layer(auth_layer).with_state(state);
 
     read_only.merge(authenticated).layer(build_cors_layer())

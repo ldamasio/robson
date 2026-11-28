@@ -460,17 +460,28 @@ impl CutoverMode {
     /// The API's policy for `method path` (the request's path, without its
     /// query). Unknown routes are refused too.
     pub(crate) fn admits(&self, method: &Method, path: &str) -> Result<RouteClass, RouteRefusal> {
-        use RouteClass::*;
-        const CUTOVER: &[RouteClass] = &[Read, Certify, Recovery];
-        const PRE_ACTIVATION: &[RouteClass] = &[Read, Certify, Recovery, ReanchorCash];
-        const READ_ONLY: &[RouteClass] = &[Read];
-        let (error, admitted) = match self {
-            Self::Cutover { .. } => ("cutover_mode", CUTOVER),
-            Self::PreActivation { .. } => ("pre_activation", PRE_ACTIVATION),
-            Self::ReadOnly { .. } => ("read_only", READ_ONLY),
-        };
-        classify(method, path)
-            .filter(|class| admitted.contains(class))
-            .ok_or(RouteRefusal { error })
+        admit_read_only(self.gate_reason(), method, path)
     }
+}
+
+
+/// The mounted API's policy, using the same fence as the mutation choke point.
+pub(crate) fn admit_read_only(
+    reason: ReadOnlyReason,
+    method: &Method,
+    path: &str,
+) -> Result<RouteClass, RouteRefusal> {
+    use RouteClass::*;
+    const CUTOVER: &[RouteClass] = &[Read, Certify, Recovery];
+    const PRE_ACTIVATION: &[RouteClass] = &[Read, Certify, Recovery, ReanchorCash];
+    const READ_ONLY: &[RouteClass] = &[Read];
+    let (error, admitted) = match reason {
+        ReadOnlyReason::Cutover => ("cutover_mode", CUTOVER),
+        ReadOnlyReason::PreActivation => ("pre_activation", PRE_ACTIVATION),
+        ReadOnlyReason::UidMismatch => ("read_only", READ_ONLY),
+        ReadOnlyReason::NonTrading => ("non_trading", READ_ONLY),
+    };
+    classify(method, path)
+        .filter(|class| admitted.contains(class))
+        .ok_or(RouteRefusal { error })
 }
