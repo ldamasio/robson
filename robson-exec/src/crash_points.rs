@@ -66,6 +66,12 @@ crash_points! {
     // Completion is committed: the run complete, its activation basis
     // certified; the clean stop has not run (8m-5b).
     CUTOVER_AFTER_COMPLETE = "cutover_after_complete";
+
+    // An exact monthly revision is committed before its first reset (8p-5).
+    BOUNDARY_AFTER_COMPLETE = "boundary_after_complete";
+    // A month's first boundary reset and its reset and publication pointers
+    // are committed; its apply has not run (ADR-0056 step 8p-6).
+    BOUNDARY_AFTER_RESET_APPEND = "boundary_after_reset_append";
 }
 
 /// Crash point to arm.

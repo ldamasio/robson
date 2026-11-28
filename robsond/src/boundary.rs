@@ -61,6 +61,14 @@ pub(crate) mod completion_writes;
 )]
 pub(crate) mod completion;
 
+// 8p-6's first reset over a complete revision; the boundary tick is its first
+// caller.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "8p-6's boundary tick is the first caller")
+)]
+pub(crate) mod first_reset;
+
 /// Why a boundary step wrote nothing (but after an unanswered `COMMIT`,
 /// which may have landed, PLAN-r3 §7.1); the next poll retries.
 pub(crate) type Failure = Box<dyn std::error::Error + Send + Sync>;

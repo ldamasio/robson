@@ -418,6 +418,19 @@ pub async fn apply_capital_base_recalibration_participating(
     .await
 }
 
+/// [`apply_month_boundary_reset_on`] of 8p-6's first reset (ADR-0056 step
+/// 8p-6): the write lands only on a month whose `boundary_reset_at` is still
+/// unset, checked by the write itself, and a refused one rolls back with
+/// nothing moved. Whether it wrote: `false` means another reset is the
+/// month's, which the caller must not overwrite.
+pub async fn apply_first_boundary_reset_on(
+    connection: &mut PgConnection,
+    envelope: &EventEnvelope,
+    accounting: &dyn AccountingStep,
+) -> Result<bool> {
+    handlers::monthly_state::handle_first_boundary_reset(connection, envelope, accounting).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::{projection_route, ProjectionRoute};

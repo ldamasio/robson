@@ -205,6 +205,7 @@ async fn transact(
         rejected => Refusal::Ledger(rejected),
     })?;
     held.finished = true;
+    robson_exec::crash_point!(BOUNDARY_AFTER_COMPLETE);
     Ok(written)
 }
 

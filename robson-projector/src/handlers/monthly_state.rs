@@ -89,29 +89,10 @@ async fn write<'c>(
     Ok(written)
 }
 
-pub(crate) async fn handle_month_boundary_reset<'c>(
-    on: impl Acquire<'c, Database = Postgres> + PgExecutor<'c>,
-    envelope: &EventEnvelope,
-    accounting: Option<&dyn AccountingStep>,
-) -> Result<()> {
-    let payload: MonthBoundaryReset =
-        serde_json::from_value(envelope.payload.clone()).map_err(|e| {
-            ProjectionError::InvalidPayload {
-                event_type: envelope.event_type.clone(),
-                reason: e.to_string(),
-            }
-        })?;
-
-    let year = i16::try_from(payload.year).map_err(|_| ProjectionError::InvalidPayload {
-        event_type: envelope.event_type.clone(),
-        reason: format!("year out of range for SMALLINT: {}", payload.year),
-    })?;
-    let month = i16::try_from(payload.month).map_err(|_| ProjectionError::InvalidPayload {
-        event_type: envelope.event_type.clone(),
-        reason: format!("month out of range for SMALLINT: {}", payload.month),
-    })?;
-
-    let statement = format!(
+/// The reset's row: inserted, or the month's row overwritten; `guard` is
+/// appended to its `DO UPDATE` (8p-6's first reset adds one).
+fn reset_statement(guard: &str) -> String {
+    format!(
         r#"
         INSERT INTO monthly_state (
             year, month, capital_base, carried_risk, realized_loss, trades_opened,
@@ -129,8 +110,38 @@ pub(crate) async fn handle_month_boundary_reset<'c>(
             trades_opened = 0,
             month_peak_net = 0,
             boundary_reset_at = EXCLUDED.boundary_reset_at
-        "#,
-    );
+        {guard}"#,
+    )
+}
+
+/// The reset's payload, its year and its month.
+fn reset_payload(envelope: &EventEnvelope) -> Result<(MonthBoundaryReset, i16, i16)> {
+    let payload: MonthBoundaryReset =
+        serde_json::from_value(envelope.payload.clone()).map_err(|e| {
+            ProjectionError::InvalidPayload {
+                event_type: envelope.event_type.clone(),
+                reason: e.to_string(),
+            }
+        })?;
+
+    let year = i16::try_from(payload.year).map_err(|_| ProjectionError::InvalidPayload {
+        event_type: envelope.event_type.clone(),
+        reason: format!("year out of range for SMALLINT: {}", payload.year),
+    })?;
+    let month = i16::try_from(payload.month).map_err(|_| ProjectionError::InvalidPayload {
+        event_type: envelope.event_type.clone(),
+        reason: format!("month out of range for SMALLINT: {}", payload.month),
+    })?;
+    Ok((payload, year, month))
+}
+
+pub(crate) async fn handle_month_boundary_reset<'c>(
+    on: impl Acquire<'c, Database = Postgres> + PgExecutor<'c>,
+    envelope: &EventEnvelope,
+    accounting: Option<&dyn AccountingStep>,
+) -> Result<()> {
+    let (payload, year, month) = reset_payload(envelope)?;
+    let statement = reset_statement("");
     write(
         on,
         accounting,
@@ -144,6 +155,58 @@ pub(crate) async fn handle_month_boundary_reset<'c>(
     .await?;
 
     Ok(())
+}
+
+/// ADR-0056 step 8p-6: [`handle_month_boundary_reset`] only onto a month no
+/// reset landed in (8p PLAN-r3 §6.6, the zero-basis PLAN's R2), checked by
+/// the write itself under the accounting step's rows: `BEGIN`, the step, the
+/// guarded write, then `COMMIT` when it wrote the row, else `ROLLBACK`, so a
+/// refused apply moves no version and never overwrites another writer's
+/// reset. Whether it wrote.
+pub(crate) async fn handle_first_boundary_reset(
+    connection: &mut PgConnection,
+    envelope: &EventEnvelope,
+    accounting: &dyn AccountingStep,
+) -> Result<bool> {
+    let (payload, year, month) = reset_payload(envelope)?;
+    let statement = reset_statement("WHERE monthly_state.boundary_reset_at IS NULL");
+    let mut tx = connection
+        .begin()
+        .instrument(
+            tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 2_u64),
+        )
+        .await?;
+    let mut rollback_observation = RollbackObservation::new();
+    step(&mut tx, Some(accounting)).await?;
+    let written = sqlx::query(&statement)
+        .bind(year)
+        .bind(month)
+        .bind(payload.capital_base)
+        .bind(payload.carried_positions_risk)
+        .bind(payload.timestamp)
+        .execute(&mut *tx)
+        .instrument(
+            tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 1_u64),
+        )
+        .await?
+        .rows_affected();
+    if written == 1 {
+        tx.commit()
+            .instrument(
+                tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 3_u64),
+            )
+            .await?;
+        rollback_observation.disarm();
+    } else {
+        // Its own attempt is the rollback's observation.
+        rollback_observation.disarm();
+        tx.rollback()
+            .instrument(
+                tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 4_u64),
+            )
+            .await?;
+    }
+    Ok(written == 1)
 }
 
 /// The recalibration's one statement, [`INHERIT_BUDGET_MODEL`] inlined: the

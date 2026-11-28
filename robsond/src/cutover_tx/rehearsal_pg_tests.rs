@@ -244,3 +244,138 @@ async fn no_capital_cutover_core_rehearsal(pool: PgPool) -> Result<()> {
     ensure!(!cash.missing_before_t);
     Ok(())
 }
+
+/// The certificate's real anchor, followed across a fixture month boundary.
+pub(super) async fn rehearse_first_boundary(
+    rig: &Rig,
+    streams: &EventStreams,
+    journal: &OrderJournal,
+    wire: CutoverWire,
+    sample: Uuid,
+    expected_quote: Decimal,
+) -> Result<()> {
+    use chrono::{Datelike as _, TimeDelta};
+    use robson_exec::{
+        boundary_carry::RobsonTime,
+        venue_ledger::{ClockEvidence, ClockVerdict},
+    };
+
+    use crate::{
+        boundary::{self, completion, first_reset, mark, validity},
+        venue_ledger_store::settlement::CommissionAssets,
+    };
+
+    let venue = rig.accounting.venue.as_str();
+    let tenant = rig.tenant();
+    let cutover_month: chrono::NaiveDate = sqlx::query_scalar(
+        "SELECT month FROM public.activation_bases WHERE (tenant_id, venue_id, state) = ($1, $2, 'certified')",
+    )
+    .bind(tenant)
+    .bind(venue)
+    .fetch_one(&rig.pool)
+    .await?;
+    let assets = [CommissionAssets {
+        symbol: "BTCUSDT",
+        base: "BTC",
+        quote: "USDT",
+    }];
+    let cutover =
+        validity::read(&rig.pool, &rig.accounting, streams, cutover_month, Utc::now(), &assets)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+    ensure!(
+        cutover.invalid == Some(validity::Invalid::Basis)
+            && cutover.effective_basis == Some(Decimal::ZERO),
+        "{cutover:?}"
+    );
+
+    // The certificate uses the real PG/venue clocks. Only the later poll's
+    // month and time are advanced by this fixture, so the rehearsal can
+    // cross B without waiting on the calendar.
+    let month = cutover_month.checked_add_months(Months::new(1)).unwrap();
+    let b = month.and_hms_opt(0, 0, 0).unwrap().and_utc();
+    let now = b + TimeDelta::seconds(61);
+    ensure!(
+        boundary::write_pending(&rig.pool, &rig.accounting, now)
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            == 1
+    );
+    let pending = validity::read(&rig.pool, &rig.accounting, streams, month, now, &assets)
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    ensure!(pending.invalid == Some(validity::Invalid::BoundaryPending), "{pending:?}");
+
+    let start_ms = b.timestamp_millis() - 60_000;
+    wire.script_boundary_mark(start_ms, "97000.5");
+    let mark = mark::kline_at(&wire.reads, month, RobsonTime {
+        at: now,
+        verdict: Some(ClockVerdict::Valid),
+    })
+    .await
+    .map_err(|e| anyhow!("{e}"))?;
+    let written =
+        completion::complete(&rig.pool, &rig.accounting, journal.gate(), &completion::Attempt {
+            month,
+            now,
+            clock: ClockEvidence {
+                sample_id: sample,
+                wall_delta_ms: 0,
+                mono_delta_ms: 0,
+                verdict: ClockVerdict::Valid,
+            },
+            mark,
+            marks: journal.gate().invalidity_marks(),
+            lookups: &[],
+            legs: &[],
+            assets: &assets,
+        })
+        .await?;
+    ensure!(
+        written.revision == 1 && written.effective_basis == expected_quote && written.carried == 0
+    );
+    let pre_reset = validity::read(&rig.pool, &rig.accounting, streams, month, now, &assets)
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    ensure!(pre_reset.invalid == Some(validity::Invalid::MissingReset), "{pre_reset:?}");
+
+    let reset =
+        first_reset::first_reset(&rig.pool, &rig.accounting, streams, journal, month, now, &assets)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+    ensure!(reset == first_reset::Outcome::Appended, "{reset:?}");
+    let repeated =
+        first_reset::first_reset(&rig.pool, &rig.accounting, streams, journal, month, now, &assets)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+    ensure!(repeated == first_reset::Outcome::Reflected, "{repeated:?}");
+
+    let tokens: (i32, Decimal, i32, Decimal, i64) = sqlx::query_as(
+        "SELECT s.reset_revision, s.reset_basis, s.published_revision, s.published_basis,
+            (SELECT count(*) FROM public.event_log e WHERE (e.tenant_id, e.command_id) = ($1, $4))
+         FROM public.boundary_snapshots s
+         WHERE (s.tenant_id, s.venue_id, s.month) = ($1, $2, $3)",
+    )
+    .bind(tenant)
+    .bind(venue)
+    .bind(month)
+    .bind(boundary::reset_command_id(venue, month.year(), month.month()))
+    .fetch_one(&rig.pool)
+    .await?;
+    ensure!(tokens == (1, expected_quote, 1, expected_quote, 1), "{tokens:?}");
+    let valid = validity::read(&rig.pool, &rig.accounting, streams, month, now, &assets)
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    ensure!(
+        valid.invalid.is_none()
+            && valid.effective_basis == Some(expected_quote)
+            && valid.halt_basis == Some(expected_quote),
+        "{valid:?}"
+    );
+    ensure!(
+        journal.gate().mutation("rehearsal")
+            == Err(MutationRefused::ReadOnly(ReadOnlyReason::PreActivation))
+    );
+    wire.verify_boundary_and_stop(start_ms).await;
+    Ok(())
+}
