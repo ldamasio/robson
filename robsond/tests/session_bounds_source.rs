@@ -1118,8 +1118,14 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // balance_accounting.rs; the other three wait for 8p-5..9.
     assert_eq!(naming("boundary_snapshots"), only("boundary.rs"));
     // 8m-4's tx2b inserts the pending activation basis and re-reads it.
-    let activation: BTreeSet<String> =
-        ["boundary.rs", "cutover_tx/tx2.rs"].map(String::from).into();
+    let activation: BTreeSet<String> = [
+        "boundary.rs",
+        "cutover_tx/tx2.rs",
+        completion,
+        completion_writes,
+    ]
+    .map(String::from)
+    .into();
     assert_eq!(naming("activation_bases"), activation);
     let later = [
         "boundary_reopenings",

@@ -240,8 +240,8 @@ fn the_route_matrix_admits_only_the_mode_s_allowlist() {
                 (RouteClass::Read, _) => true,
                 (RouteClass::Certify | RouteClass::Recovery, CutoverMode::ReadOnly { .. }) => false,
                 (RouteClass::Certify | RouteClass::Recovery, _) => true,
-                (RouteClass::CashReanchor, CutoverMode::PreActivation { .. }) => true,
-                (RouteClass::CashReanchor | RouteClass::Closed, _) => false,
+                (RouteClass::ReanchorCash, CutoverMode::PreActivation { .. }) => true,
+                (RouteClass::ReanchorCash | RouteClass::Closed, _) => false,
             };
             let expected = if admitted {
                 Ok(class)

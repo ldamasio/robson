@@ -522,6 +522,6 @@ fn reason_of(error: &sqlx::Error) -> AbandonReason {
 #[path = "completion_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres"))]
 #[path = "completion_pg_tests.rs"]
 mod pg_tests;

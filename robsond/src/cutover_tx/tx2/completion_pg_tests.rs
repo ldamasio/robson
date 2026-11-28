@@ -1,3 +1,4 @@
+#![cfg(all(test, feature = "postgres"))]
 //! 8m-5b's completion on PostgreSQL 16 (8m PLAN-r4 §6.4, §6.7, §8 row
 //! 8m-5), on a run tx1 and tx2 left at `Done` with the real code and O1/O2
 //! qualified by 8m-5a over receipts of this process's epoch: completion at
@@ -320,6 +321,51 @@ async fn a_stale_o2_abandons_before_the_transaction(pool: PgPool) -> Result<()> 
             Err(CompletionRefusal::Run(Tx2Refusal::Abandoned(AbandonReason::ClockInvalid)))
         ),
         "{stale:?}"
+    );
+    t.abandoned("clock_invalid").await
+}
+
+/// The same O2 qualified before acquisition but was invalidated while
+/// completion waited for the existing shared key holder. No venue read
+/// occurs inside the transaction and no version or certificate lands.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn invalidated_o2_while_waiting_abandons_at_the_write_boundary(pool: PgPool) -> Result<()> {
+    struct ReceiptLifetime(AtomicBool);
+
+    impl ObservationVenue for ReceiptLifetime {
+        async fn account(&self, _deadline: Instant) -> Result<ReadReceipt, TimeError> {
+            panic!("the completion transaction must not read the venue")
+        }
+
+        fn still_holds(&self, _receipt: &ReadReceipt) -> Result<(), TimeError> {
+            if self.0.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Holds(false).still_holds(_receipt)
+            }
+        }
+    }
+    let t = Ready::new(pool).await?;
+    let observations = t.observations().await?;
+    let mut holder = t.rig.pool.begin().await?;
+    sqlx::query(PARTICIPATE).execute(&mut *holder).await?;
+    let freshness = ReceiptLifetime(AtomicBool::new(true));
+    let completing = enter(t.on(&t.rig.pool), t.input(), &t.run, &observations, &freshness);
+    let releasing = async {
+        until_waiting(&t.rig.pool, "advisory").await?;
+        freshness.0.store(false, Ordering::SeqCst);
+        holder.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, released) = tokio::join!(completing, releasing);
+    released?;
+    ensure!(
+        matches!(
+            result,
+            Err(CompletionRefusal::Run(Tx2Refusal::Abandoned(AbandonReason::ClockInvalid)))
+        ),
+        "{result:?}"
     );
     t.abandoned("clock_invalid").await
 }

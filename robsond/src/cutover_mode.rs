@@ -316,7 +316,7 @@ pub(crate) enum RouteClass {
     /// decisions only, no venue request (C7 may need a release).
     Recovery,
     /// 8l-5's `POST /venue/cash-reanchor`: O1/O2 reads and the anchor.
-    CashReanchor,
+    ReanchorCash,
     /// Every other route: trading, funding, income, capital and halts.
     Closed,
 }
@@ -363,7 +363,7 @@ pub(crate) const ROUTES: [(Verb, &str, RouteClass, bool); 31] = {
         (Post, "/recovery/disposition", Recovery, false),
         (Post, "/recovery/release", Recovery, false),
         (Get, "/recovery/pending", Read, false),
-        (Post, "/venue/cash-reanchor", CashReanchor, false),
+        (Post, "/venue/cash-reanchor", ReanchorCash, false),
         (Get, "/venue/cutover", Read, true),
         (Post, "/venue/cutover/certify", Certify, true),
     ]
@@ -462,7 +462,7 @@ impl CutoverMode {
     pub(crate) fn admits(&self, method: &Method, path: &str) -> Result<RouteClass, RouteRefusal> {
         use RouteClass::*;
         const CUTOVER: &[RouteClass] = &[Read, Certify, Recovery];
-        const PRE_ACTIVATION: &[RouteClass] = &[Read, Certify, Recovery, CashReanchor];
+        const PRE_ACTIVATION: &[RouteClass] = &[Read, Certify, Recovery, ReanchorCash];
         const READ_ONLY: &[RouteClass] = &[Read];
         let (error, admitted) = match self {
             Self::Cutover { .. } => ("cutover_mode", CUTOVER),

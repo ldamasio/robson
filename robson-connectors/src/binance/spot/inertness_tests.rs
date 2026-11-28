@@ -943,7 +943,15 @@ fn nothing_outside_the_spot_module_names_it() {
     let connector_dir = crate_dir().join("src");
     let clock_dir = daemon_dir.join("venue_clock_owner");
     let daemon_tests_dir = workspace.join("robsond/tests");
+    let cutover_tx2_dir = daemon_dir.join("cutover_tx/tx2");
     let fixtures = [
+        (
+            cutover_tx2_dir.as_path(),
+            "completion_pg_tests.rs",
+            "completion.rs",
+            "mod pg_tests",
+            "#![cfg(all(test, feature = \"postgres\"))]\n",
+        ),
         (
             daemon_tests_dir.as_path(),
             "session_bounds_ps6/ps6_spot_source_guards.rs",
