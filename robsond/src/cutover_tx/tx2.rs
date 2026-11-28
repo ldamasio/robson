@@ -412,7 +412,15 @@ pub(crate) async fn continue_run(
     cutover_id: Uuid,
 ) -> Result<Tx2Done, Tx2Refusal> {
     let (tenant, venue) = (ctx.accounting.tenant_id, ctx.accounting.venue.as_str());
-    let run = read_pending(ctx.pool, tenant, venue).await?.ok_or(Tx2Refusal::NoPendingRun)?;
+    let read = async {
+        let mut held = LedgerConnection::new(ctx.pool.acquire().await?);
+        let run = read_pending(held.connection(), tenant, venue).await?;
+        held.finished = true;
+        Ok(run)
+    };
+    let run = bounded("pending read", &AtomicBool::new(false), read)
+        .await?
+        .ok_or(Tx2Refusal::NoPendingRun)?;
     if run.cutover_id != cutover_id {
         return Err(Tx2Refusal::OtherRun(run.cutover_id));
     }
@@ -427,7 +435,9 @@ pub(crate) async fn resume(
     input: ResumeInput<'_>,
     named: Option<Uuid>,
 ) -> Result<Tx2Done, Tx2Refusal> {
-    match revalidate(ctx, input, named).await? {
+    let verdict =
+        bounded("revalidation", &AtomicBool::new(false), revalidate(ctx, input, named)).await?;
+    match verdict {
         Verdict::Abandon(cutover_id, reason) => Err(settle(ctx.pool, cutover_id, reason).await),
         Verdict::Proceed(run, Stage::Append | Stage::Apply) => from_append(ctx, &run).await,
         Verdict::Proceed(run, Stage::Anchor) => anchor(ctx, &run).await,
@@ -461,7 +471,8 @@ async fn revalidate(
     named: Option<Uuid>,
 ) -> Result<Verdict, Tx2Refusal> {
     let (tenant, venue) = (ctx.accounting.tenant_id, ctx.accounting.venue.as_str());
-    let mut tx = ctx.pool.begin_with(READ).instrument(io(2)).await?;
+    let mut held = LedgerConnection::new(ctx.pool.acquire().await?);
+    let mut tx = held.connection().begin_with(READ).instrument(io(2)).await?;
     sqlx::query(BOUNDS).execute(&mut *tx).instrument(io(1)).await?;
     let run = read_pending(&mut *tx, tenant, venue).await?.ok_or(Tx2Refusal::NoPendingRun)?;
     if named.is_some_and(|named| named != run.cutover_id) {
@@ -523,6 +534,7 @@ async fn revalidate(
         return Ok(Verdict::Abandon(run.cutover_id, AbandonReason::CheckFailed));
     }
     tx.commit().instrument(io(3)).await?;
+    held.finished = true;
     Ok(Verdict::Proceed(run, stage))
 }
 

@@ -690,3 +690,53 @@ fn tx2_crash_child() -> Result<()> {
             anyhow::bail!("the child must die at its crash point: {done:?}")
         })
 }
+
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn stalled_cutover_reads_retire_their_connection_without_a_write(pool: PgPool) -> Result<()> {
+    use robson_testkit::db_proxy::ProxyMode;
+
+    let t = Tx2Rig::new(pool).await?;
+    let run = t.run().await?;
+    let options = t.rig.pool.connect_options();
+    let upstream = tokio::net::lookup_host((options.get_host(), options.get_port()))
+        .await?
+        .next()
+        .context("local fixture address")?;
+    ensure!(upstream.ip().is_loopback());
+    let proxy = DbProxy::start(upstream).await?;
+    let url = robson_testkit::daemon_process::database_url_through(
+        &std::env::var("DATABASE_URL")?,
+        proxy.addr(),
+        options.get_database().context("fixture database")?,
+    )?;
+    let proxied = PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect(&url)
+        .await?;
+
+    for name in ["pending read", "revalidation"] {
+        drop(proxied.acquire().await?);
+        let closed = proxy.closed_relays();
+        proxy.set_mode(ProxyMode::Blackhole);
+        let stalled = async {
+            match name {
+                "pending read" => continue_run(t.on(&proxied), run.cutover_id).await,
+                _ => resume(t.on(&proxied), t.input(), Some(run.cutover_id)).await,
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_secs(4), stalled).await;
+        proxy.set_mode(ProxyMode::Pass);
+        ensure!(matches!(result?, Err(Tx2Refusal::Timeout(actual)) if actual == name));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while proxy.closed_relays() == closed {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        ensure!(t.recalibrations(run.command_id).await?.is_empty());
+        ensure!(t.version().await? == run.v1 && t.rows(run.cutover_id).await? == (0, 0));
+    }
+    Ok(())
+}
