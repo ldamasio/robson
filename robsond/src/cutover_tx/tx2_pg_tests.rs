@@ -13,7 +13,7 @@
 //! resume.
 use anyhow::{anyhow, ensure, Context as _, Result};
 use robson_exec::venue::VenueId;
-use robson_testkit::db_proxy::DbProxy;
+use robson_testkit::db_proxy::{DbProxy, ProxyMode};
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 
@@ -268,29 +268,84 @@ async fn tx2_from_empty_spot_tables_leaves_the_expected_post_tx2_state(pool: PgP
     Ok(())
 }
 
-/// Killers of "second append after a lost ACK" and of "payload with
-/// `now()`": tx2a committed and nothing after it (`CUTOVER_AFTER_TX2_APPEND`,
-/// or an unanswered COMMIT that landed); the resume at v₁ finds the rebuilt
-/// event, reuses it, applies it once and writes tx2b: one event under the
-/// command id, v₁ + 2.
+async fn proxied_pool(pool: &PgPool) -> Result<(DbProxy, PgPool)> {
+    let options = pool.connect_options();
+    let upstream = tokio::net::lookup_host((options.get_host(), options.get_port()))
+        .await?
+        .next()
+        .context("local fixture address")?;
+    ensure!(upstream.ip().is_loopback());
+    let proxy = DbProxy::start(upstream).await?;
+    let url = robson_testkit::daemon_process::database_url_through(
+        &std::env::var("DATABASE_URL")?,
+        proxy.addr(),
+        options.get_database().context("fixture database")?,
+    )?;
+    let client = PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect(&url)
+        .await?;
+    drop(client.acquire().await?);
+    Ok((proxy, client))
+}
+
+/// The actual COMMIT reply is lost after tx2a only. Resume must reuse the
+/// exact event at v₁, apply it once and write the anchor at v₁ + 2.
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
-async fn lost_append_ack_resume_reuses_the_event(pool: PgPool) -> Result<()> {
+async fn append_lost_ack_reuses_only_its_exact_event(pool: PgPool) -> Result<()> {
     let t = Tx2Rig::new(pool).await?;
     let run = t.run().await?;
     let rebuilt = rebuild(t.rig.tenant(), &run)?;
-    let appended = tx2a(t.ctx(), &run, &rebuilt, &AtomicBool::new(false)).await?;
-    let Appended::New(event_id) = appended else {
-        return Err(anyhow!("tx2a appended nothing"));
-    };
-    ensure!(t.version().await? == run.v1 && t.month().await?.0 == "0.00000000");
-    // A second tx2a at v₁ appends nothing: it finds its own event.
+    let (proxy, proxied) = proxied_pool(&t.rig.pool).await?;
+    proxy.set_mode(ProxyMode::DropCommitAckOf("INSERT INTO event_log"));
+    let lost = tx2a(t.on(&proxied), &run, &rebuilt, &AtomicBool::new(false)).await;
+    ensure!(matches!(lost, Err(Tx2Refusal::Uncertain("tx2a"))), "{lost:?}");
+    ensure!(proxy.stats().commit_acks_dropped == 1 && proxy.mode() == ProxyMode::Pass);
+    let events = t.recalibrations(run.command_id).await?;
+    ensure!(events.len() == 1 && t.version().await? == run.v1);
+    ensure!(t.receipts(run.cutover_id).await?.is_empty());
     let again = tx2a(t.ctx(), &run, &rebuilt, &AtomicBool::new(false)).await?;
-    ensure!(matches!(again, Appended::Reused(id) if id == event_id));
+    ensure!(matches!(again, Appended::Reused(id) if id == events[0]));
     let done = resume(t.ctx(), t.input(), None).await?;
     ensure!(done.version == run.v1 + 2, "{done:?}");
-    ensure!(t.recalibrations(run.command_id).await? == [event_id]);
+    ensure!(t.recalibrations(run.command_id).await? == events);
+    ensure!(t.receipts(run.cutover_id).await?.len() == 1);
     ensure!(t.rows(run.cutover_id).await? == (1, 1));
+    Ok(())
+}
+
+/// Exercise the final append predicate independently of tx2a's earlier
+/// read, as if its stream-row wait made the stored month stale.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_stale_month_refuses_the_last_append_write(pool: PgPool) -> Result<()> {
+    let t = Tx2Rig::new(pool).await?;
+    let run = t.run().await?;
+    let rebuilt = rebuild(t.rig.tenant(), &run)?;
+    let old_month = run
+        .month
+        .checked_sub_months(chrono::Months::new(1))
+        .context("fixture prior month")?;
+    let mut tx = t.rig.pool.begin().await?;
+    let _key = participate(&mut tx).await?;
+    let refused = append_event_tx_in_utc_month(
+        &mut tx,
+        &rebuilt.stream_key,
+        rebuilt.event.clone(),
+        old_month,
+    )
+    .await;
+    ensure!(matches!(refused, Err(EventLogError::AppendMonthChanged)), "{refused:?}");
+    tx.rollback().await?;
+    ensure!(t.recalibrations(run.command_id).await?.is_empty());
+    ensure!(t.version().await? == run.v1);
+    // The rollback must also clear the tentative sequence and idempotency row.
+    ensure!(matches!(
+        tx2a(t.ctx(), &run, &rebuilt, &AtomicBool::new(false)).await?,
+        Appended::New(_)
+    ));
     Ok(())
 }
 
@@ -519,29 +574,10 @@ async fn projection_receipt_and_version_are_atomic(pool: PgPool) -> Result<()> {
 async fn lost_apply_commit_ack_reconciles_the_receipt_without_resuspending(
     pool: PgPool,
 ) -> Result<()> {
-    use robson_testkit::db_proxy::ProxyMode;
-
     let t = Tx2Rig::new(pool).await?;
     let run = t.run().await?;
     let rebuilt = rebuild(t.rig.tenant(), &run)?;
-    let options = t.rig.pool.connect_options();
-    let upstream = tokio::net::lookup_host((options.get_host(), options.get_port()))
-        .await?
-        .next()
-        .context("local fixture address")?;
-    ensure!(upstream.ip().is_loopback());
-    let proxy = DbProxy::start(upstream).await?;
-    let url = robson_testkit::daemon_process::database_url_through(
-        &std::env::var("DATABASE_URL")?,
-        proxy.addr(),
-        options.get_database().context("fixture database")?,
-    )?;
-    let proxied = PgPoolOptions::new()
-        .max_connections(1)
-        .test_before_acquire(false)
-        .connect(&url)
-        .await?;
-    drop(proxied.acquire().await?);
+    let (proxy, proxied) = proxied_pool(&t.rig.pool).await?;
     proxy.set_mode(ProxyMode::DropCommitAckOf("INSERT INTO public.projection_checkpoints"));
     let lost = continue_run(t.on(&proxied), run.cutover_id).await;
     ensure!(matches!(lost, Err(Tx2Refusal::Uncertain("apply"))), "{lost:?}");

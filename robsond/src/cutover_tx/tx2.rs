@@ -63,7 +63,7 @@ use std::{
 use chrono::{DateTime, Datelike as _, NaiveDate, Utc};
 use robson_domain::Symbol;
 use robson_eventlog::{
-    append::append_event_tx,
+    append::append_event_tx_in_utc_month,
     certificate::{participate, try_participate},
     ActorType, EventEnvelope, EventLogError,
 };
@@ -72,7 +72,7 @@ use robson_projector::apply::apply_capital_base_recalibration_participating;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
-use sqlx::{types::Json, Connection as _, PgExecutor, PgPool};
+use sqlx::{types::Json, Connection as _, PgConnection, PgExecutor, PgPool};
 use tracing::Instrument as _;
 use uuid::Uuid;
 
@@ -764,6 +764,7 @@ async fn from_append(ctx: Tx2Context<'_>, run: &StoredRun) -> Result<Tx2Done, Tx
 /// What tx2a found under its guard: the event appended or reused, or a run
 /// to abandon (another event under the command id, a receipt already there,
 /// or a month crossed).
+#[derive(Debug)]
 enum Appended {
     New(Uuid),
     Reused(Uuid),
@@ -817,9 +818,18 @@ async fn tx2a(
         Identity::Same(event_id) => return Ok(Appended::Reused(event_id)),
         Identity::Different => return Ok(Appended::Abandon(AbandonReason::CheckFailed)),
     }
-    let appended = append_event_tx(&mut tx, &rebuilt.stream_key, None, rebuilt.event.clone()).await;
+    let appended = append_event_tx_in_utc_month(
+        &mut tx,
+        &rebuilt.stream_key,
+        rebuilt.event.clone(),
+        run.month,
+    )
+    .await;
     let event_id = match appended {
         Ok(event_id) => event_id,
+        Err(EventLogError::AppendMonthChanged) => {
+            return Ok(Appended::Abandon(AbandonReason::MonthChanged))
+        },
         // The key names this run's stream and command id, and the guard saw
         // no such event: a record without its event is never reused.
         Err(EventLogError::IdempotentDuplicate(event_id)) => {
@@ -892,8 +902,10 @@ async fn apply_tx(
     committing: &AtomicBool,
 ) -> Result<Applied, Tx2Refusal> {
     let accounting = ctx.accounting;
-    let mut held = LedgerConnection::new(ctx.pool.acquire().await?);
-    let mut tx = held.connection().begin().instrument(io(2)).await?;
+    // This bounded attempt owns its socket. An unfinished SQLx transaction
+    // may queue a rollback on drop, but dropping the raw socket never flushes it.
+    let mut connection = PgConnection::connect_with(&ctx.pool.connect_options()).await?;
+    let mut tx = connection.begin().instrument(io(2)).await?;
     sqlx::query(BOUNDS).execute(&mut *tx).instrument(io(1)).await?;
     let envelope = sqlx::query_as::<_, EventEnvelope>(ENVELOPE)
         .bind(event_id)
@@ -948,7 +960,6 @@ async fn apply_tx(
         .instrument(io(3))
         .await
         .map_err(|error| commit_refusal(error, "apply"))?;
-    held.finished = true;
     Ok(Applied::Landed)
 }
 

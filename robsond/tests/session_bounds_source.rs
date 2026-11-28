@@ -636,6 +636,9 @@ fn every_daemon_pool_and_connection_is_built_where_the_bounds_reach_it() {
         // startup, then sql/settings.sql checked; 5 s overall with the
         // restoration.
         ("venue_budget/bootstrap.rs", "", "observe_non_trading"),
+        // 8m-4's bounded apply owns a single raw socket and inherits the
+        // daemon's startup limits before BEGIN and the transaction's bounds.
+        ("cutover_tx/tx2.rs", "", "apply_tx"),
         // PS-2b's pause keeper write (spawned only by PS-3's non-trading
         // TIME owner, itself without a production caller until PS-6): one
         // raw connection at a time from the pool's options with 300 ms lock,
@@ -1155,8 +1158,8 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // repair and the projection worker, which takes the manager's context.
     // 8m-4's tx2 (PLAN-r2 split C) applies its recalibration through the
     // projector's keyed entry instead, inside its own bounded transaction on
-    // a LedgerConnection: the bounds, the key and its context's conditional
-    // bump first, its receipt after, so a late or failed apply retires raw.
+    // one raw connection: the bounds, the key and its context's conditional
+    // bump first, its receipt after. An unfinished socket is dropped raw.
     assert_eq!(naming("apply_event_to_projections("), none);
     let steps: BTreeSet<String> = [
         "event_streams.rs",
@@ -1173,14 +1176,15 @@ fn package5a_owners_stay_dormant_or_bounded() {
     let apply = squeeze(&function(&source("cutover_tx/tx2.rs"), "async fn apply_tx("));
     assert!(
         apply.contains(
-            "letmutheld=LedgerConnection::new(ctx.pool.acquire().await?);letmuttx=held.connection()\
+            "letmutconnection=PgConnection::connect_with(&ctx.pool.connect_options()).await?;\
+             letmuttx=connection\
              .begin().instrument(io(2)).await?;sqlx::query(BOUNDS).execute(&mut*tx).instrument(io(1))\
              .await?;"
         ),
         "{apply}"
     );
     // In order: the key, the conditional bump from v₁, the recalibration on
-    // the same transaction, the receipt, COMMIT, and only then finished.
+    // the same transaction, the receipt and COMMIT.
     let at =
         |needle: &str| apply.find(needle).unwrap_or_else(|| panic!("`{needle}` not in {apply}"));
     let order = [
@@ -1189,10 +1193,8 @@ fn package5a_owners_stay_dormant_or_bounded() {
         at("apply_capital_base_recalibration_participating(&muttx,&key,&envelope).await"),
         at("sqlx::query_as(RECEIPT)"),
         at("tx.commit()"),
-        at("held.finished=true;"),
     ];
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}: {apply}");
-    assert_eq!(apply.matches("held.finished=true;").count(), 1, "{apply}");
     assert!(
         daemon.contains("letaccounting=self.position_manager.read().await.balance_accounting();")
     );

@@ -173,6 +173,11 @@ pub enum EventLogError {
     /// retried. Certain, unlike a database error.
     #[error("the cutover certificate is completing; nothing was appended")]
     CertificateInProgress,
+
+    /// The cutover month changed after the guarded append began. The caller
+    /// must roll back its transaction.
+    #[error("the cutover append crossed its UTC month")]
+    AppendMonthChanged,
 }
 
 pub type Result<T> = std::result::Result<T, EventLogError>;
