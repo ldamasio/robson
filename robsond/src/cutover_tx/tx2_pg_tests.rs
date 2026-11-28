@@ -1,0 +1,659 @@
+//! tx2, resume and abandonment on PostgreSQL 16 (ADR-0056 step 8m-4; 8m
+//! PLAN-r4 §6.3 steps 5-8, §6.5, §8): the exact post-tx2 state from empty Spot
+//! tables with the real handlers; a resume at each stage (append landed and
+//! not applied, applied and not anchored, done) acting once and never twice; a
+//! foreign version or a different event under the run's command id abandoning;
+//! tx2b only from v₁ + 1; a suspended stream and a completing certificate
+//! refusing with nothing written; abandonment leaving the activation pending
+//! and a second run writing its own rows; the statement counts; and, in
+//! crash-points builds, a kill at each 8m-4 crash point then a resume.
+use anyhow::{anyhow, ensure, Context as _, Result};
+use robson_exec::venue::VenueId;
+use robson_testkit::db_proxy::DbProxy;
+use serde_json::{json, Value};
+use sqlx::postgres::PgPoolOptions;
+
+use super::*;
+use crate::cutover_report::tests::CLEAN;
+// tx1's rig: one tenant whose report passes (cutover_tx_pg_tests.rs).
+use crate::cutover_tx::pg_tests::Rig;
+
+const SPOT: &str = VenueId::BINANCE_SPOT;
+/// Its gate counter at tx1 (`Rig::input`'s 7).
+const GATE: i64 = (1_i64 << 32) | 7;
+
+/// tx1's rig with the daemon parts tx2 runs with; the month stream's
+/// sequence starts past the rig's reset (seq 1).
+struct Tx2Rig {
+    rig: Rig,
+    streams: EventStreams,
+    journal: OrderJournal,
+}
+
+impl Tx2Rig {
+    async fn new(pool: PgPool) -> Result<Self> {
+        let rig = Rig::new(pool).await?;
+        sqlx::query(
+            "INSERT INTO stream_state (stream_key, tenant_id, last_seq)
+             SELECT 'system:month_boundary:' || to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM'), $1, 1",
+        )
+        .bind(rig.tenant())
+        .execute(&rig.pool)
+        .await?;
+        Ok(Self {
+            rig,
+            streams: EventStreams::default(),
+            journal: OrderJournal::unpersisted(),
+        })
+    }
+
+    fn ctx(&self) -> Tx2Context<'_> {
+        self.on(&self.rig.pool)
+    }
+
+    fn on<'a>(&'a self, pool: &'a PgPool) -> Tx2Context<'a> {
+        Tx2Context {
+            pool,
+            accounting: &self.rig.accounting,
+            streams: &self.streams,
+            journal: &self.journal,
+        }
+    }
+
+    fn input(&self) -> ResumeInput<'_> {
+        ResumeInput {
+            epoch: self.rig.epoch,
+            symbol: &self.rig.symbol,
+            venue: &self.rig.venue,
+            runtime: CLEAN,
+            gate_generation: GATE,
+        }
+    }
+
+    /// The operator's approval and tx1: the run, stored.
+    async fn run(&self) -> Result<StoredRun> {
+        let hash = self.rig.approve().await?;
+        let pending = self.rig.tx1(&hash).await?;
+        let run = read_pending(&self.rig.pool, self.rig.tenant(), SPOT)
+            .await?
+            .context("tx1 left a pending run")?;
+        ensure!(run.cutover_id == pending.cutover_id && run.v1 == pending.v1);
+        Ok(run)
+    }
+
+    /// The venue's version, 0 before its row exists (tx1 creates it at 0).
+    async fn version(&self) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COALESCE((SELECT version FROM accounting_state WHERE tenant_id = $1 AND venue_id = $2), 0)",
+        )
+        .bind(self.rig.tenant())
+        .bind(SPOT)
+        .fetch_one(&self.rig.pool)
+        .await?)
+    }
+
+    /// The event ids under `command`.
+    async fn recalibrations(&self, command: Uuid) -> Result<Vec<Uuid>> {
+        Ok(
+            sqlx::query_scalar("SELECT event_id FROM event_log WHERE command_id = $1 ORDER BY seq")
+                .bind(command)
+                .fetch_all(&self.rig.pool)
+                .await?,
+        )
+    }
+
+    async fn state(&self, id: Uuid) -> Result<(String, Option<String>)> {
+        Ok(
+            sqlx::query_as(
+                "SELECT state, abandon_reason FROM venue_cutovers WHERE cutover_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&self.rig.pool)
+            .await?,
+        )
+    }
+
+    /// The run's anchors and activation bases.
+    async fn rows(&self, id: Uuid) -> Result<(i64, i64)> {
+        Ok(sqlx::query_as(
+            "SELECT (SELECT count(*) FROM cash_anchors WHERE cutover_id = $1),
+                    (SELECT count(*) FROM activation_bases WHERE cutover_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&self.rig.pool)
+        .await?)
+    }
+
+    /// The current month's base and carried risk, as text.
+    async fn month(&self) -> Result<(String, String)> {
+        Ok(sqlx::query_as(
+            "SELECT capital_base::TEXT, carried_risk::TEXT FROM monthly_state
+             WHERE year = EXTRACT(YEAR FROM (now() AT TIME ZONE 'UTC'))
+               AND month = EXTRACT(MONTH FROM (now() AT TIME ZONE 'UTC'))",
+        )
+        .fetch_one(&self.rig.pool)
+        .await?)
+    }
+
+    async fn bump(&self, by: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE accounting_state SET version = version + $3 WHERE tenant_id = $1 AND venue_id = $2",
+        )
+        .bind(self.rig.tenant())
+        .bind(SPOT)
+        .bind(by)
+        .execute(&self.rig.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+/// From empty Spot tables (no accounting row before tx1, v₁ = 0), tx2 leaves
+/// §6.3 step 8's state with the real handlers: v₁ + 2; one recalibration under
+/// the run's command id on the month's stream, the rebuilt one; the month's
+/// base at the basis and its carried risk 0; the anchor at the quote total
+/// with no `as_of`; the activation basis pending at the run's amounts. A
+/// resume then finds exactly that expected generation (G1 at v₁ + 2, G2's
+/// base, G4 + 1) and writes nothing. Extends 8l-4b's
+/// `recalibration_apply_bumps_once_for_the_cutover`; completion is 8m-5's.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn tx2_from_empty_spot_tables_leaves_the_expected_post_tx2_state(pool: PgPool) -> Result<()> {
+    let t = Tx2Rig::new(pool).await?;
+    let run = t.run().await?;
+    ensure!(run.v1 == 0);
+    let done = continue_run(t.ctx(), run.cutover_id).await?;
+    let expected = Tx2Done { cutover_id: run.cutover_id, version: 2 };
+    ensure!(done == expected, "{done:?}");
+    ensure!(t.version().await? == 2);
+    let rebuilt = rebuild(t.rig.tenant(), &run)?;
+    let (stream, event_type, payload, occurred, seq): (String, String, Value, DateTime<Utc>, i64) =
+        sqlx::query_as(
+            "SELECT stream_key, event_type, payload, occurred_at, seq FROM event_log WHERE command_id = $1",
+        )
+        .bind(run.command_id)
+        .fetch_one(&t.rig.pool)
+        .await?;
+    ensure!(stream == rebuilt.stream_key && event_type == "capital_base_recalibrated");
+    ensure!(
+        payload == rebuilt.payload && occurred == run.created_at && seq == 2,
+        "{payload}"
+    );
+    ensure!(t.recalibrations(run.command_id).await?.len() == 1);
+    ensure!(t.month().await? == ("0.00000000".into(), "0.00000000".into()));
+    let (kind, quote, as_of): (String, String, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT kind, quote::TEXT, as_of FROM cash_anchors WHERE cutover_id = $1")
+            .bind(run.cutover_id)
+            .fetch_one(&t.rig.pool)
+            .await?;
+    ensure!(kind == "cutover" && quote == "2100.1234567891" && as_of.is_none());
+    // Killer of "activation basis ≠ month base": the activation basis is the
+    // recalibrated base, at the run's exact amounts.
+    let activation: (String, Option<DateTime<Utc>>, bool, String, String, String) = sqlx::query_as(
+        "SELECT b.state, b.as_of, b.month = c.month, b.previous_basis::TEXT, b.quote_total::TEXT,
+                b.basis::TEXT
+         FROM activation_bases b JOIN venue_cutovers c USING (tenant_id, venue_id, cutover_id)
+         WHERE b.cutover_id = $1",
+    )
+    .bind(run.cutover_id)
+    .fetch_one(&t.rig.pool)
+    .await?;
+    ensure!(
+        activation
+            == ("pending".into(), None, true, "0".into(), "2100.1234567891".into(), "0".into()),
+        "{activation:?}"
+    );
+    let basis_equals_base: bool = sqlx::query_scalar(
+        "SELECT b.basis = s.capital_base FROM activation_bases b, monthly_state s
+         WHERE b.cutover_id = $1 AND (s.year, s.month) =
+             (EXTRACT(YEAR FROM b.month)::SMALLINT, EXTRACT(MONTH FROM b.month)::SMALLINT)",
+    )
+    .bind(run.cutover_id)
+    .fetch_one(&t.rig.pool)
+    .await?;
+    ensure!(basis_equals_base);
+    ensure!(t.state(run.cutover_id).await? == ("pending".into(), None));
+    // The resume's revalidation finds the expected post-tx2 state.
+    let resumed = resume(t.ctx(), t.input(), Some(run.cutover_id)).await?;
+    ensure!(resumed == done);
+    ensure!(t.version().await? == 2 && t.rows(run.cutover_id).await? == (1, 1));
+    ensure!(t.recalibrations(run.command_id).await?.len() == 1);
+    Ok(())
+}
+
+/// Killers of "second append after a lost ACK" and of "payload with
+/// `now()`": tx2a committed and nothing after it (`CUTOVER_AFTER_TX2_APPEND`,
+/// or an unanswered COMMIT that landed); the resume at v₁ finds the rebuilt
+/// event, reuses it, applies it once and writes tx2b: one event under the
+/// command id, v₁ + 2.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn lost_append_ack_resume_reuses_the_event(pool: PgPool) -> Result<()> {
+    let t = Tx2Rig::new(pool).await?;
+    let run = t.run().await?;
+    let rebuilt = rebuild(t.rig.tenant(), &run)?;
+    let appended = tx2a(t.ctx(), &run, &rebuilt, &AtomicBool::new(false)).await?;
+    let Appended::New(event_id) = appended else {
+        return Err(anyhow!("tx2a appended nothing"));
+    };
+    ensure!(t.version().await? == run.v1 && t.month().await?.0 == "0.00000000");
+    // A second tx2a at v₁ appends nothing: it finds its own event.
+    let again = tx2a(t.ctx(), &run, &rebuilt, &AtomicBool::new(false)).await?;
+    ensure!(matches!(again, Appended::Reused(id) if id == event_id));
+    let done = resume(t.ctx(), t.input(), None).await?;
+    ensure!(done.version == run.v1 + 2, "{done:?}");
+    ensure!(t.recalibrations(run.command_id).await? == [event_id]);
+    ensure!(t.rows(run.cutover_id).await? == (1, 1));
+    Ok(())
+}
+
+/// Killer of "resume re-applies at v₁ + 1": the apply landed and tx2b did
+/// not; the resume runs tx2b only, so the version ends at v₁ + 2, not v₁ + 3.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn resume_never_applies_the_recalibration_twice(pool: PgPool) -> Result<()> {
+    let t = Tx2Rig::new(pool).await?;
+    let run = t.run().await?;
+    let rebuilt = rebuild(t.rig.tenant(), &run)?;
+    let Appended::New(event_id) = tx2a(t.ctx(), &run, &rebuilt, &AtomicBool::new(false)).await?
+    else {
+        return Err(anyhow!("tx2a appended nothing"));
+    };
+    apply(t.ctx(), &rebuilt, event_id).await?;
+    ensure!(t.version().await? == run.v1 + 1);
+    let done = resume(t.ctx(), t.input(), Some(run.cutover_id)).await?;
+    ensure!(done.version == run.v1 + 2 && t.version().await? == run.v1 + 2);
+    ensure!(t.recalibrations(run.command_id).await? == [event_id]);
+    ensure!(t.month().await? == ("0.00000000".into(), "0.00000000".into()));
+    ensure!(t.rows(run.cutover_id).await? == (1, 1));
+    Ok(())
+}
+
+/// Killer of "tx2b unconditional": after the apply, another writer's bump
+/// moves the version to v₁ + 2 with no anchor; tx2b's conditional bump
+/// refuses, rolls back (no anchor, no activation, the version unchanged) and
+/// the run is abandoned `version_mismatch`.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn tx2b_bumps_only_from_v1_plus_1(pool: PgPool) -> Result<()> {
+    let t = Tx2Rig::new(pool).await?;
+    let run = t.run().await?;
+    let rebuilt = rebuild(t.rig.tenant(), &run)?;
+    let Appended::New(event_id) = tx2a(t.ctx(), &run, &rebuilt, &AtomicBool::new(false)).await?
+    else {
+        return Err(anyhow!("tx2a appended nothing"));
+    };
+    apply(t.ctx(), &rebuilt, event_id).await?;
+    t.bump(1).await?;
+    let refused = anchor(t.ctx(), &run).await;
+    ensure!(
+        matches!(refused, Err(Tx2Refusal::Abandoned(AbandonReason::VersionMismatch))),
+        "{refused:?}"
+    );
+    ensure!(t.version().await? == run.v1 + 2 && t.rows(run.cutover_id).await? == (0, 0));
+    let state = t.state(run.cutover_id).await?;
+    ensure!(state == ("abandoned".into(), Some("version_mismatch".into())), "{state:?}");
+    Ok(())
+}
+
+/// §6.5's last row: a version that no tx2 step explains abandons the resume
+/// `version_mismatch` with nothing else written: five bumps past v₁, and, for
+/// the next run, one bump with no recalibration.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_foreign_version_abandons_the_resume(pool: PgPool) -> Result<()> {
+    let t = Tx2Rig::new(pool).await?;
+    for by in [5, 1] {
+        let run = t.run().await?;
+        t.bump(by).await?;
+        let refused = resume(t.ctx(), t.input(), Some(run.cutover_id)).await;
+        ensure!(
+            matches!(refused, Err(Tx2Refusal::Abandoned(AbandonReason::VersionMismatch))),
+            "{by}: {refused:?}"
+        );
+        ensure!(t.state(run.cutover_id).await?.1.as_deref() == Some("version_mismatch"));
+        ensure!(t.recalibrations(run.command_id).await?.is_empty());
+        ensure!(t.rows(run.cutover_id).await? == (0, 0));
+    }
+    Ok(())
+}
+
+/// Killer of "foreign event reused": an event under the run's command id on
+/// its stream whose payload is not the rebuilt one (another evidence, which
+/// the report's checks do not read) abandons the run
+/// `check_failed`, by tx2a's guard and by the resume's classification alike;
+/// nothing is appended or applied.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_different_event_under_the_command_id_abandons(pool: PgPool) -> Result<()> {
+    let t = Tx2Rig::new(pool).await?;
+    for resumed in [false, true] {
+        let run = t.run().await?;
+        let rebuilt = rebuild(t.rig.tenant(), &run)?;
+        // Same base (C9c still passes, so the next round's tx1 does too);
+        // another evidence.
+        let mut foreign = rebuilt.payload.clone();
+        foreign["evidence"] = json!("someone else's");
+        let seq: i64 = sqlx::query_scalar(
+            "UPDATE stream_state SET last_seq = last_seq + 1 WHERE stream_key = $1 RETURNING last_seq",
+        )
+        .bind(&rebuilt.stream_key)
+        .fetch_one(&t.rig.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO event_log (tenant_id, stream_key, seq, event_type, payload, occurred_at, ingested_at,
+                 idempotency_key, command_id)
+             VALUES ($1, $2, $3, 'capital_base_recalibrated', $4, now(), now(), gen_random_uuid()::TEXT, $5)",
+        )
+        .bind(t.rig.tenant())
+        .bind(&rebuilt.stream_key)
+        .bind(seq)
+        .bind(&foreign)
+        .bind(run.command_id)
+        .execute(&t.rig.pool)
+        .await?;
+        let before = (t.version().await?, t.month().await?);
+        let refused = if resumed {
+            resume(t.ctx(), t.input(), Some(run.cutover_id)).await
+        } else {
+            continue_run(t.ctx(), run.cutover_id).await
+        };
+        ensure!(
+            matches!(refused, Err(Tx2Refusal::Abandoned(AbandonReason::CheckFailed))),
+            "{resumed}: {refused:?}"
+        );
+        ensure!(t.state(run.cutover_id).await?.1.as_deref() == Some("check_failed"));
+        ensure!(t.recalibrations(run.command_id).await?.len() == 1);
+        ensure!((t.version().await?, t.month().await?) == before);
+        ensure!(t.rows(run.cutover_id).await? == (0, 0));
+    }
+    Ok(())
+}
+
+/// Before any write: a suspended month stream refuses tx2a; while completion
+/// holds the certificate key the try-lock refuses with nothing written and
+/// nothing suspended; once it is released, tx2 completes.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_suspended_stream_or_a_completing_certificate_writes_nothing(pool: PgPool) -> Result<()> {
+    let t = Tx2Rig::new(pool).await?;
+    let run = t.run().await?;
+    let key = rebuild(t.rig.tenant(), &run)?.stream_key;
+    ensure!(t.streams.suspend(&key, None, "a test's suspension").is_some());
+    let suspended = continue_run(t.ctx(), run.cutover_id).await;
+    ensure!(
+        matches!(&suspended, Err(Tx2Refusal::Suspended(k)) if *k == key),
+        "{suspended:?}"
+    );
+    t.streams.clear(&key);
+    let mut completion = t.rig.pool.begin().await?;
+    sqlx::query(robson_eventlog::certificate::EXCLUSIVE)
+        .execute(&mut *completion)
+        .await?;
+    let completing = continue_run(t.ctx(), run.cutover_id).await;
+    ensure!(matches!(completing, Err(Tx2Refusal::CertificateInProgress)), "{completing:?}");
+    ensure!(!t.streams.is_suspended(&key));
+    ensure!(t.recalibrations(run.command_id).await?.is_empty() && t.version().await? == run.v1);
+    completion.rollback().await?;
+    let done = continue_run(t.ctx(), run.cutover_id).await?;
+    ensure!(done.version == run.v1 + 2);
+    Ok(())
+}
+
+/// Killer of "abandon certifies" (ZB test 9): the operator's abandonment
+/// leaves the anchor without `as_of` and the activation pending, ends the run
+/// once and leaves nothing to resume; the next run writes its own anchor,
+/// activation basis and recalibration, from its own v₁.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn abandoned_run_leaves_the_activation_pending(pool: PgPool) -> Result<()> {
+    let t = Tx2Rig::new(pool).await?;
+    let first = t.run().await?;
+    continue_run(t.ctx(), first.cutover_id).await?;
+    ensure!(abandon(&t.rig.pool, first.cutover_id, AbandonReason::Operator).await?);
+    ensure!(!abandon(&t.rig.pool, first.cutover_id, AbandonReason::Operator).await?);
+    ensure!(t.state(first.cutover_id).await? == ("abandoned".into(), Some("operator".into())));
+    let resumed = resume(t.ctx(), t.input(), None).await;
+    ensure!(matches!(resumed, Err(Tx2Refusal::NoPendingRun)), "{resumed:?}");
+    let second = t.run().await?;
+    ensure!(second.v1 == first.v1 + 2, "{second:?}");
+    let done = continue_run(t.ctx(), second.cutover_id).await?;
+    ensure!(done.version == second.v1 + 2);
+    let rows: Vec<(Uuid, String, Option<DateTime<Utc>>, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT b.cutover_id, b.state, b.as_of, a.as_of FROM activation_bases b
+         JOIN cash_anchors a USING (tenant_id, venue_id, cutover_id) ORDER BY b.created_at",
+    )
+    .fetch_all(&t.rig.pool)
+    .await?;
+    ensure!(
+        rows == [
+            (first.cutover_id, "pending".into(), None, None),
+            (second.cutover_id, "pending".into(), None, None)
+        ],
+        "{rows:?}"
+    );
+    ensure!(t.recalibrations(second.command_id).await?.len() == 1);
+    Ok(())
+}
+
+/// §7.2's counts on one connection, no generation installed: the run's read
+/// (1); tx2a, BEGIN, the bounds, the try-lock, the guard, the append's four,
+/// COMMIT (9); the apply's fetch and its BEGIN, bounds, key, bump, write,
+/// COMMIT (7); tx2b, BEGIN, bounds, key, conditional bump, the inserts, the
+/// re-read, COMMIT (7). The resume at v₁ + 2: BEGIN (read only), bounds, the
+/// run, the report, the generation, the guard, the stage, the rows, COMMIT
+/// (9). Abandonment: BEGIN, bounds, the run, COMMIT (4).
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn tx2_resume_and_abandonment_send_their_planned_statements(pool: PgPool) -> Result<()> {
+    use robson_eventlog::certificate::{PARTICIPATE, TRY_PARTICIPATE};
+    let t = Tx2Rig::new(pool).await?;
+    let run = t.run().await?;
+    let options = t.rig.pool.connect_options();
+    let upstream = tokio::net::lookup_host((options.get_host(), options.get_port()))
+        .await?
+        .next()
+        .ok_or_else(|| anyhow!("no local address"))?;
+    let proxy = DbProxy::start(upstream).await?;
+    let url = robson_testkit::daemon_process::database_url_through(
+        &std::env::var("DATABASE_URL")?,
+        proxy.addr(),
+        options.get_database().unwrap(),
+    )?;
+    let proxied = PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect(&url)
+        .await?;
+    drop(proxied.acquire().await?);
+    let trace = |proxy: &DbProxy| -> Vec<String> {
+        proxy.query_trace().iter().map(|sql| sql.trim().to_owned()).collect()
+    };
+
+    proxy.enable_query_trace(64);
+    continue_run(t.on(&proxied), run.cutover_id).await?;
+    let sent = trace(&proxy);
+    ensure!(sent.len() == 24, "{sent:#?}");
+    let starts = |at: usize, head: &str| sent[at].starts_with(head);
+    ensure!(starts(0, "SELECT cutover_id, month, uid"), "{sent:#?}");
+    // tx2a.
+    ensure!(
+        sent[1] == "BEGIN" && sent[2] == BOUNDS && sent[3] == TRY_PARTICIPATE,
+        "{sent:#?}"
+    );
+    ensure!(starts(4, "SELECT (SELECT state FROM public.venue_cutovers"), "{sent:#?}");
+    ensure!(starts(5, "SELECT next_seq(") && starts(6, "INSERT INTO event_idempotency"));
+    ensure!(starts(7, "INSERT INTO event_log") && starts(8, "UPDATE stream_state"));
+    ensure!(sent[9] == "COMMIT", "{sent:#?}");
+    // The apply.
+    ensure!(starts(10, "SELECT event_id, tenant_id, stream_key"), "{sent:#?}");
+    ensure!(sent[11] == "BEGIN" && sent[12] == BOUNDS && sent[13] == PARTICIPATE);
+    ensure!(starts(14, "WITH locked AS") && starts(15, "INSERT INTO monthly_state"));
+    ensure!(sent[16] == "COMMIT", "{sent:#?}");
+    // tx2b.
+    ensure!(sent[17] == "BEGIN" && sent[18] == BOUNDS && sent[19] == PARTICIPATE);
+    ensure!(starts(20, "WITH locked AS") && starts(21, "WITH run AS"), "{sent:#?}");
+    ensure!(starts(22, "SELECT EXISTS") && sent[23] == "COMMIT", "{sent:#?}");
+
+    proxy.enable_query_trace(64);
+    resume(t.on(&proxied), t.input(), Some(run.cutover_id)).await?;
+    let sent = trace(&proxy);
+    ensure!(sent.len() == 9, "{sent:#?}");
+    ensure!(sent[0] == READ && sent[1] == BOUNDS && sent[8] == "COMMIT", "{sent:#?}");
+    ensure!(sent[2].starts_with("SELECT cutover_id, month, uid"), "{sent:#?}");
+    ensure!(sent[3].starts_with("-- The cutover report's database part"), "{sent:#?}");
+    ensure!(sent[4].starts_with("-- The cutover certificate's generation"), "{sent:#?}");
+    ensure!(sent[5].starts_with("SELECT (SELECT state") && sent[6].starts_with("WITH r AS"));
+    ensure!(sent[7].starts_with("SELECT EXISTS"), "{sent:#?}");
+    ensure!(!sent.iter().any(|sql| sql == PARTICIPATE || sql == TRY_PARTICIPATE));
+
+    proxy.enable_query_trace(64);
+    ensure!(abandon(&proxied, run.cutover_id, AbandonReason::Operator).await?);
+    let sent = trace(&proxy);
+    ensure!(sent.len() == 4, "{sent:#?}");
+    ensure!(sent[0] == "BEGIN" && sent[1] == BOUNDS && sent[3] == "COMMIT", "{sent:#?}");
+    ensure!(sent[2].starts_with("UPDATE public.venue_cutovers SET state = 'abandoned'"));
+    Ok(())
+}
+
+// ---- a kill at each 8m-4 crash point, then a resume (crash-points builds)
+// ----
+
+#[cfg(feature = "crash-points")]
+const CRASH_CHILD: &str = "cutover_tx::tx2::pg_tests::tx2_crash_child";
+#[cfg(feature = "crash-points")]
+const CRASH_APP: &str = "robson-8m4-crash";
+
+/// A child running tx1 and tx2 is killed at `CUTOVER_AFTER_TX1`,
+/// `CUTOVER_AFTER_TX2_APPEND` and `CUTOVER_AFTER_TX2` in turn; each time the
+/// durable state is the point's (pending at v₁ with no event; one event at
+/// v₁; the rows at v₁ + 2), a resume ends it at v₁ + 2 with one recalibration
+/// under the command id, and the operator abandons it for the next round.
+/// After each, no second recalibration exists and the version never passes
+/// v₁ + 2 (completion's v₁ + 3 is 8m-5's).
+#[cfg(feature = "crash-points")]
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_kill_at_each_crash_point_then_resume_completes_tx2(pool: PgPool) -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    let t = Tx2Rig::new(pool).await?;
+    let options = t.rig.pool.connect_options();
+    let upstream = tokio::net::lookup_host((options.get_host(), options.get_port()))
+        .await?
+        .next()
+        .context("host")?;
+    let url = robson_testkit::daemon_process::database_url_through(
+        &std::env::var("DATABASE_URL")?,
+        upstream,
+        options.get_database().context("db")?,
+    )?;
+    for point in [
+        robson_exec::crash_points::CUTOVER_AFTER_TX1,
+        robson_exec::crash_points::CUTOVER_AFTER_TX2_APPEND,
+        robson_exec::crash_points::CUTOVER_AFTER_TX2,
+    ] {
+        let before = t.version().await?;
+        let marker = std::env::temp_dir().join(format!("robson-8m4-crash-{}", t.rig.tenant()));
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                CRASH_CHILD,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(robson_exec::crash_points::POINT_ENV, point)
+            .env(robson_exec::crash_points::MARKER_FILE_ENV, &marker)
+            .env(robson_exec::crash_points::WATCHDOG_ENV, "30")
+            .env("ROBSON_TEST_CUTOVER_CRASH_URL", &url)
+            .env("ROBSON_TEST_CUTOVER_CRASH_IDS", format!("{} {}", t.rig.tenant(), t.rig.epoch))
+            .status()?;
+        ensure!(status.signal() == Some(9), "{point}: {status:?}");
+        ensure!(std::fs::read_to_string(&marker)? == point);
+        std::fs::remove_file(&marker)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1",
+        )
+        .bind(CRASH_APP)
+        .fetch_one(&t.rig.pool)
+        .await?
+            > 0
+        {
+            ensure!(std::time::Instant::now() < deadline, "the child's session lingers");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let run = read_pending(&t.rig.pool, t.rig.tenant(), SPOT)
+            .await?
+            .context("the child's run is pending")?;
+        ensure!(run.v1 == before);
+        let (version, events, rows) = (
+            t.version().await?,
+            t.recalibrations(run.command_id).await?.len(),
+            t.rows(run.cutover_id).await?,
+        );
+        let expected = match point {
+            "cutover_after_tx1" => (run.v1, 0, (0, 0)),
+            "cutover_after_tx2_append" => (run.v1, 1, (0, 0)),
+            _ => (run.v1 + 2, 1, (1, 1)),
+        };
+        ensure!((version, events, rows) == expected, "{point}: {:?}", (version, events, rows));
+        let done = resume(t.ctx(), t.input(), Some(run.cutover_id)).await?;
+        ensure!(done.version == run.v1 + 2 && t.version().await? == run.v1 + 2, "{point}");
+        ensure!(t.recalibrations(run.command_id).await?.len() == 1, "{point}");
+        ensure!(t.rows(run.cutover_id).await? == (1, 1), "{point}");
+        ensure!(abandon(&t.rig.pool, run.cutover_id, AbandonReason::Operator).await?);
+    }
+    Ok(())
+}
+
+/// The child of the test above: the parent's tenant and epoch, tx1 and tx2
+/// on one connection, armed to die at the parent's point.
+#[cfg(feature = "crash-points")]
+#[test]
+#[ignore = "child process of a_kill_at_each_crash_point_then_resume_completes_tx2"]
+fn tx2_crash_child() -> Result<()> {
+    use std::str::FromStr;
+
+    use sqlx::postgres::PgConnectOptions;
+
+    use crate::{
+        balance_accounting::GenerationCell,
+        cutover_report::tests::{green, symbol},
+    };
+    let Ok(url) = std::env::var("ROBSON_TEST_CUTOVER_CRASH_URL") else {
+        return Ok(());
+    };
+    robson_exec::crash_points::arm_from_env();
+    let ids = std::env::var("ROBSON_TEST_CUTOVER_CRASH_IDS")?;
+    let (tenant, epoch) = ids.split_once(' ').context("two ids")?;
+    let (tenant, epoch) = (Uuid::parse_str(tenant)?, Uuid::parse_str(epoch)?);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async move {
+            let options = PgConnectOptions::from_str(&url)?.application_name(CRASH_APP);
+            let pool = PgPoolOptions::new().max_connections(1).connect_with(options).await?;
+            let accounting = BalanceAccounting::for_daemon(
+                robson_exec::venue::AccountKind::BalanceAccount,
+                tenant,
+                &VenueId::new(SPOT),
+                &GenerationCell::default(),
+            )
+            .context("a balance account builds a context")?;
+            let t = Tx2Rig {
+                rig: Rig {
+                    pool,
+                    accounting,
+                    epoch,
+                    symbol: symbol(),
+                    venue: green().1,
+                },
+                streams: EventStreams::default(),
+                journal: OrderJournal::unpersisted(),
+            };
+            let run = t.run().await?;
+            let done = continue_run(t.ctx(), run.cutover_id).await;
+            anyhow::bail!("the child must die at its crash point: {done:?}")
+        })
+}

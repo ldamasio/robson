@@ -5166,8 +5166,9 @@ fn every_production_input_writer_participates() {
     // writes; 3 suspension writes; the saga upsert; the ledger's
     // accounting-row insert and 6 bumps; the balance context's 3
     // `accounting_state` statements; 3 cash statements and the re-anchor's
-    // included SQL.
-    assert_eq!(sites, 63, "the reviewed inventory of input write sites changed");
+    // included SQL; 8m-4's tx2a `append_event_tx` call and tx2b's cutover
+    // anchor and activation basis inserts (one statement, two sites).
+    assert_eq!(sites, 66, "the reviewed inventory of input write sites changed");
     // Every SQL file in the four crates that writes an input is one of those
     // sites: reached from production by a literal include.
     let roots = [

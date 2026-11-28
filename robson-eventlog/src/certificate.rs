@@ -59,8 +59,9 @@ pub async fn participate(connection: &mut PgConnection) -> Result<Participating,
 }
 
 /// Take the key shared without waiting: `None` while completion holds or waits
-/// for it, with nothing else done in the transaction.
-pub(crate) async fn try_participate(
+/// for it, with nothing else done in the transaction. The append's first
+/// statement, and the cutover's own guarded append's after its bounds (8m-4).
+pub async fn try_participate(
     connection: &mut PgConnection,
 ) -> Result<Option<Participating>, sqlx::Error> {
     let held: bool = sqlx::query_scalar(TRY_PARTICIPATE)

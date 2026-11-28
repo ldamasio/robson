@@ -1037,14 +1037,20 @@ fn package5a_owners_stay_dormant_or_bounded() {
     ];
     // 8p-4's leg-facts statement, which has no production caller (below).
     let leg_facts_sql = "venue_ledger_store/leg_facts.sql";
+    // 8m-4's tx2b: the cutover anchor's insert (quote, no observation) and
+    // its re-read, which has no production caller (8m-6).
+    let tx2_rs = "cutover_tx/tx2.rs";
     let expected: BTreeSet<String> = cash_sql
         .iter()
-        .chain([&barrier, &trades, &leg_facts_sql])
+        .chain([&barrier, &trades, &leg_facts_sql, &tx2_rs])
         .chain(&writer)
         .chain(&reanchor_sql)
         .map(|file| file.to_string())
         .collect();
     assert_eq!(named, expected);
+    let tx2_tables: Vec<&str> =
+        tables.into_iter().filter(|table| naming(table).contains(tx2_rs)).collect();
+    assert_eq!(tx2_tables, ["cash_anchors"]);
     for file in cash_sql.iter().chain([&barrier, &writer[0], &reanchor_sql[0], &leg_facts_sql]) {
         let text = source(file);
         assert!(["INSERT", "UPDATE", "DELETE"].iter().all(|w| !text.contains(w)), "{file}");
@@ -1078,7 +1084,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // rows and reads the activation basis 8m will write, on the bounds of
     // balance_accounting.rs; the other three wait for 8p-5..9.
     assert_eq!(naming("boundary_snapshots"), only("boundary.rs"));
-    assert_eq!(naming("activation_bases"), only("boundary.rs"));
+    // 8m-4's tx2b inserts the pending activation basis and re-reads it.
+    let activation: BTreeSet<String> =
+        ["boundary.rs", "cutover_tx/tx2.rs"].map(String::from).into();
+    assert_eq!(naming("activation_bases"), activation);
     let later = [
         "boundary_reopenings",
         "boundary_snapshot_revisions",
@@ -1089,20 +1098,31 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert!(boundary.contains("sqlx::query(BOUNDS)"), "{boundary}");
     assert!(!boundary.contains("set_config"), "only the ledger's bounds: {boundary}");
     // 8m-1, 8m-3 and 8m-4: S8-6's runs are read by the cutover report's
-    // statement and written only by 8m-4's dormant tx1 (8m-5's completion
-    // follows); the report is named only by its module declaration and tx1,
-    // which declares nothing else and has no production caller (8m-6).
+    // statement and written only by 8m-4's dormant tx1, tx2 and abandonment
+    // (8m-5's completion follows); the report is named only by its module
+    // declaration, tx1 and tx2's resume, which have no production caller
+    // (8m-6). tx2 is tx1's child module, declared there, and runs on the
+    // ledger's bounds.
     let cutover_tx = only("cutover_tx.rs");
-    let runs: BTreeSet<String> = ["cutover_report.sql", "cutover_tx.rs"].map(String::from).into();
+    let tx2_rs = "cutover_tx/tx2.rs";
+    let runs: BTreeSet<String> =
+        ["cutover_report.sql", "cutover_tx.rs", tx2_rs].map(String::from).into();
     assert_eq!(naming("venue_cutover"), runs);
-    let report_users: BTreeSet<String> = ["lib.rs", "cutover_tx.rs"].map(String::from).into();
+    let report_users: BTreeSet<String> =
+        ["lib.rs", "cutover_tx.rs", tx2_rs].map(String::from).into();
     assert_eq!(outside("cutover_report", "cutover_report"), report_users);
     assert_eq!(outside("cutover_tx", "cutover_tx"), only("lib.rs"));
     assert_eq!(naming("cutover_generation.sql"), cutover_tx);
     assert_eq!(outside("tx1(", "cutover_tx"), none);
+    assert_eq!(outside("continue_run(", "cutover_tx"), none);
+    assert_eq!(outside("tx2::", "cutover_tx"), none);
     let tx1 = squeeze(&source("cutover_tx.rs"));
     assert!(tx1.contains("sqlx::query(BOUNDS)"), "{tx1}");
     assert_eq!(tx1.matches(".begin_with(").count(), 1, "{tx1}");
+    assert_eq!(tx1.matches("pub(crate)modtx2;").count(), 1, "{tx1}");
+    let tx2 = squeeze(&source(tx2_rs));
+    assert_eq!(tx2.matches("sqlx::query(BOUNDS)").count(), 4, "{tx2}");
+    assert!(!tx2.contains("set_config"), "only the ledger's bounds: {tx2}");
     // 8l-2: the barrier runs on its caller's connection, and neither it nor
     // the gate's invalidity marks has a production caller yet (8l-3, 8l-7,
     // 8l-8, 8n).
@@ -1131,16 +1151,20 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert!(daemon.contains("Some(ready)=>{generation.publish(ready.generation().clone());"));
     // 8l-4b: every production projector apply passes the context's step (its
     // bounds first, on the projector's pool): the append path, the stream
-    // repair and the projection worker, which takes the manager's context.
+    // repair and the projection worker, which takes the manager's context;
+    // 8m-4's tx2 applies its recalibration the same way, with its own.
     assert_eq!(naming("apply_event_to_projections("), none);
     let steps: BTreeSet<String> = [
         "event_streams.rs",
         "position_manager.rs",
         "projection_worker.rs",
+        "cutover_tx/tx2.rs",
     ]
     .map(String::from)
     .into();
     assert_eq!(outside("projector_step(", "balance_accounting.rs"), steps);
+    let tx2 = squeeze(&source("cutover_tx/tx2.rs"));
+    assert!(tx2.contains("letstep=projector_step(Some(ctx.accounting));"), "{tx2}");
     assert!(
         daemon.contains("letaccounting=self.position_manager.read().await.balance_accounting();")
     );

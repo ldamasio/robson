@@ -16,8 +16,8 @@
 //! run's id, which is its own when it landed.
 //!
 //! tx2 (the recalibration's append and apply, the cutover anchor, the pending
-//! activation basis), resume and abandonment are not here. Nothing in
-//! production calls it before 8m-6.
+//! activation basis), resume and abandonment are [`tx2`]'s. O1, O2 and
+//! completion are 8m-5's. Nothing in production calls either before 8m-6.
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -209,6 +209,7 @@ async fn insert_pending(
         .await
         .map_err(|error| commit_refusal(error, cutover_id))?;
     held.finished = true;
+    robson_exec::crash_point!(CUTOVER_AFTER_TX1);
     Ok(PendingRun {
         cutover_id,
         command_id,
@@ -276,20 +277,28 @@ fn insert_refusal(error: sqlx::Error) -> Tx1Refusal {
 /// Only a definite rejection proves the COMMIT rolled back (the ledger's
 /// rule); anything else may have landed the run.
 fn commit_refusal(error: sqlx::Error, cutover_id: Uuid) -> Tx1Refusal {
-    let rejected = match &error {
+    if commit_rejected(&error) {
+        Tx1Refusal::Database(error)
+    } else {
+        Tx1Refusal::Uncertain(cutover_id)
+    }
+}
+
+/// Whether a failed `COMMIT` is a definite rejection, so nothing landed: the
+/// rule of every cutover transaction (tx1, tx2a, tx2b, abandonment).
+fn commit_rejected(error: &sqlx::Error) -> bool {
+    match error {
         sqlx::Error::Database(database) => database
             .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
             .is_some_and(|database| {
                 definite_commit_rejection(database.severity(), database.code())
             }),
         _ => false,
-    };
-    if rejected {
-        Tx1Refusal::Database(error)
-    } else {
-        Tx1Refusal::Uncertain(cutover_id)
     }
 }
+
+// tx2, resume and abandonment (8m-4).
+pub(crate) mod tx2;
 
 #[cfg(test)]
 #[path = "cutover_tx_tests.rs"]

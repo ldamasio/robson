@@ -33,16 +33,17 @@ const ABANDON: &str = "UPDATE venue_cutovers SET state = 'abandoned', abandoned_
 /// One tenant in one test database whose report passes: its predecessor
 /// stopped clean at marker 2, its latest epoch is this process's, and the
 /// month's reset landed at 0; the venue evidence is the report tests' green.
-struct Rig {
-    pool: PgPool,
-    accounting: BalanceAccounting,
-    epoch: Uuid,
-    symbol: Symbol,
-    venue: VenueFacts,
+/// tx2's tests (`cutover_tx/tx2_pg_tests.rs`) run on it too.
+pub(super) struct Rig {
+    pub(super) pool: PgPool,
+    pub(super) accounting: BalanceAccounting,
+    pub(super) epoch: Uuid,
+    pub(super) symbol: Symbol,
+    pub(super) venue: VenueFacts,
 }
 
 impl Rig {
-    async fn new(pool: PgPool) -> Result<Self> {
+    pub(super) async fn new(pool: PgPool) -> Result<Self> {
         let (tenant, old, epoch) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         sqlx::query(
             "INSERT INTO process_epochs (epoch_id, tenant_id, binary_version, clean_stop_at, marker_version)
@@ -91,12 +92,12 @@ impl Rig {
         })
     }
 
-    fn tenant(&self) -> Uuid {
+    pub(super) fn tenant(&self) -> Uuid {
         self.accounting.tenant_id
     }
 
     /// The operator's report, as 8m-6 will show it: green, and its hash.
-    async fn approve(&self) -> Result<String> {
+    pub(super) async fn approve(&self) -> Result<String> {
         let facts = read_database(&self.pool, self.tenant(), SPOT, self.epoch).await?;
         let report = evaluate(&facts, &self.venue, CLEAN, &self.symbol, Utc::now());
         ensure!(report.passed(), "{report:#?}");
@@ -115,7 +116,7 @@ impl Rig {
         }
     }
 
-    async fn tx1(&self, hash: &str) -> Result<PendingRun, Tx1Refusal> {
+    pub(super) async fn tx1(&self, hash: &str) -> Result<PendingRun, Tx1Refusal> {
         tx1(&self.pool, self.input(&self.venue, hash)).await
     }
 

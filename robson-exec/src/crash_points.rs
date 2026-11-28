@@ -55,6 +55,14 @@ crash_points! {
     // A balance account's pending boundary snapshot rows are committed;
     // nothing after them has run (ADR-0056 step 8p-2).
     BOUNDARY_AFTER_PENDING = "boundary_after_pending";
+    // The cutover's run is committed pending; tx2 has not begun (8m-4).
+    CUTOVER_AFTER_TX1 = "cutover_after_tx1";
+    // The cutover's recalibration is committed; its apply and tx2b have not
+    // run (8m-4).
+    CUTOVER_AFTER_TX2_APPEND = "cutover_after_tx2_append";
+    // tx2b, the cutover anchor and the pending activation basis, is
+    // committed; O1, O2 and completion have not run (8m-4).
+    CUTOVER_AFTER_TX2 = "cutover_after_tx2";
 }
 
 /// Crash point to arm.
