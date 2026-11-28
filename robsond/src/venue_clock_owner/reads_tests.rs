@@ -134,6 +134,7 @@ struct Wire {
     held: usize,
     unserved: u64,
     used_weight: Option<u32>,
+    serve_clock: bool,
 }
 
 /// The fake Spot venue of these tests, one request per connection: the
@@ -253,6 +254,7 @@ async fn exchange(
         let (on, asked) = (path.to_owned(), query.to_owned());
         wire.seen.push(Seen { path: on, query: asked, signature });
         let served = match path {
+            "/api/v3/time" if wire.serve_clock => Some((false, "")),
             "/api/v3/account" => Some((true, ACCOUNT)),
             "/api/v3/openOrders" | "/api/v3/openOrderList" => Some((true, "[]")),
             "/api/v3/exchangeInfo" => Some((false, EXCHANGE_INFO)),
@@ -276,6 +278,9 @@ async fn exchange(
             (Some(_), None, Some(at)) => {
                 let (_, status, body) = wire.scripts.remove(at);
                 Some((status, body))
+            },
+            (Some(_), None, None) if path == "/api/v3/time" => {
+                Some((200, format!(r#"{{"serverTime":{}}}"#, Utc::now().timestamp_millis())))
             },
             (Some((_, body)), None, None) => Some((200, body.to_owned())),
         };
@@ -661,6 +666,92 @@ async fn a_completion_observation_qualifies_on_the_owners_receipt() {
 }
 
 const COMMISSION: &str = r#"{"symbol":"BTCUSDT","standardCommission":{"maker":"0.001","taker":"0.001","buyer":"0","seller":"0"},"specialCommission":{"maker":"0","taker":"0","buyer":"0","seller":"0"},"taxCommission":{"maker":"0","taker":"0","buyer":"0","seller":"0"},"discount":{"enabledForAccount":false,"enabledForSymbol":false,"discountAsset":"BNB","discount":"0.25"}}"#;
+
+
+/// The two certification observations exercised through the real sampler,
+/// PG clock persistence and closed Spot read owner. Only the venue and the
+/// expired startup grant are fixtures. No real venue or signing secret.
+#[cfg(feature = "postgres")]
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn cutover_observation_pair_uses_four_loopback_reads_and_weight_42(pool: PgPool) {
+    use crate::cutover_observation::{observe_both, Expected};
+
+    let venue = venue().await;
+    venue.wire().serve_clock = true;
+    for _ in 0..2 {
+        venue.script_next("/api/v3/account", 200, CUTOVER_ACCOUNT);
+    }
+    let clock = Arc::new(NativeClock::initialize().unwrap());
+    let now = clock.capture().unwrap();
+    let start = now.nanoseconds() - 61 * SECOND;
+    let grant_start =
+        TickCapture::new(now.domain(), (start / SECOND) as i64, (start % SECOND) as i64).unwrap();
+    let budget = SharedBudget::non_trading(grant_start, None, false).unwrap();
+    let client = Arc::new(BinanceRestClient::with_harness_base_url(
+        venue.url(),
+        API_KEY.into(),
+        API_SECRET.into(),
+    ));
+    client.close_unbudgeted_sends();
+    let tenant = Uuid::now_v7();
+    let start = crate::process_epoch::start_epoch(&pool, tenant, "cutover-rehearsal")
+        .await
+        .unwrap();
+    let mut owner = ClockOwner::non_trading(
+        Arc::clone(&clock),
+        Arc::clone(&client),
+        &pool,
+        tenant,
+        &start,
+        &budget,
+    )
+    .unwrap();
+    // Only on-demand samples may contribute to the exact four requests.
+    owner.first = Duration::from_secs(3_600);
+    let reads = SpotReads::new(owner.handle(), client, budget.clone());
+    let closing = owner.spawn();
+    let pair = robson_domain::Symbol::from_pair(SPOT_OPERATED_SYMBOL).unwrap();
+    let expected = Expected {
+        uid: "354937868",
+        quote_total: rust_decimal_macros::dec!(1805.12),
+        epoch: start.epoch.epoch_id,
+        pair: &pair,
+    };
+    let result = observe_both(&reads, &expected).await;
+    closing.begin_closing();
+    assert!(closing.join(soon(5_000)).await);
+    let observed = result.unwrap();
+    assert_ne!(observed.o1.sample_id, observed.o2.sample_id);
+    assert_eq!(observed.o1.epoch_id, expected.epoch);
+    assert_eq!(observed.o2.epoch_id, expected.epoch);
+    assert_eq!(observed.o2.quote_total, expected.quote_total);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.clock_samples WHERE tenant_id = $1 AND process_epoch = $2
+         AND sample_id IN ($3, $4)",
+    )
+    .bind(tenant)
+    .bind(expected.epoch)
+    .bind(observed.o1.sample_id)
+    .bind(observed.o2.sample_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 2);
+    let budget = budget.time_owner();
+    assert_eq!(budget.usage(|| clock.capture().ok()).unwrap().0, 42);
+    assert_eq!(budget.handoffs().unwrap(), 4);
+    let requests = venue.requests();
+    let observed: Vec<_> = requests.iter().map(|r| (r.path.as_str(), r.signature)).collect();
+    assert_eq!(observed, [
+        ("/api/v3/time", None),
+        ("/api/v3/account", Some(true)),
+        ("/api/v3/time", None),
+        ("/api/v3/account", Some(true)),
+    ]);
+    assert_eq!(venue.unserved_total(), 0);
+    venue.shutdown().await.unwrap();
+}
 
 /// HMAC-SHA256 in hex, independent of the client's signer (the fixed test
 /// secret fits one block).
