@@ -41,6 +41,13 @@ use crate::{
 // 8p-4's mark and owner seams; 8p-5's completion is their first caller.
 #[cfg_attr(not(test), allow(dead_code, reason = "8p-5 is the first caller"))]
 pub(crate) mod mark;
+// 8p-5's read-side context of a completion; its transaction is the first
+// caller.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "8p-5's completion is the first caller")
+)]
+pub(crate) mod context;
 
 /// Why a boundary step wrote nothing (but after an unanswered `COMMIT`,
 /// which may have landed, PLAN-r3 §7.1); the next poll retries.
