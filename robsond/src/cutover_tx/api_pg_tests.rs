@@ -365,6 +365,15 @@ async fn certify_through_api(pool: PgPool, previous: Decimal) -> Result<()> {
             journal.gate().mutation("rehearsal")
                 == Err(MutationRefused::ReadOnly(ReadOnlyReason::PreActivation))
         );
+        crate::venue_ledger_store::cash::reanchor::withdraw_after_certified_cutover(
+            &rig.pool,
+            &rig.accounting,
+            journal.gate(),
+            restarted.epoch.epoch_id,
+            observed.sample_id,
+            observed.uid(),
+        )
+        .await?;
         wire.verify_and_stop(1).await;
         Ok(())
     }
