@@ -279,9 +279,10 @@ async fn exchange(
                 let (_, status, body) = wire.scripts.remove(at);
                 Some((status, body))
             },
-            (Some(_), None, None) if path == "/api/v3/time" => {
-                Some((200, format!(r#"{{"serverTime":{}}}"#, Utc::now().timestamp_millis())))
-            },
+            (Some(_), None, None) if path == "/api/v3/time" => Some((
+                200,
+                format!(r#"{{"serverTime":{}}}"#, chrono::Utc::now().timestamp_millis()),
+            )),
             (Some((_, body)), None, None) => Some((200, body.to_owned())),
         };
         (answer, wire.used_weight)
@@ -674,7 +675,7 @@ const COMMISSION: &str = r#"{"symbol":"BTCUSDT","standardCommission":{"maker":"0
 #[cfg(feature = "postgres")]
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
-async fn cutover_observation_pair_uses_four_loopback_reads_and_weight_42(pool: PgPool) {
+async fn cutover_observation_pair_uses_four_loopback_reads_and_weight_42(pool: sqlx::PgPool) {
     use crate::cutover_observation::{observe_both, Expected};
 
     let venue = venue().await;
