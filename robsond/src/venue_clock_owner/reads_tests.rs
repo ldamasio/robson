@@ -613,6 +613,53 @@ async fn an_account_observation_reads_on_its_own_sample() {
     venue.shutdown().await.unwrap();
 }
 
+/// An ACCOUNT body of the run's UID with the base at zero and 1805.12 of the
+/// quote asset.
+const CUTOVER_ACCOUNT: &str = r#"{"makerCommission":15,"takerCommission":15,"buyerCommission":0,"sellerCommission":0,"commissionRates":{"maker":"0.00150000","taker":"0.00150000","buyer":"0.00000000","seller":"0.00000000"},"canTrade":true,"canWithdraw":false,"canDeposit":true,"brokered":false,"requireSelfTradePrevention":false,"preventSor":false,"updateTime":123456789,"accountType":"SPOT","balances":[{"asset":"BTC","free":"0.00000000","locked":"0.00000000"},{"asset":"USDT","free":"1800.00000000","locked":"5.12000000"}],"permissions":["SPOT"],"uid":354937868}"#;
+
+/// 8m-5a on the owner's own receipts: an observation on its on-demand
+/// sample qualifies against the run's UID and quote total and holds again
+/// at once; the next observation's sample replaces it (so completion judges
+/// only O2 again), and a receipt is never of another process's epoch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completion_observation_qualifies_on_the_owners_receipt() {
+    use crate::cutover_observation::{observe, Expected, ObservationRefusal};
+    let venue = venue().await;
+    let owner = rig(venue.url());
+    owner.publish(1);
+    let pair = robson_domain::Symbol::from_pair(SPOT_OPERATED_SYMBOL).unwrap();
+    let expected = Expected {
+        uid: "354937868",
+        quote_total: rust_decimal_macros::dec!(1805.12),
+        epoch: owner.handle.epoch,
+        pair: &pair,
+    };
+    // The sampler's part, as the test above plays it: sample `id` published
+    // and answered.
+    let sampler = &owner;
+    let sampled = |id: u128| async move {
+        let request = sampler.handle.requests.next().await;
+        sampler.publish(id);
+        request.answer(Ok(Uuid::from_u128(id)));
+    };
+    venue.script_next("/api/v3/account", 200, CUTOVER_ACCOUNT);
+    let (o1, ()) = tokio::join!(observe(&owner.reads, &expected), sampled(2));
+    let o1 = o1.unwrap();
+    assert_eq!((o1.sample_id, o1.epoch_id), (Uuid::from_u128(2), owner.handle.epoch));
+    assert_eq!(o1.quote_total, rust_decimal_macros::dec!(1805.12));
+    assert!((0..=1_000_000_000).contains(&o1.u_ns));
+    assert!(o1.observed.cut <= o1.observed.send_at && o1.observed.receive_at <= o1.observed.end);
+    o1.still_holds(&owner.reads).unwrap();
+    // Another process's epoch refuses the owner's next receipt.
+    venue.script_next("/api/v3/account", 200, CUTOVER_ACCOUNT);
+    let elsewhere = Expected { epoch: Uuid::from_u128(6), ..expected };
+    let (refused, ()) = tokio::join!(observe(&owner.reads, &elsewhere), sampled(3));
+    assert_eq!(refused.unwrap_err(), ObservationRefusal::Clock);
+    assert_eq!(o1.still_holds(&owner.reads), Err(ObservationRefusal::Stale));
+    assert_eq!(owner.used(), (40, 2));
+    venue.shutdown().await.unwrap();
+}
+
 const COMMISSION: &str = r#"{"symbol":"BTCUSDT","standardCommission":{"maker":"0.001","taker":"0.001","buyer":"0","seller":"0"},"specialCommission":{"maker":"0","taker":"0","buyer":"0","seller":"0"},"taxCommission":{"maker":"0","taker":"0","buyer":"0","seller":"0"},"discount":{"enabledForAccount":false,"enabledForSymbol":false,"discountAsset":"BNB","discount":"0.25"}}"#;
 
 /// HMAC-SHA256 in hex, independent of the client's signer (the fixed test
