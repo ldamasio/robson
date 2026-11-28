@@ -336,11 +336,24 @@ fn tx2_reads_and_writes_only_what_it_names() {
     let witness = concat!(
         "p.projection_name = '",
         receipt_prefix!(),
-        "' || c.cutover_id::TEXT || ':' || e.event_id::TEXT AND (p.tenant_id, p.stream_key, \
+        "' || $1::UUID::TEXT || ':' || e.event_id::TEXT AND (p.tenant_id, p.stream_key, \
          p.last_seq) = (e.tenant_id, e.stream_key, e.seq)"
     );
     assert!(write.contains(witness), "{write}");
     assert!(write.contains("e.stream_key = $3 AND e.command_id = c.command_id"), "{write}");
+    assert!(
+        write.contains(
+            "WHERE (SELECT count(*) FROM events) = 1 AND (SELECT count(*) FROM receipts) = 1 \
+         AND e.event_type = 'capital_base_recalibrated' AND e.payload = $4::JSONB"
+        ),
+        "{write}"
+    );
+    let scoped = concat!(
+        "ON p.tenant_id = c.tenant_id AND starts_with(p.projection_name, '",
+        receipt_prefix!(),
+        "' || c.cutover_id::TEXT || ':')"
+    );
+    assert!(write.contains(scoped), "{write}");
     // The month is the live clock's in UTC, never the transaction's `now()`.
     assert!(fresh_month!().contains("pg_catalog.clock_timestamp() AT TIME ZONE 'UTC'"));
     assert!(!fresh_month!().contains("now()"));
