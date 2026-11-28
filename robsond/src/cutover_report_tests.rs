@@ -14,9 +14,9 @@ use super::*;
 
 /// C10-Z's quote: ten decimals, kept at the ledger's precision.
 const QUOTE: Decimal = dec!(2100.1234567891);
-pub(super) const CLEAN: RuntimeFacts = RuntimeFacts { incidents: 0, latch: false, suspended: 0 };
+pub(crate) const CLEAN: RuntimeFacts = RuntimeFacts { incidents: 0, latch: false, suspended: 0 };
 
-pub(super) fn symbol() -> Symbol {
+pub(crate) fn symbol() -> Symbol {
     Symbol::from_pair("BTCUSDT").unwrap()
 }
 
@@ -40,7 +40,7 @@ fn order(base: &str, quote: &str) -> AccountOpenOrder {
 }
 
 /// Every check's evidence green, at basis min(0, QUOTE) = 0.
-pub(super) fn green() -> (DatabaseFacts, VenueFacts) {
+pub(crate) fn green() -> (DatabaseFacts, VenueFacts) {
     let db = DatabaseFacts {
         month: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
         previous: Some(Decimal::ZERO),

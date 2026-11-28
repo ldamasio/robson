@@ -1088,11 +1088,21 @@ fn package5a_owners_stay_dormant_or_bounded() {
     let boundary = squeeze(&source("boundary.rs"));
     assert!(boundary.contains("sqlx::query(BOUNDS)"), "{boundary}");
     assert!(!boundary.contains("set_config"), "only the ledger's bounds: {boundary}");
-    // 8m-1 and 8m-3: S8-6's runs are read only by the cutover report's
-    // statement (no writer yet, 8m-4 and 8m-5), and the report is dormant:
-    // only its module declaration names it (8m-4 and 8m-6 call it).
-    assert_eq!(naming("venue_cutover"), only("cutover_report.sql"));
-    assert_eq!(outside("cutover_report", "cutover_report"), only("lib.rs"));
+    // 8m-1, 8m-3 and 8m-4: S8-6's runs are read by the cutover report's
+    // statement and written only by 8m-4's dormant tx1 (8m-5's completion
+    // follows); the report is named only by its module declaration and tx1,
+    // which declares nothing else and has no production caller (8m-6).
+    let cutover_tx = only("cutover_tx.rs");
+    let runs: BTreeSet<String> = ["cutover_report.sql", "cutover_tx.rs"].map(String::from).into();
+    assert_eq!(naming("venue_cutover"), runs);
+    let report_users: BTreeSet<String> = ["lib.rs", "cutover_tx.rs"].map(String::from).into();
+    assert_eq!(outside("cutover_report", "cutover_report"), report_users);
+    assert_eq!(outside("cutover_tx", "cutover_tx"), only("lib.rs"));
+    assert_eq!(naming("cutover_generation.sql"), cutover_tx);
+    assert_eq!(outside("tx1(", "cutover_tx"), none);
+    let tx1 = squeeze(&source("cutover_tx.rs"));
+    assert!(tx1.contains("sqlx::query(BOUNDS)"), "{tx1}");
+    assert_eq!(tx1.matches(".begin_with(").count(), 1, "{tx1}");
     // 8l-2: the barrier runs on its caller's connection, and neither it nor
     // the gate's invalidity marks has a production caller yet (8l-3, 8l-7,
     // 8l-8, 8n).

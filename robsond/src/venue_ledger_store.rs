@@ -234,7 +234,7 @@ fn commit_error(error: sqlx::Error) -> LedgerError {
     }
 }
 
-fn definite_commit_rejection(severity: sqlx::postgres::PgSeverity, code: &str) -> bool {
+pub(crate) fn definite_commit_rejection(severity: sqlx::postgres::PgSeverity, code: &str) -> bool {
     severity == sqlx::postgres::PgSeverity::Error && code.starts_with("23")
 }
 

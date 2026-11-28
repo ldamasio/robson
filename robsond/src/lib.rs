@@ -102,6 +102,10 @@ pub mod budget_basis_alarm;
 #[cfg(feature = "postgres")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod cutover_report;
+// ADR-0056 step 8m-4: the certificate's tx1, private and uncalled until 8m-6.
+#[cfg(feature = "postgres")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod cutover_tx;
 #[cfg(feature = "postgres")]
 pub mod db_session;
 #[cfg(feature = "postgres")]
