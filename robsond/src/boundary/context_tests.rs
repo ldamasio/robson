@@ -478,7 +478,8 @@ impl Rig {
     async fn read(&self, pool: &PgPool) -> Result<Result<BoundaryContext, Refusal>> {
         let mut tx = pool.begin().await?;
         sqlx::query(BOUNDS).execute(&mut *tx).await?;
-        let read = read_context(&mut tx, &self.accounting, january(), now(), ASSETS).await;
+        let key = robson_eventlog::certificate::participate(&mut tx).await?;
+        let read = read_context(&mut tx, &key, &self.accounting, january(), now(), ASSETS).await;
         tx.rollback().await?;
         Ok(read)
     }
@@ -507,7 +508,8 @@ async fn zero_base_yields_the_anchor_quote_b(pool: PgPool) -> Result<()> {
     let before = rig.written(&pool).await?;
     let mut tx = pool.begin().await?;
     sqlx::query(BOUNDS).execute(&mut *tx).await?;
-    let context = read_context(&mut tx, &rig.accounting, january(), now(), ASSETS).await?;
+    let key = robson_eventlog::certificate::participate(&mut tx).await?;
+    let context = read_context(&mut tx, &key, &rig.accounting, january(), now(), ASSETS).await?;
     ensure!(
         context.quote_b == dec!(1805) && context.activation.basis == Decimal::ZERO,
         "{context:?}"
@@ -598,9 +600,10 @@ async fn stalled_or_held_state_refuses_without_a_write(pool: PgPool) -> Result<(
     ensure!(held.written(&pool).await? == before);
     let mut tx = pool.begin().await?;
     sqlx::query(BOUNDS).execute(&mut *tx).await?;
+    let key = robson_eventlog::certificate::participate(&mut tx).await?;
     let february = NaiveDate::from_ymd_opt(2027, 2, 1).unwrap();
     let late = valid(utc("2027-02-01T00:05:00Z"));
-    let missing = read_context(&mut tx, &held.accounting, february, late, ASSETS).await;
+    let missing = read_context(&mut tx, &key, &held.accounting, february, late, ASSETS).await;
     ensure!(matches!(missing, Err(Refusal::NoSnapshot)), "{missing:?}");
     tx.rollback().await?;
     Ok(())

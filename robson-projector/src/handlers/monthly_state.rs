@@ -89,31 +89,6 @@ async fn write<'c>(
     Ok(written)
 }
 
-/// The reset's row: inserted, or the month's row overwritten; `guard` is
-/// appended to its `DO UPDATE` (8p-6's first reset adds one).
-fn reset_statement(guard: &str) -> String {
-    format!(
-        r#"
-        INSERT INTO monthly_state (
-            year, month, capital_base, carried_risk, realized_loss, trades_opened,
-            month_peak_net, monthly_budget_model, boundary_reset_at, created_at
-        )
-        VALUES (
-            $1, $2, $3, $4, 0, 0, 0,
-            {INHERIT_BUDGET_MODEL},
-            $5, $5
-        )
-        ON CONFLICT (year, month) DO UPDATE SET
-            capital_base = EXCLUDED.capital_base,
-            carried_risk = EXCLUDED.carried_risk,
-            realized_loss = 0,
-            trades_opened = 0,
-            month_peak_net = 0,
-            boundary_reset_at = EXCLUDED.boundary_reset_at
-        {guard}"#,
-    )
-}
-
 /// The reset's payload, its year and its month.
 fn reset_payload(envelope: &EventEnvelope) -> Result<(MonthBoundaryReset, i16, i16)> {
     let payload: MonthBoundaryReset =
@@ -141,11 +116,10 @@ pub(crate) async fn handle_month_boundary_reset<'c>(
     accounting: Option<&dyn AccountingStep>,
 ) -> Result<()> {
     let (payload, year, month) = reset_payload(envelope)?;
-    let statement = reset_statement("");
     write(
         on,
         accounting,
-        sqlx::query(&statement)
+        sqlx::query(include_str!("month_boundary_reset.sql"))
             .bind(year)
             .bind(month)
             .bind(payload.capital_base)
@@ -169,7 +143,6 @@ pub(crate) async fn handle_first_boundary_reset(
     accounting: &dyn AccountingStep,
 ) -> Result<bool> {
     let (payload, year, month) = reset_payload(envelope)?;
-    let statement = reset_statement("WHERE monthly_state.boundary_reset_at IS NULL");
     let mut tx = connection
         .begin()
         .instrument(
@@ -178,18 +151,19 @@ pub(crate) async fn handle_first_boundary_reset(
         .await?;
     let mut rollback_observation = RollbackObservation::new();
     step(&mut tx, Some(accounting)).await?;
-    let written = sqlx::query(&statement)
-        .bind(year)
-        .bind(month)
-        .bind(payload.capital_base)
-        .bind(payload.carried_positions_risk)
-        .bind(payload.timestamp)
-        .execute(&mut *tx)
-        .instrument(
-            tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 1_u64),
-        )
-        .await?
-        .rows_affected();
+    let written = sqlx::query(concat!(
+        include_str!("month_boundary_reset.sql"),
+        "WHERE monthly_state.boundary_reset_at IS NULL",
+    ))
+    .bind(year)
+    .bind(month)
+    .bind(payload.capital_base)
+    .bind(payload.carried_positions_risk)
+    .bind(payload.timestamp)
+    .execute(&mut *tx)
+    .instrument(tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 1_u64))
+    .await?
+    .rows_affected();
     if written == 1 {
         tx.commit()
             .instrument(

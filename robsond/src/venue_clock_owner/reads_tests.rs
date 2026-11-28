@@ -258,6 +258,7 @@ async fn exchange(
             "/api/v3/account" => Some((true, ACCOUNT)),
             "/api/v3/openOrders" | "/api/v3/openOrderList" => Some((true, "[]")),
             "/api/v3/exchangeInfo" => Some((false, EXCHANGE_INFO)),
+            "/api/v3/klines" => Some((false, "[]")),
             _ => None,
         };
         let held = wire.holds.iter().position(|on| on == path);

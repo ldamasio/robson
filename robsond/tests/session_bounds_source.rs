@@ -1069,7 +1069,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
             &tx2_rs,
             &completion,
             &completion_writes,
-            &"boundary/context.sql",
+            &"boundary/boundary_completion_context.sql",
             &"boundary/digest.sql",
         ])
         .chain(&writer)
@@ -1130,7 +1130,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // 8p-2 writes pending rows; 8p-5 locks its exact row and writes its
     // revision and carried legs; 8p-8 reads the revision and actual inputs.
     let names = |files: &[&str]| files.iter().map(|file| file.to_string()).collect::<BTreeSet<_>>();
-    let context = "boundary/context.sql";
+    let context = "boundary/boundary_completion_context.sql";
     let writes = "boundary/completion_writes.rs";
     let boundary_completion = "boundary/completion.rs";
     let validity = "boundary/validity_head.sql";
@@ -1166,10 +1166,8 @@ fn package5a_owners_stay_dormant_or_bounded() {
     );
     assert_eq!(naming("boundary_carried_legs"), only(writes));
     assert_eq!(naming("boundary_reopenings"), none);
-    assert_eq!(
-        naming("write_completion("),
-        names(&[writes, completion, completion_writes, boundary_completion])
-    );
+    assert_eq!(naming("write_completion("), names(&[completion, completion_writes]));
+    assert_eq!(naming("write_snapshot_completion("), names(&[writes, boundary_completion]));
     assert_eq!(outside("boundary::validity", "boundary/"), none);
     assert_eq!(outside("boundary::context", "boundary/"), none);
     assert!(squeeze(&source(writes)).contains("_key:&Participating"));
@@ -1224,10 +1222,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(outside("continue_run(", "cutover_tx"), only(certificate));
     assert_eq!(outside("tx2::", "cutover_tx"), only(certificate));
     assert_eq!(naming("exclude("), only(completion));
-    assert_eq!(
-        outside("write_completion(", "cutover_completion_writes"),
-        names(&[completion, writes, boundary_completion])
-    );
+    assert_eq!(outside("write_completion(", "cutover_completion_writes"), only(completion));
     assert_eq!(outside("CompletionInput", "cutover_tx"), only(certificate));
     assert_eq!(outside("cutover_certificate", "cutover_certificate"), {
         ["lib.rs", "api/cutover.rs"].map(String::from).into()

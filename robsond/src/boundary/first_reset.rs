@@ -34,7 +34,9 @@
 //! heals or appends. Crash point `BOUNDARY_AFTER_RESET_APPEND`: after the
 //! append's `COMMIT`, before the apply.
 use chrono::{DateTime, Datelike as _, NaiveDate, NaiveTime, SubsecRound as _, Utc};
-use robson_eventlog::{append::append_event_tx, ActorType, EventEnvelope, EventLogError};
+use robson_eventlog::{
+    append::append_event_tx, certificate::Participating, ActorType, EventEnvelope, EventLogError,
+};
 use robson_exec::order_journal::OrderJournal;
 use robson_projector::apply::apply_first_boundary_reset_on;
 use rust_decimal::Decimal;
@@ -457,21 +459,26 @@ pub(crate) async fn append(
     accounting: &BalanceAccounting,
     reset: &Reset<'_>,
 ) -> Result<Uuid, Failure> {
-    let work = async {
-        let mut held = LedgerConnection::new(pool.acquire().await?);
-        let (mut tx, key) = begin(&mut held).await?;
-        accounting.advance_participating(&mut tx, &key).await?;
-        let decided = guarded_append(&mut tx, accounting, reset).await?;
-        match decided {
-            Ok(_) => tx.commit().instrument(io(3)).await?,
-            Err(_) => tx.rollback().instrument(io(4)).await?,
-        }
-        held.finished = true;
-        let event_id = decided?;
-        robson_exec::crash_point!(BOUNDARY_AFTER_RESET_APPEND);
-        Ok::<_, Failure>(event_id)
-    };
-    job(Job::BoundaryFirstReset, bounded(work)).await
+    job(Job::BoundaryFirstReset, bounded(append_transaction(pool, accounting, reset))).await
+}
+
+async fn append_transaction(
+    pool: &PgPool,
+    accounting: &BalanceAccounting,
+    reset: &Reset<'_>,
+) -> Result<Uuid, Failure> {
+    let mut held = LedgerConnection::new(pool.acquire().await?);
+    let (mut tx, key) = begin(&mut held).await?;
+    accounting.advance_participating(&mut tx, &key).await?;
+    let decided = guarded_append(&mut tx, &key, accounting, reset).await?;
+    match decided {
+        Ok(_) => tx.commit().instrument(io(3)).await?,
+        Err(_) => tx.rollback().instrument(io(4)).await?,
+    }
+    held.finished = true;
+    let event_id = decided?;
+    robson_exec::crash_point!(BOUNDARY_AFTER_RESET_APPEND);
+    Ok(event_id)
 }
 
 /// The guard, `E(B)`, the append and the pointers on the append's
@@ -479,6 +486,7 @@ pub(crate) async fn append(
 /// back; a database error is `Err`, and the connection is retired.
 async fn guarded_append(
     tx: &mut Transaction<'_, Postgres>,
+    _key: &Participating,
     accounting: &BalanceAccounting,
     reset: &Reset<'_>,
 ) -> Result<Result<Uuid, Refusal>, Failure> {

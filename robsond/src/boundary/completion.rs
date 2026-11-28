@@ -38,7 +38,7 @@ use tracing::Instrument as _;
 use super::{
     begin,
     completion_writes::{
-        self, write_completion, Completion, Digest, LegEvidence, RevisionEvidence, Written,
+        self, write_snapshot_completion, Completion, Digest, LegEvidence, RevisionEvidence, Written,
     },
     context::{self, qualify_clock, read_context, BoundaryContext},
     io,
@@ -140,7 +140,9 @@ pub(crate) async fn complete(
     let work = transact(pool, accounting, gate, attempt, now, &committing);
     let written = tokio::time::timeout(DEADLINE, work).await.unwrap_or_else(|_| {
         Err(match committing.load(Ordering::Relaxed) {
-            true => Refusal::Uncertain("COMMIT unanswered within the client deadline".into()),
+            true => {
+                Refusal::Uncertain("commit acknowledgement exceeded the client deadline".into())
+            },
             false => Refusal::Deadline,
         })
     })?;
@@ -162,7 +164,8 @@ async fn transact(
     let (mut tx, key) = begin(&mut held).await?;
     let version = accounting.advance_participating(&mut tx, &key).await?;
     let version = version.ok_or(Refusal::NoAccountingRow)?;
-    let context = read_context(&mut tx, accounting, attempt.month, now, attempt.assets).await?;
+    let context =
+        read_context(&mut tx, &key, accounting, attempt.month, now, attempt.assets).await?;
     let read = read_leg_facts(&mut tx, accounting.tenant_id, &accounting.venue, attempt.month);
     let mut candidates = read.instrument(io(1)).await?;
     let digest = read_digest(&mut tx, accounting, &context).await?;
@@ -198,7 +201,7 @@ async fn transact(
         legs: &legs,
         evidence: &evidence,
     };
-    let written = write_completion(&mut tx, &key, accounting, &completion).await?;
+    let written = write_snapshot_completion(&mut tx, &key, accounting, &completion).await?;
     committing.store(true, Ordering::Relaxed);
     tx.commit().instrument(io(3)).await.map_err(|error| match commit_error(error) {
         LedgerError::Uncertain(reason) => Refusal::Uncertain(reason),

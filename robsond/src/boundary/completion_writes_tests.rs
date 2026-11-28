@@ -572,7 +572,9 @@ impl Rig {
         let version = self.accounting.advance_participating(&mut tx, &key).await?;
         let mut context = match given {
             Some(context) => context.clone(),
-            None => read_context(&mut tx, &self.accounting, january(), valid(at), ASSETS).await?,
+            None => {
+                read_context(&mut tx, &key, &self.accounting, january(), valid(at), ASSETS).await?
+            },
         };
         tamper(&mut context);
         let k = context.boundary(mark).expect("the context's mark");
@@ -586,7 +588,7 @@ impl Rig {
             legs: &[],
             evidence: &evidence,
         };
-        let written = write_completion(&mut tx, &key, &self.accounting, &completion).await;
+        let written = write_snapshot_completion(&mut tx, &key, &self.accounting, &completion).await;
         match written {
             Ok(_) => tx.commit().await?,
             Err(_) => tx.rollback().await?,
@@ -779,7 +781,8 @@ async fn carried_legs_land_in_one_insert_with_their_values(pool: PgPool) -> Resu
                 legs: &legs,
                 evidence: &evidence,
             };
-            let written = write_completion(&mut tx, &key, &rig.accounting, &completion).await;
+            let written =
+                write_snapshot_completion(&mut tx, &key, &rig.accounting, &completion).await;
             match written {
                 Ok(_) => tx.commit().await?,
                 Err(_) => tx.rollback().await?,
@@ -918,12 +921,13 @@ async fn first_boundary_validity_requires_the_exact_reset(pool: PgPool) -> Resul
     sqlx::query(BOUNDS).execute(&mut *tx).await?;
     let key = participate(&mut tx).await?;
     let version = rig.accounting.advance_participating(&mut tx, &key).await?.unwrap();
-    let context = read_context(&mut tx, &rig.accounting, january(), valid(now), ASSETS).await?;
+    let context =
+        read_context(&mut tx, &key, &rig.accounting, january(), valid(now), ASSETS).await?;
     let mark = dec!(97000.5);
     let computed = snapshot(context.quote_b, &[], &context.boundary(mark).unwrap()).unwrap();
     let mut evidence = evidence(now, rig.sample, version);
     evidence.digest = Digest { fills: 0, flows: 0, legs: 0 };
-    write_completion(&mut tx, &key, &rig.accounting, &Completion {
+    write_snapshot_completion(&mut tx, &key, &rig.accounting, &Completion {
         context: &context,
         mark,
         candidates: &[],

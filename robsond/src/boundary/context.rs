@@ -14,6 +14,7 @@
 //! activation basis changes none of it: `quote_B` is `E(B)` (ZB test 4).
 use chrono::{DateTime, Datelike as _, NaiveDate, NaiveTime, TimeDelta, Utc};
 use robson_domain::MonthlyBudgetModel;
+use robson_eventlog::certificate::Participating;
 use robson_exec::{
     boundary_carry::{Boundary, RobsonTime},
     venue_ledger::{ClockVerdict, LedgerError},
@@ -32,8 +33,9 @@ use crate::{
     },
 };
 
-/// The statement; `context.sql` documents its parameters and rows.
-pub(crate) const CONTEXT: &str = include_str!("context.sql");
+/// The statement; `boundary_completion_context.sql` documents its parameters
+/// and rows.
+pub(crate) const CONTEXT: &str = include_str!("boundary_completion_context.sql");
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Refusal {
@@ -275,6 +277,7 @@ pub(crate) fn qualify_cash(scoped: &Scoped, cash: &CashState) -> Result<Decimal,
 /// writes, so on a refusal the caller rolls back with nothing to undo.
 pub(crate) async fn read_context(
     connection: &mut PgConnection,
+    _key: &Participating,
     accounting: &BalanceAccounting,
     month: NaiveDate,
     now: RobsonTime,

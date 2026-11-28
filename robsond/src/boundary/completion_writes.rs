@@ -223,7 +223,7 @@ struct Prepared {
 /// statement; then the revision, the legs when any, and the conditional
 /// completion, each held to its row count. `Ok` is the only answer under
 /// which the caller may commit.
-pub(crate) async fn write_completion(
+pub(crate) async fn write_snapshot_completion(
     connection: &mut PgConnection,
     _key: &Participating,
     accounting: &BalanceAccounting,
