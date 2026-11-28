@@ -6,11 +6,13 @@
 //! another writer's bump at a zero basis never standing in for the apply; the
 //! apply's receipt landing with its bump or not at all, and a dropped apply
 //! COMMIT answer reconciled by the resume without a suspension (8m-4 PLAN-r2
-//! split C); tx2b only from v₁ + 1; a suspended stream and a completing
-//! certificate refusing with nothing written; abandonment leaving the
-//! activation pending and a second run writing its own rows; the statement
-//! counts; and, in crash-points builds, a kill at each 8m-4 crash point then a
-//! resume.
+//! split C); a receipt not naming exactly the run, its event, stream, tenant
+//! and seq, and anchor or activation rows not exactly the run's, each
+//! abandoning with its own reason and nothing written; tx2b only from v₁ + 1; a
+//! suspended stream and a completing certificate refusing with nothing written;
+//! abandonment leaving the activation pending and a second run writing its own
+//! rows; the statement counts; and, in crash-points builds, a kill at each 8m-4
+//! crash point then a resume.
 use anyhow::{anyhow, ensure, Context as _, Result};
 use robson_exec::venue::VenueId;
 use robson_testkit::db_proxy::{DbProxy, ProxyMode};
@@ -193,6 +195,207 @@ impl Tx2Rig {
         .await?;
         Ok(())
     }
+
+    /// A new run taken by the real tx2 steps to `stage`: its exact event
+    /// appended (`Apply`, v₁), then applied with its receipt (`Anchor`,
+    /// v₁ + 1), then anchored (`Done`, v₁ + 2).
+    async fn staged(&self, stage: Stage) -> Result<(StoredRun, Rebuilt, Uuid)> {
+        ensure!(stage != Stage::Append, "a staged run has its exact append");
+        let run = self.run().await?;
+        let rebuilt = rebuild(self.rig.tenant(), &run)?;
+        let Appended::New(event_id) =
+            tx2a(self.ctx(), &run, &rebuilt, &AtomicBool::new(false)).await?
+        else {
+            return Err(anyhow!("tx2a appended nothing"));
+        };
+        if stage != Stage::Apply {
+            apply(self.ctx(), &run, &rebuilt, event_id).await?;
+        }
+        if stage == Stage::Done {
+            anchor(self.ctx(), &run).await?;
+        }
+        let (bumps, _, applied) = stage.deltas();
+        ensure!(self.version().await? == run.v1 + bumps, "{stage:?}");
+        ensure!(self.receipts(run.cutover_id).await?.len() == usize::from(applied), "{stage:?}");
+        Ok((run, rebuilt, event_id))
+    }
+
+    /// Run `run`'s receipt of `event_id` altered by `mutation`: another
+    /// seq, stream, event, run or tenant; a second receipt of the run beside
+    /// it; or deleted. Exactly one row changes.
+    async fn mutate_receipt(&self, run: &StoredRun, event_id: Uuid, mutation: &str) -> Result<()> {
+        let name = receipt_name(run.cutover_id, event_id);
+        let rename =
+            "UPDATE projection_checkpoints SET projection_name = $2 WHERE projection_name = $1";
+        let query = match mutation {
+            "seq" => sqlx::query(
+                "UPDATE projection_checkpoints SET last_seq = last_seq + 1 WHERE projection_name = $1",
+            )
+            .bind(name),
+            "stream" => sqlx::query(
+                "UPDATE projection_checkpoints SET stream_key = stream_key || ':other'
+                 WHERE projection_name = $1",
+            )
+            .bind(name),
+            "event" => sqlx::query(rename)
+                .bind(name)
+                .bind(receipt_name(run.cutover_id, Uuid::now_v7())),
+            "run" => sqlx::query(rename).bind(name).bind(receipt_name(Uuid::now_v7(), event_id)),
+            "tenant" => sqlx::query(
+                "UPDATE projection_checkpoints SET tenant_id = $2 WHERE projection_name = $1",
+            )
+            .bind(name)
+            .bind(Uuid::now_v7()),
+            "extra" => sqlx::query(
+                "INSERT INTO projection_checkpoints (projection_name, tenant_id, stream_key, last_seq)
+                 SELECT $2, tenant_id, stream_key, last_seq FROM projection_checkpoints
+                 WHERE projection_name = $1",
+            )
+            .bind(name)
+            .bind(receipt_name(run.cutover_id, Uuid::now_v7())),
+            "missing" => {
+                sqlx::query("DELETE FROM projection_checkpoints WHERE projection_name = $1").bind(name)
+            },
+            _ => return Err(anyhow!("no receipt mutation {mutation}")),
+        };
+        let changed = query.execute(&self.rig.pool).await?.rows_affected();
+        ensure!(changed == 1, "{mutation}: {changed} rows");
+        Ok(())
+    }
+
+    /// A receipt row written beside the apply, at this tenant.
+    async fn plant_receipt(&self, name: &str, stream: &str, seq: i64) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO projection_checkpoints (projection_name, tenant_id, stream_key, last_seq)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(name)
+        .bind(self.rig.tenant())
+        .bind(stream)
+        .bind(seq)
+        .execute(&self.rig.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Run `id`'s cutover anchor written beside tx2b, at `quote` (as text)
+    /// or else the run's quote total.
+    async fn plant_anchor(&self, id: Uuid, quote: Option<&str>) -> Result<()> {
+        let planted = sqlx::query(
+            "INSERT INTO cash_anchors (anchor_id, tenant_id, venue_id, kind, cutover_id, quote)
+             SELECT gen_random_uuid(), tenant_id, venue_id, 'cutover', cutover_id,
+                 COALESCE($2::NUMERIC, quote_total)
+             FROM venue_cutovers WHERE cutover_id = $1",
+        )
+        .bind(id)
+        .bind(quote)
+        .execute(&self.rig.pool)
+        .await?
+        .rows_affected();
+        ensure!(planted == 1);
+        Ok(())
+    }
+
+    /// Run `id`'s pending activation basis written beside tx2b, `months_back`
+    /// before the run's month, at `previous` and `quote` (as text, else the
+    /// run's quote total), its basis their least as the CHECK requires.
+    async fn plant_activation(
+        &self,
+        id: Uuid,
+        months_back: i32,
+        previous: &str,
+        quote: Option<&str>,
+    ) -> Result<()> {
+        let planted = sqlx::query(
+            "INSERT INTO activation_bases (tenant_id, venue_id, cutover_id, month, previous_basis,
+                 quote_total, basis, state, created_at)
+             SELECT tenant_id, venue_id, cutover_id, (month - make_interval(months => $2))::DATE,
+                 $3::NUMERIC, COALESCE($4::NUMERIC, quote_total),
+                 LEAST($3::NUMERIC, COALESCE($4::NUMERIC, quote_total)), 'pending', now()
+             FROM venue_cutovers WHERE cutover_id = $1",
+        )
+        .bind(id)
+        .bind(months_back)
+        .bind(previous)
+        .bind(quote)
+        .execute(&self.rig.pool)
+        .await?
+        .rows_affected();
+        ensure!(planted == 1);
+        Ok(())
+    }
+
+    /// Everything a refusal must leave as it found it: the version, the
+    /// month's row, every checkpoint of any projection or tenant, the
+    /// tenant's anchors and activation bases (whole rows) and its events.
+    async fn durable(&self) -> Result<Durable> {
+        let tenant = self.rig.tenant();
+        let checkpoints = sqlx::query_as(
+            "SELECT projection_name, tenant_id, stream_key, last_seq FROM projection_checkpoints
+             ORDER BY projection_name, tenant_id, stream_key",
+        )
+        .fetch_all(&self.rig.pool)
+        .await?;
+        let anchors = sqlx::query_scalar(
+            "SELECT to_jsonb(a)::TEXT FROM cash_anchors a WHERE tenant_id = $1 ORDER BY anchor_id",
+        )
+        .bind(tenant)
+        .fetch_all(&self.rig.pool)
+        .await?;
+        let bases = sqlx::query_scalar(
+            "SELECT to_jsonb(b)::TEXT FROM activation_bases b WHERE tenant_id = $1 ORDER BY cutover_id",
+        )
+        .bind(tenant)
+        .fetch_all(&self.rig.pool)
+        .await?;
+        let events = sqlx::query_scalar("SELECT count(*) FROM event_log WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&self.rig.pool)
+            .await?;
+        Ok(Durable {
+            version: self.version().await?,
+            month: self.month().await?,
+            checkpoints,
+            anchors,
+            bases,
+            events,
+        })
+    }
+
+    /// `refused` abandoned `run` for exactly `reason` and wrote nothing else:
+    /// `before` unchanged, no stream suspended.
+    async fn abandoned(
+        &self,
+        case: &str,
+        run: &StoredRun,
+        refused: Result<Tx2Done, Tx2Refusal>,
+        reason: AbandonReason,
+        before: &Durable,
+    ) -> Result<()> {
+        ensure!(
+            matches!(refused, Err(Tx2Refusal::Abandoned(actual)) if actual == reason),
+            "{case}: {refused:?}, not {reason}"
+        );
+        self.settled().await?;
+        let state = self.state(run.cutover_id).await?;
+        ensure!(state == ("abandoned".into(), Some(reason.as_str().into())), "{case}: {state:?}");
+        let after = self.durable().await?;
+        ensure!(after == *before, "{case}: {before:#?} became {after:#?}");
+        let key = rebuild(self.rig.tenant(), run)?.stream_key;
+        ensure!(!self.streams.is_suspended(&key), "{case}");
+        Ok(())
+    }
+}
+
+/// [`Tx2Rig::durable`]'s facts.
+#[derive(Debug, PartialEq)]
+struct Durable {
+    version: i64,
+    month: (String, String),
+    checkpoints: Vec<(String, Uuid, String, i64)>,
+    anchors: Vec<String>,
+    bases: Vec<String>,
+    events: i64,
 }
 
 /// From empty Spot tables (no accounting row before tx1, v₁ = 0), tx2 leaves
@@ -492,6 +695,190 @@ async fn a_foreign_bump_at_zero_never_substitutes_for_the_apply(pool: PgPool) ->
         ensure!(t.recalibrations(run.command_id).await? == [event_id], "{path}");
         ensure!(!t.streams.is_suspended(&rebuilt.stream_key), "{path}");
     }
+    Ok(())
+}
+
+/// 8m-4 PLAN-r2 `a_receipt_must_name_the_exact_run_event_and_sequence`. At
+/// v₁ + 1 (the real apply landed) and v₁ + 2 (tx2b too), the run's one
+/// receipt no longer names exactly the run, its event, the event's stream,
+/// tenant and seq, has a second receipt of the run beside it, or is gone.
+/// The resume abandons `check_failed` for a receipt of the run that is not
+/// its event's (another seq, stream or event, or two) and `version_mismatch`
+/// when the tenant holds no receipt of the run (another run's name, another
+/// tenant, deleted); tx2b called directly at v₁ + 1 finds no witness and
+/// abandons `version_mismatch`. At v₁ a receipt of the exact event abandons
+/// the resume `version_mismatch` and tx2a `check_failed`; the exact append
+/// bumped twice by another writer is no v₁ + 2; and a receipt at a
+/// conflicting seq is never reused: the apply's insert fails definitely and
+/// suspends the stream. Each refusal leaves the version, the month row,
+/// every checkpoint, anchor, activation basis and event as it found them.
+/// Controls: the same fixture's exact receipt is accepted at both stages.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_receipt_must_name_the_exact_run_event_and_sequence(pool: PgPool) -> Result<()> {
+    use AbandonReason::{CheckFailed, VersionMismatch};
+    let t = Tx2Rig::new(pool).await?;
+    for stage in [Stage::Anchor, Stage::Done] {
+        let (run, rebuilt, event_id) = t.staged(stage).await?;
+        let receipts = t.receipts(run.cutover_id).await?;
+        let name = receipt_name(run.cutover_id, event_id);
+        let exact = (name, t.rig.tenant(), rebuilt.stream_key, t.seq(event_id).await?);
+        ensure!(receipts == [exact], "{stage:?}: {receipts:?}");
+        let done = resume(t.ctx(), t.input(), Some(run.cutover_id)).await?;
+        ensure!(
+            done.version == run.v1 + 2 && t.rows(run.cutover_id).await? == (1, 1),
+            "{stage:?}"
+        );
+        ensure!(abandon(&t.rig.pool, run.cutover_id, AbandonReason::Operator).await?);
+    }
+
+    let mutations = [
+        ("seq", CheckFailed),
+        ("stream", CheckFailed),
+        ("event", CheckFailed),
+        ("extra", CheckFailed),
+        ("run", VersionMismatch),
+        ("tenant", VersionMismatch),
+        ("missing", VersionMismatch),
+    ];
+    for stage in [Stage::Anchor, Stage::Done] {
+        for (mutation, classified) in mutations {
+            for path in ["resume", "anchor"] {
+                // At v₁ + 2 tx2b's own bump refuses first; beside the exact
+                // receipt a second one leaves tx2b's witness in place, and only
+                // the classification reads every receipt of the run.
+                if path == "anchor" && (stage == Stage::Done || mutation == "extra") {
+                    continue;
+                }
+                let case = format!("{stage:?} {mutation} {path}");
+                let (run, _, event_id) = t.staged(stage).await?;
+                t.mutate_receipt(&run, event_id, mutation).await?;
+                let before = t.durable().await?;
+                let (refused, reason) = match path {
+                    "resume" => {
+                        (resume(t.ctx(), t.input(), Some(run.cutover_id)).await, classified)
+                    },
+                    _ => (anchor(t.ctx(), &run).await, VersionMismatch),
+                };
+                t.abandoned(&case, &run, refused, reason, &before).await?;
+            }
+        }
+    }
+
+    // At v₁ no apply of the run has landed, so no receipt can stand for one.
+    for path in ["resume", "continue"] {
+        let (run, rebuilt, event_id) = t.staged(Stage::Apply).await?;
+        let name = receipt_name(run.cutover_id, event_id);
+        t.plant_receipt(&name, &rebuilt.stream_key, t.seq(event_id).await?).await?;
+        let before = t.durable().await?;
+        let (refused, reason) = match path {
+            "resume" => (resume(t.ctx(), t.input(), Some(run.cutover_id)).await, VersionMismatch),
+            _ => (continue_run(t.ctx(), run.cutover_id).await, CheckFailed),
+        };
+        t.abandoned(&format!("v1 receipt {path}"), &run, refused, reason, &before)
+            .await?;
+    }
+    // Two foreign bumps over the exact append: v₁ + 2 without the receipt.
+    let (run, _, _) = t.staged(Stage::Apply).await?;
+    t.bump(2).await?;
+    let before = t.durable().await?;
+    let refused = resume(t.ctx(), t.input(), Some(run.cutover_id)).await;
+    t.abandoned("v1 + 2 foreign", &run, refused, VersionMismatch, &before).await?;
+
+    // A receipt already at the run's key with another seq: the apply's
+    // insert-only receipt fails the whole apply; nothing is reused.
+    let (run, rebuilt, event_id) = t.staged(Stage::Apply).await?;
+    let name = receipt_name(run.cutover_id, event_id);
+    t.plant_receipt(&name, &rebuilt.stream_key, t.seq(event_id).await? + 1).await?;
+    let before = t.durable().await?;
+    let failed = apply(t.ctx(), &run, &rebuilt, event_id).await;
+    ensure!(matches!(failed, Err(Tx2Refusal::ApplyFailed(_))), "{failed:?}");
+    t.settled().await?;
+    ensure!(t.durable().await? == before);
+    ensure!(t.streams.is_suspended(&rebuilt.stream_key));
+    ensure!(t.state(run.cutover_id).await? == ("pending".into(), None));
+    Ok(())
+}
+
+/// 8m-4 PLAN-r2 `anchor_mutations_refuse_the_wrong_rows`. A first run ends
+/// at v₁ + 2 with exactly its rows (the control) and is abandoned, so every
+/// later run shares the venue with correct rows of another run at the same
+/// amounts. Then, at v₁ + 1 after the real apply, the run's rows are
+/// written beside tx2b: an anchor at another quote or the same quote
+/// rescaled; an activation basis at another quote total, a rescaled previous
+/// basis and basis, or the previous month. tx2b called directly and the
+/// resume's tx2b each abandon `check_failed`, their own inserts rolled back.
+/// The account's uid no longer the run's abandons the resume
+/// `report_changed`; the run's receipt deleted abandons tx2b
+/// `version_mismatch`; the month base moved off the basis abandons it
+/// `generation_changed`. Each leaves the version at v₁ + 1, every
+/// checkpoint, anchor, activation basis and event as it found them.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn anchor_mutations_refuse_the_wrong_rows(pool: PgPool) -> Result<()> {
+    use AbandonReason::CheckFailed;
+    let t = Tx2Rig::new(pool).await?;
+    let (first, _, _) = t.staged(Stage::Done).await?;
+    ensure!(t.rows(first.cutover_id).await? == (1, 1));
+    ensure!(abandon(&t.rig.pool, first.cutover_id, AbandonReason::Operator).await?);
+
+    let planted: [(&str, Option<&str>, Option<(i32, &str, Option<&str>)>); 5] = [
+        ("anchor quote", Some("2100"), None),
+        ("anchor rescaled quote", Some("2100.12345678910"), None),
+        ("activation quote", None, Some((0, "0", Some("2100")))),
+        ("activation rescaled basis", None, Some((0, "0.0", None))),
+        ("activation month", None, Some((1, "0", None))),
+    ];
+    for (mutation, anchor_quote, activation) in planted {
+        for path in ["anchor", "resume"] {
+            let case = format!("{mutation} {path}");
+            let (run, _, _) = t.staged(Stage::Anchor).await?;
+            t.plant_anchor(run.cutover_id, anchor_quote).await?;
+            if let Some((months_back, previous, quote)) = activation {
+                t.plant_activation(run.cutover_id, months_back, previous, quote).await?;
+            }
+            let before = t.durable().await?;
+            let refused = match path {
+                "anchor" => anchor(t.ctx(), &run).await,
+                _ => resume(t.ctx(), t.input(), Some(run.cutover_id)).await,
+            };
+            t.abandoned(&case, &run, refused, CheckFailed, &before).await?;
+            let rows = t.rows(run.cutover_id).await?;
+            ensure!(rows == (1, i64::from(activation.is_some())), "{case}: {rows:?}");
+        }
+    }
+
+    let mut venue = crate::cutover_report::tests::green().1;
+    venue.account.as_mut().map_err(|error| anyhow!("{error}"))?.uid = "7654321".into();
+    let (run, _, _) = t.staged(Stage::Anchor).await?;
+    let before = t.durable().await?;
+    let input = ResumeInput { venue: &venue, ..t.input() };
+    let refused = resume(t.ctx(), input, Some(run.cutover_id)).await;
+    t.abandoned("uid", &run, refused, AbandonReason::ReportChanged, &before).await?;
+
+    let (run, _, event_id) = t.staged(Stage::Anchor).await?;
+    t.mutate_receipt(&run, event_id, "missing").await?;
+    let before = t.durable().await?;
+    let refused = anchor(t.ctx(), &run).await;
+    t.abandoned("receipt", &run, refused, AbandonReason::VersionMismatch, &before)
+        .await?;
+
+    // Last: the month's base stays off the basis for any later run's tx1.
+    let (run, _, _) = t.staged(Stage::Anchor).await?;
+    let moved = sqlx::query(
+        "UPDATE monthly_state SET capital_base = 1
+         WHERE (year, month) = (EXTRACT(YEAR FROM $1::DATE)::SMALLINT, EXTRACT(MONTH FROM $1::DATE)::SMALLINT)",
+    )
+    .bind(run.month)
+    .execute(&t.rig.pool)
+    .await?
+    .rows_affected();
+    ensure!(moved == 1);
+    let before = t.durable().await?;
+    let refused = anchor(t.ctx(), &run).await;
+    t.abandoned("basis", &run, refused, AbandonReason::GenerationChanged, &before)
+        .await?;
+    ensure!(t.version().await? == run.v1 + 1 && t.rows(run.cutover_id).await? == (0, 0));
     Ok(())
 }
 
