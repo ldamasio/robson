@@ -569,10 +569,16 @@ async fn a_lost_completion_ack_is_uncertain_and_reads_complete(pool: PgPool) -> 
     proxy.enable_query_trace(32);
     proxy.set_mode(ProxyMode::DropCommitAckOf("INSERT INTO public.venue_accounts"));
     let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let tally = tracing_subscriber::registry().with(IoCount(count.clone()));
+    // tracing-core 0.1.36's JustOne callsite path asks the registering
+    // thread's default. An unobserved peer can otherwise cache NEVER while
+    // this local tally is the only registered dispatcher; retain a second
+    // registered, never-installed dispatcher until the real one drops.
+    let registration_guard = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let tally = tracing::Dispatch::new(tracing_subscriber::registry().with(IoCount(count.clone())));
     let lost = enter(t.on(&proxied), t.input(), &t.run, &observations, &Holds(true))
         .with_subscriber(tally)
         .await;
+    drop(registration_guard);
     ensure!(
         matches!(lost, Err(CompletionRefusal::Uncertain(id)) if id == t.run.cutover_id),
         "{lost:?}"
@@ -580,7 +586,8 @@ async fn a_lost_completion_ack_is_uncertain_and_reads_complete(pool: PgPool) -> 
     ensure!(proxy.stats().commit_acks_dropped == 1 && proxy.mode() == ProxyMode::Pass);
     let queries = proxy.query_trace();
     let commands: Vec<_> = queries.iter().map(|q| q.trim()).filter(|q| !q.is_empty()).collect();
-    ensure!(commands.len() == 8 && count.load(Ordering::Relaxed) == 8, "{commands:#?}");
+    let spans = count.load(Ordering::Relaxed);
+    ensure!(commands.len() == 8 && spans == 8, "spans {spans}: {commands:#?}");
     ensure!(commands[0] == "BEGIN ISOLATION LEVEL READ COMMITTED");
     ensure!(commands[2] == robson_eventlog::certificate::EXCLUSIVE);
     ensure!(commands[5].contains("INSERT INTO public.venue_accounts"));
