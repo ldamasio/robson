@@ -101,7 +101,15 @@ pub(crate) struct ClockOwner {
     requests: Arc<on_demand::Requests>,
     /// The pause keeper's pool and tenant (a non-trading owner's).
     keeper: Option<(sqlx::PgPool, Uuid)>,
+    /// The reads' four in-flight slots and two blocking permits (PLAN §6.6,
+    /// §6.7), apart from the sampler's one; the closing joins them all.
+    reads_in_flight: Arc<Semaphore>,
+    read_workers: Arc<Semaphore>,
 }
+
+/// At most four reads in flight, on two blocking permits (PLAN §6.7).
+const READS_IN_FLIGHT: u32 = 4;
+const READ_WORKERS: u32 = 2;
 
 /// What a TIME cycle is for (PLAN §6.6): the minute's scheduled sample, or one
 /// a reader asked for, bounded by its caller's absolute deadline.
@@ -159,6 +167,8 @@ impl ClockOwner {
             first: Duration::ZERO,
             requests: Arc::default(),
             keeper: None,
+            reads_in_flight: Arc::new(Semaphore::new(READS_IN_FLIGHT as usize)),
+            read_workers: Arc::new(Semaphore::new(READ_WORKERS as usize)),
         })
     }
 
@@ -199,6 +209,8 @@ impl ClockOwner {
             state: Arc::clone(&self.state),
             cancel: self.cancel.clone(),
             requests: Arc::clone(&self.requests),
+            reads_in_flight: Arc::clone(&self.reads_in_flight),
+            read_workers: Arc::clone(&self.read_workers),
         }
     }
 

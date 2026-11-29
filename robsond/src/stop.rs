@@ -389,16 +389,18 @@ pub(crate) async fn stop_when_asked_with_clock(
     close: impl FnOnce(),
     marker: Option<Box<dyn StopMarker>>,
     clock: Option<Arc<crate::venue_clock_owner::ClockClosing>>,
+    certificate: Option<Arc<crate::cutover_certificate::CutoverCertificate>>,
     timings: StopTimings,
 ) -> StopReport {
     let asked_at = stop.asked().await;
     log_requested(&stop, asked_at);
-    let report = run_stop_with_clock(
+    let report = run_stop_with_participants(
         &journal,
         asked_at,
         close,
         marker.as_deref(),
         clock.as_deref(),
+        certificate.as_deref(),
         timings,
     )
     .await;
@@ -413,13 +415,26 @@ fn log_closing(draining: Duration) {
     info!(draining_ms = draining.as_millis(), "Stop: closing");
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(test, feature = "postgres"))]
 pub(crate) async fn run_stop_with_clock(
     journal: &OrderJournal,
     asked_at: Instant,
     close: impl FnOnce(),
     marker: Option<&dyn StopMarker>,
     clock: Option<&crate::venue_clock_owner::ClockClosing>,
+    timings: StopTimings,
+) -> StopReport {
+    run_stop_with_participants(journal, asked_at, close, marker, clock, None, timings).await
+}
+
+#[cfg(feature = "postgres")]
+async fn run_stop_with_participants(
+    journal: &OrderJournal,
+    asked_at: Instant,
+    close: impl FnOnce(),
+    marker: Option<&dyn StopMarker>,
+    clock: Option<&crate::venue_clock_owner::ClockClosing>,
+    certificate: Option<&crate::cutover_certificate::CutoverCertificate>,
     timings: StopTimings,
 ) -> StopReport {
     let deadline = asked_at + timings.deadline;
@@ -437,6 +452,13 @@ pub(crate) async fn run_stop_with_clock(
         Some(clock) => clock.join(deadline).await,
         None => true,
     };
+    // Finish the certificate before the final flush. A failed apply may
+    // still queue a suspension or incident while the worker winds down.
+    let joined = joined
+        && match certificate {
+            Some(certificate) => certificate.join(deadline).await,
+            None => true,
+        };
     let (result, marker) = if !joined {
         (
             if Instant::now() >= deadline {
@@ -664,8 +686,16 @@ mod tests {
             let stop = StopRequest::default();
             stop.ask();
             let report = if clock_aware {
-                stop_when_asked_with_clock(stop, journal, || {}, None, None, StopTimings::default())
-                    .await
+                stop_when_asked_with_clock(
+                    stop,
+                    journal,
+                    || {},
+                    None,
+                    None,
+                    None,
+                    StopTimings::default(),
+                )
+                .await
             } else {
                 stop_when_asked(stop, journal, || {}, None, StopTimings::default()).await
             };
@@ -801,6 +831,94 @@ mod tests {
         let report =
             run_stop(&journal, Instant::now(), || {}, Some(&marker), StopTimings::default()).await;
         assert_eq!(report.result, StopResult::Latched);
+        assert_eq!(marker.marked.load(Ordering::SeqCst), 0);
+    }
+
+    /// The cutover worker can report a failed apply as it winds down.
+    /// The stop must include that evidence in its final flush and checks.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(start_paused = true)]
+    async fn cutover_worker_is_joined_before_final_flush_and_marker() {
+        use std::sync::Arc;
+
+        use robson_exec::{gate::IncidentReason, venue::AccountKind};
+        use uuid::Uuid;
+
+        use crate::{
+            balance_accounting::{BalanceAccounting, GenerationCell},
+            cutover_certificate::{CutoverCertificate, CutoverEvidence},
+            cutover_report::{
+                tests::{green, symbol},
+                VenueFacts,
+            },
+            event_streams::EventStreams,
+            venue_clock_http::TimeError,
+            venue_clock_owner::reads::ReadReceipt,
+        };
+
+        struct NoReads;
+        #[async_trait::async_trait]
+        impl CutoverEvidence for NoReads {
+            async fn venue(&self) -> VenueFacts {
+                green().1
+            }
+
+            async fn account(&self, _: Instant) -> Result<ReadReceipt, TimeError> {
+                Err(TimeError::Closing)
+            }
+
+            fn still_holds(&self, _: &ReadReceipt) -> Result<(), TimeError> {
+                Err(TimeError::Closing)
+            }
+        }
+
+        let (backend, journal) = stub_journal();
+        let marker = Marker::default();
+        let spot = VenueId::new(VenueId::BINANCE_SPOT);
+        let accounting = BalanceAccounting::for_daemon(
+            AccountKind::BalanceAccount,
+            Uuid::now_v7(),
+            &spot,
+            &GenerationCell::default(),
+        )
+        .unwrap();
+        let stop = StopRequest::default();
+        let certificate = CutoverCertificate::new(
+            crate::capability::worker_venue::disconnected_pool(),
+            accounting,
+            Uuid::now_v7(),
+            symbol(),
+            Arc::clone(&journal),
+            Arc::new(EventStreams::default()),
+            Arc::new(NoReads),
+            stop.clone(),
+        );
+        let closing = Arc::new(tokio::sync::Notify::new());
+        *certificate.worker.lock().unwrap() = Some(tokio::spawn({
+            let closing = Arc::clone(&closing);
+            let journal = Arc::clone(&journal);
+            async move {
+                closing.notified().await;
+                journal.gate().record(IncidentReason::UncertainOutcome);
+            }
+        }));
+
+        stop.ask();
+        let report = run_stop_with_participants(
+            &journal,
+            Instant::now(),
+            || closing.notify_one(),
+            Some(&marker),
+            None,
+            Some(&certificate),
+            StopTimings::default(),
+        )
+        .await;
+        assert_eq!(
+            (report.result, report.marker),
+            (StopResult::IncidentOpen, MarkerWrite::NotAttempted)
+        );
+        assert_eq!(backend.incidents().len(), 1, "late worker incident reached the final flush");
         assert_eq!(marker.marked.load(Ordering::SeqCst), 0);
     }
 

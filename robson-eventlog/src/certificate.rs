@@ -30,8 +30,8 @@ pub const PARTICIPATE: &str = "SELECT pg_advisory_xact_lock_shared(1380057174, 1
 /// The append's statement: the key in shared mode now, or `false` with nothing
 /// waited for.
 pub const TRY_PARTICIPATE: &str = "SELECT pg_try_advisory_xact_lock_shared(1380057174, 14445)";
-/// Completion's statement (8m-5); until then only tests take it, standing in
-/// for completion.
+/// Completion's statement (8m-5b, through [`exclude`]); tests also take it,
+/// standing in for completion.
 pub const EXCLUSIVE: &str = "SELECT pg_advisory_xact_lock(1380057174, 14445)";
 
 /// Proof that the transaction holds the certificate key in shared mode: only
@@ -59,8 +59,9 @@ pub async fn participate(connection: &mut PgConnection) -> Result<Participating,
 }
 
 /// Take the key shared without waiting: `None` while completion holds or waits
-/// for it, with nothing else done in the transaction.
-pub(crate) async fn try_participate(
+/// for it, with nothing else done in the transaction. The append's first
+/// statement, and the cutover's own guarded append's after its bounds (8m-4).
+pub async fn try_participate(
     connection: &mut PgConnection,
 ) -> Result<Option<Participating>, sqlx::Error> {
     let held: bool = sqlx::query_scalar(TRY_PARTICIPATE)
@@ -68,6 +69,39 @@ pub(crate) async fn try_participate(
         .instrument(statement())
         .await?;
     Ok(held.then_some(Participating { _held: () }))
+}
+
+/// Proof that the transaction holds the certificate key exclusive: only
+/// [`exclude`] makes one, on the certificate completion's own transaction
+/// (8m-5b). The exclusive key conflicts with every shared holder, so it orders
+/// whatever a shared participant may write; [`Excluding::participating`] lends
+/// that proof to the writers completion calls on the same transaction (its
+/// conditional bump and its completion writes), which never take the key again.
+#[derive(Debug)]
+#[must_use = "the key is held for the transaction that took it"]
+pub struct Excluding {
+    participating: Participating,
+}
+
+impl Excluding {
+    /// The shared participant's proof, for the transaction that holds the key
+    /// exclusive.
+    pub fn participating(&self) -> &Participating {
+        &self.participating
+    }
+}
+
+/// Take the key exclusive on the caller's transaction: one statement, waiting
+/// for every shared holder's `COMMIT` up to the transaction's `lock_timeout`.
+///
+/// # Errors
+/// The wait passed the transaction's `lock_timeout` (`55P03`), or the
+/// statement failed; the caller must not commit.
+pub async fn exclude(connection: &mut PgConnection) -> Result<Excluding, sqlx::Error> {
+    sqlx::query(EXCLUSIVE).execute(connection).instrument(statement()).await?;
+    Ok(Excluding {
+        participating: Participating { _held: () },
+    })
 }
 
 /// A write that was one autocommit statement, made a participant: `BEGIN`,

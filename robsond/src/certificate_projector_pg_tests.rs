@@ -574,8 +574,20 @@ const KEYING: [Entry; 4] = [
 
 /// Writers on their caller's transaction: covered only when every call of
 /// them is.
-const DELEGATED: [Entry; 5] = [
+const DELEGATED: [Entry; 7] = [
     entry("robson-eventlog/src/append.rs", "append_event_tx", Reach::Anywhere, Form::Free),
+    entry(
+        "robson-eventlog/src/append.rs",
+        "append_event_tx_in_utc_month",
+        Reach::Anywhere,
+        Form::Free,
+    ),
+    entry(
+        "robson-eventlog/src/append.rs",
+        "append_event_tx_with_month",
+        Reach::Module,
+        Form::Free,
+    ),
     entry("robsond/src/balance_accounting.rs", "bump", Reach::Module, Form::Receiver),
     entry(
         "robsond/src/balance_accounting.rs",
@@ -590,6 +602,14 @@ const DELEGATED: [Entry; 5] = [
         Form::Receiver,
     ),
     entry("robsond/src/order_journal_store.rs", "write", Reach::Module, Form::Receiver),
+];
+
+/// Calls that append or delegate the event-log write.
+const APPEND_WRITERS: [&str; 4] = [
+    "append_event",
+    "append_event_tx",
+    "append_event_tx_in_utc_month",
+    "append_event_tx_with_month",
 ];
 
 /// What makes later statements of the same function participants: the key
@@ -2208,7 +2228,7 @@ impl Guard {
                 }
             }
         }
-        for append in ["append_event", "append_event_tx"] {
+        for append in APPEND_WRITERS {
             for at in calls(&file.text, append, 0, file.text.len(), Form::Free) {
                 sites.push((at, format!("{append}()")));
             }
@@ -2820,7 +2840,11 @@ impl Guard {
             // releases the key before it runs.
             let mut runs: Vec<usize> = executes(text, start, end)
                 .into_iter()
-                .chain(calls(text, "append_event_tx", start, end, Form::Free))
+                .chain(
+                    APPEND_WRITERS[1..]
+                        .iter()
+                        .flat_map(|append| calls(text, append, start, end, Form::Free)),
+                )
                 .collect();
             runs.sort_unstable();
             let ordered = !runs.is_empty()
@@ -5132,6 +5156,9 @@ fn every_production_input_writer_participates() {
         "robsond/src/daemon_non_trading_pg_tests.rs",
         "robsond/src/venue_budget/n5_claim/commission_tests.rs",
         "robsond/src/venue_clock_owner/ps3_pg_tests.rs",
+        "robsond/src/cutover_completion_writes_tests.rs",
+        "robsond/src/cutover_tx/tx2/completion_tests.rs",
+        "robsond/src/cutover_tx/tx2/completion_pg_tests.rs",
     ] {
         let path = ws.join(test_only);
         let path = path.canonicalize().unwrap_or(path);
@@ -5147,6 +5174,8 @@ fn every_production_input_writer_participates() {
         "robsond/src/order_journal_store.rs",
         "robsond/src/balance_accounting.rs",
         "robsond/src/venue_ledger_store/cash/writer.rs",
+        "robsond/src/cutover_completion_writes.rs",
+        "robsond/src/cutover_tx/tx2/completion.rs",
     ] {
         let path = ws.join(production);
         assert!(canonical.contains(&path.canonicalize().unwrap()), "{production} not walked");
@@ -5166,8 +5195,17 @@ fn every_production_input_writer_participates() {
     // writes; 3 suspension writes; the saga upsert; the ledger's
     // accounting-row insert and 6 bumps; the balance context's 3
     // `accounting_state` statements; 3 cash statements and the re-anchor's
-    // included SQL.
-    assert_eq!(sites, 63, "the reviewed inventory of input write sites changed");
+    // included SQL; 8m-4's tx2a month-guarded append and tx2b's cutover
+    // anchor and activation basis inserts (one statement, two sites); 8m-5b's
+    // completion statement's anchor and activation basis updates and venue
+    // account insert (one statement, three sites), covered only by the
+    // `&Participating` its writers require, which the completion transaction
+    // lends from its exclusive key (`certificate::Excluding`).
+    // Both transactional append entry points delegate to the same body;
+    // those two delegation sites retain the caller's participation proof.
+    // 8p adds the keyed completion context's row lock and the
+    // guarded first reset's append and monthly-state projection.
+    assert_eq!(sites, 74, "the reviewed inventory of input write sites changed");
     // Every SQL file in the four crates that writes an input is one of those
     // sites: reached from production by a literal include.
     let roots = [

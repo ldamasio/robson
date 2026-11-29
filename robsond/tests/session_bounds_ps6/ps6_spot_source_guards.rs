@@ -1,0 +1,288 @@
+#![cfg(all(test, feature = "postgres"))]
+
+use super::*;
+
+/// PS-2a's non-trading budget bootstrap (its connection owner is allowed
+/// above), the budget it builds, PS-3's TIME owner on it and PS-5b's reads
+/// are composed only by the daemon's non-trading start (PS-6), which `main`
+/// does not build.
+#[test]
+fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
+    let sources = production_sources();
+    // PS-3: the TIME owner's non-trading constructor takes the budget and its
+    // TIME handle; nothing else does. PS-5b: the read owner holds the same
+    // budget. PS-6: the daemon's non-trading start alone builds all three.
+    let (clock, reads) = ("venue_clock_owner.rs", "venue_clock_owner/reads.rs");
+    let daemon = "daemon.rs";
+    for (needle, owners) in [
+        ("observe_non_trading", &[][..]),
+        ("bootstrap::non_trading(", &[daemon]),
+        ("NonTradingBudget", &[clock, reads]),
+        (".time_owner()", &[clock]),
+        ("ClockOwner::non_trading(", &[daemon]),
+        ("SpotReads::new(", &[daemon]),
+        ("non_trading_spot(", &[daemon]),
+    ] {
+        let outside: BTreeSet<&str> = sources
+            .iter()
+            .filter(|s| s.text.contains(needle) && !s.file.starts_with("venue_budget/"))
+            .map(|s| s.file.as_str())
+            .filter(|file| !owners.contains(file))
+            .collect();
+        assert!(outside.is_empty(), "{needle} reached from {outside:?}");
+    }
+    let owner = source("venue_clock_owner.rs");
+    assert_eq!(owner.matches(".time_owner()").count(), 1, "{owner}");
+    // PS-6's order, once each, in one function: the budget, the owner on it,
+    // the reads on the owner's handle, then the owner's spawn as its result.
+    let text = source(daemon);
+    for needle in [
+        "bootstrap::non_trading(",
+        "ClockOwner::non_trading(",
+        "SpotReads::new(",
+    ] {
+        assert_eq!(text.matches(needle).count(), 1, "{needle}");
+    }
+    let at = |text: &str, needle: &str| {
+        text.find(needle).unwrap_or_else(|| panic!("`{needle}` not in {text}"))
+    };
+    let compose = squeeze(&function(&text, "async fn non_trading_owner("));
+    let steps = [
+        "bootstrap::non_trading(",
+        "ClockOwner::non_trading(",
+        "SpotReads::new(owner.handle(),",
+    ];
+    assert!(steps.windows(2).all(|w| at(&compose, w[0]) < at(&compose, w[1])), "{compose}");
+    assert!(compose.ends_with("Ok((owner.spawn(),reads))}"), "{compose}");
+    // PLAN §6.9, §6.12.9: the native clock is initialized once, by the
+    // constructor, after its refusals and before anything is built, so a host
+    // without it refuses before any epoch; the composition only takes it.
+    assert!(!compose.contains("NativeClock::initialize"), "{compose}");
+    assert_eq!(text.matches("NativeClock::initialize()").count(), 1, "{text}");
+    let built = squeeze(&function(&text, "pub fn non_trading_spot("));
+    let order = [
+        "||!client.is_closed()",
+        "NativeClock::initialize()",
+        "Self::assemble_with_recovery(",
+        "Some((client,Arc::new(clock))),",
+    ];
+    assert!(order.windows(2).all(|w| at(&built, w[0]) < at(&built, w[1])), "{built}");
+    // Its only caller is the non-trading branch of the epoch's start, after
+    // the gate's epoch and 8m-6's mode label (§6.9 step 1), and returning
+    // before `production_input()`.
+    let start = squeeze(&function(&text, "async fn start_epoch(&self,"));
+    let branch = at(&start, "ifletSpotStart::NonTrading{client,clock}=&self.spot_start{");
+    let labelled = at(&start, "letmode=select_mode(self.order_journal.gate(),pool,");
+    let composed = at(&start, "non_trading_owner(pool,tenant_id,&start,client,clock)");
+    assert!(at(&start, "begin_epoch(") < branch && branch < labelled, "{start}");
+    assert!(labelled < composed && text.matches("select_mode(").count() == 2, "{start}");
+    let evidence = at(&start, "match&self.cutover_evidence{");
+    let mode = at(&start, "ifmode.gate_reason()==robson_exec::gate::ReadOnlyReason::Cutover");
+    let context = at(&start, "self.certificate_context(tenant_id)");
+    let service = at(&start, "CutoverCertificate::new(");
+    assert!(labelled < evidence && evidence < mode && mode < context);
+    assert!(context < composed && composed < service);
+
+    // Non-trading starts publish their reads until the stop. The optional
+    // local certificate is the only reason for that branch to mount an API.
+    let run = squeeze(&function(&text, "pub async fn run_until("));
+    let start = at(&run, "ifletSome(reads)=prepared_start.reads{");
+    let trading = at(&run, "journal.acquire(OperationKind::Startup)");
+    let non_trading = &run[start..trading];
+    let sequence = [
+        "self.spot_reads.send_replace(Some(reads));",
+        "ifletSome(certificate)=prepared_start.certificate{",
+        "self.start_api_server_until(shutdown.clone(),",
+        "router.layer(axum::Extension(certificate))",
+        "letstopped=stopping.await;self.spot_reads.send_replace(None);",
+    ];
+    assert!(
+        sequence
+            .windows(2)
+            .all(|pair| { at(non_trading, pair[0]) < at(non_trading, pair[1]) }),
+        "{non_trading}"
+    );
+    assert!(
+        non_trading.ends_with("returnOk(());}letmutworkers=Vec::new();letstarted=match"),
+        "{non_trading}"
+    );
+    assert!(!non_trading.contains("self.serve("), "{non_trading}");
+    assert_eq!(text.matches("with_cutover_evidence(").count(), 1, "{text}");
+    assert_eq!(text.matches("CutoverCertificate::new(").count(), 1, "{text}");
+    assert!(sources
+        .iter()
+        .all(|site| { site.file == "daemon.rs" || !site.text.contains("with_cutover_evidence(") }));
+    assert_eq!(text.matches(".send_replace(Some(").count(), 1, "{text}");
+    // Its one connection inherits the pool's bounds and tightens them at
+    // startup, before its first statement.
+    let observe = squeeze(&function(
+        &source("venue_budget/bootstrap.rs"),
+        "pub(crate) async fn observe_non_trading(",
+    ));
+    assert!(
+        observe.contains(
+            r#"letoptions=(*pool.connect_options()).clone().options([("lock_timeout","300ms"),("statement_timeout","1s"),("idle_in_transaction_session_timeout","1s"),]);"#
+        ),
+        "{observe}"
+    );
+    assert!(observe.contains("letmutconnection=options.connect().await"), "{observe}");
+}
+
+/// Every squeezed call `needle…)` in `code`: its arguments, split at their
+/// top-level commas (a trailing comma adds none).
+fn call_arguments(code: &str, needle: &str) -> Vec<Vec<String>> {
+    let code = squeeze(code);
+    let mut calls = Vec::new();
+    for (at, _) in code.match_indices(needle) {
+        let (mut depth, mut args) = (0_usize, vec![String::new()]);
+        for c in code[at + needle.len()..].chars() {
+            match c {
+                ')' | ']' | '}' if depth == 0 => break,
+                ',' if depth == 0 => {
+                    args.push(String::new());
+                    continue;
+                },
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                _ => {},
+            }
+            args.last_mut().unwrap().push(c);
+        }
+        if args.last().is_some_and(String::is_empty) {
+            args.pop();
+        }
+        calls.push(args);
+    }
+    calls
+}
+
+/// The client a squeezed argument names: `x`, `Arc::clone(&x)` or `x.clone()`.
+fn client_named(arg: &str) -> &str {
+    let arg = arg
+        .strip_prefix("Arc::clone(&")
+        .and_then(|a| a.strip_suffix(')'))
+        .unwrap_or(arg);
+    arg.strip_suffix(".clone()").unwrap_or(arg)
+}
+
+/// The closed-client rule of a non-trading daemon in `code` (PLAN §6.1,
+/// §6.3): no legacy Spot adapter or reader, and every non-trading daemon and
+/// Spot OHLCV on a client this file closes through the adapter's
+/// non-trading constructor. The offending constructions, empty if none.
+fn unclosed_spot_clients(code: &str) -> Vec<String> {
+    let mut offending: Vec<String> = ["BinanceSpotAdapter::new(", "SpotRestReader::new("]
+        .into_iter()
+        .filter(|needle| squeeze(code).contains(needle))
+        .map(String::from)
+        .collect();
+    let closed: BTreeSet<String> = call_arguments(code, "BinanceSpotAdapter::non_trading(")
+        .iter()
+        .filter_map(|args| args.first())
+        .map(|arg| client_named(arg).to_string())
+        .collect();
+    for (needle, client_at) in [("::non_trading_spot(", 6), ("BinanceSpotOhlcv::new(", 0)] {
+        for args in call_arguments(code, needle) {
+            let client = args.get(client_at).map(|arg| client_named(arg));
+            let named = client.is_some_and(|c| !c.is_empty() && c.bytes().all(is_ident));
+            if !named || !closed.contains(client.unwrap()) {
+                offending.push(format!("{needle}{}", args.join(",")));
+            }
+        }
+    }
+    offending
+}
+
+/// PS-6's guards (PLAN §8 PS-6): the closed-client rule over every production
+/// file (vacuous until 8m-6 builds the first Spot daemon, PLAN §6.3); every
+/// prepared Spot send only in the budgeted TIME and read owners; the trading
+/// bootstrap's refusal unchanged and never on the non-trading path; the
+/// trading budget's row constructor unreachable from production; and the
+/// stop's TIME owner joining the reads' slots and blocking permits.
+#[test]
+fn ps6_a_non_trading_daemon_is_closed_owned_and_never_trading() {
+    let sources = production_sources();
+    let naming = |needle: &str| -> BTreeSet<String> {
+        sources
+            .iter()
+            .filter(|s| s.text.contains(needle))
+            .map(|s| s.file.clone())
+            .collect()
+    };
+    // The rule finds what it looks for, and accepts the one shape 8m-6 builds.
+    let accepted = "let venue = Arc::new(BinanceSpotAdapter::non_trading(Arc::clone(&client))?);\n\
+         let ohlcv = BinanceSpotOhlcv::new(client.clone())?;\n\
+         Daemon::non_trading_spot(config, venue, feed, ohlcv, None, pool, client,)";
+    assert_eq!(unclosed_spot_clients(accepted), Vec::<String>::new());
+    for refused in [
+        "BinanceSpotAdapter::new(client)",
+        "SpotRestReader::new(Arc::clone(&client))",
+        "BinanceSpotAdapter::non_trading(Arc::clone(&closed));\n\
+         Daemon::non_trading_spot(c, v, f, o, None, p, other)",
+        "BinanceSpotAdapter::non_trading(closed); BinanceSpotOhlcv::new(Arc::new(open))",
+        "BinanceSpotAdapter::non_trading(closed); Daemon::non_trading_spot(c, v, f, o, None, p)",
+    ] {
+        assert!(!unclosed_spot_clients(refused).is_empty(), "{refused}");
+    }
+    for source in &sources {
+        let offending = unclosed_spot_clients(&source.text);
+        assert!(offending.is_empty(), "{}: {offending:?}", source.file);
+    }
+    // Only the budgeted owners prepare a Spot send.
+    let owners: BTreeSet<String> = [
+        "venue_clock_owner.rs",
+        "venue_clock_owner/commission.rs",
+        "venue_clock_owner/reads.rs",
+    ]
+    .map(String::from)
+    .into();
+    for needle in [
+        "prepare_spot_time(",
+        "prepare_spot_commission(",
+        "prepare_spot_read(",
+    ] {
+        let named = naming(needle);
+        assert!(named.is_subset(&owners), "{needle} reached from {named:?}");
+    }
+    let only = |file: &str| BTreeSet::from([file.to_string()]);
+    assert_eq!(naming("prepare_spot_read("), only("venue_clock_owner/reads.rs"));
+    // `production_input()` is 8o's and still refuses; the non-trading branch
+    // returns before it (`the_non_trading_start_never_calls_production_input`).
+    let bootstrap = squeeze(&source("venue_budget/bootstrap.rs"));
+    assert!(
+        bootstrap.contains(
+            "pub(crate)fnproduction_input()->Result<BootstrapInput,BudgetError>{Err(BudgetError::\
+             PrerequisiteRefusal)}"
+        ),
+        "{bootstrap}"
+    );
+    let callers: BTreeSet<String> =
+        ["daemon.rs", "venue_budget/bootstrap.rs"].map(String::from).into();
+    assert_eq!(naming("production_input("), callers);
+    let start = squeeze(&function(&source("daemon.rs"), "async fn start_epoch(&self,"));
+    let branch = start.find("ifletSpotStart::NonTrading{").expect("the non-trading branch");
+    let returned = branch + start[branch..].find("returnOk(PreparedStart{").expect("its return");
+    let refusal = start.find("production_input()").expect("the trading refusal");
+    assert!(returned < refusal && !start[branch..returned].contains("production_input"));
+    // The trading budget's rows constructor has no production caller.
+    assert_eq!(naming("from_rows("), only("venue_budget/state.rs"));
+    assert_eq!(source("venue_budget/state.rs").matches("from_rows(").count(), 1);
+    // The stop owns one clock closing, which joins the reads: the reads take
+    // the owner's slots and permits, and the join takes them all back.
+    let reads = source("venue_clock_owner/reads.rs");
+    assert!(!reads.contains("Semaphore::new("), "{reads}");
+    let new = squeeze(&function(&reads, "pub(crate) fn new("));
+    assert!(new.contains("letworkers=Arc::clone(&handle.read_workers);"), "{new}");
+    assert!(new.contains("letslots=Arc::clone(&handle.reads_in_flight);"), "{new}");
+    let join = squeeze(&function(
+        &source("venue_clock_owner/lifecycle.rs"),
+        "pub(crate) async fn join(",
+    ));
+    assert!(
+        join.contains(
+            "(&self.reads_in_flight,super::READS_IN_FLIGHT),(&self.read_workers,super::\
+             READ_WORKERS),]{ifletOk(held)=permits.acquire_many(count).await{held.forget();\
+             permits.close();}}"
+        ),
+        "{join}"
+    );
+}

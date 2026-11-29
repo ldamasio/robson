@@ -102,6 +102,30 @@ pub mod budget_basis_alarm;
 #[cfg(feature = "postgres")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod cutover_report;
+// ADR-0056 step 8m-4: the certificate's tx1, private and uncalled until 8m-6.
+#[cfg(feature = "postgres")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod cutover_tx;
+// ADR-0056 step 8m-5a: the completion's O1 and O2; 8m-5b calls them.
+#[cfg(feature = "postgres")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod cutover_observation;
+// ADR-0056 step 8m-5b: the completion's writes on its caller's transaction;
+// 8m-5's completion transaction calls them.
+#[cfg(feature = "postgres")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod cutover_completion_writes;
+// ADR-0056 step 8m-6: the balance daemon's mode and route policy. Only the
+// non-trading start's mode read and label are called (§6.9 step 1); the
+// UID qualification and the routes wait for 8m-6's step 5 and API wiring.
+#[cfg(feature = "postgres")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod cutover_mode;
+// ADR-0056 step 8m-6: the certificate service behind `/venue/cutover`; the
+// router mounts its routes, and the daemon composes it in cutover mode.
+#[cfg(feature = "postgres")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod cutover_certificate;
 #[cfg(feature = "postgres")]
 pub mod db_session;
 #[cfg(feature = "postgres")]
@@ -112,9 +136,9 @@ mod ledger_connection;
 pub mod order_journal_store;
 #[cfg(feature = "postgres")]
 pub mod process_epoch;
-// The Spot TIME and request-budget owner is dormant: no production caller
-// until the Spot runtime is wired, while production still refuses
-// `binance_spot`. Its tests exercise it.
+// The Spot TIME and request-budget owner: its one production composition is
+// the daemon's non-trading Spot start (PS-6), which `main` does not build,
+// while production still refuses `binance_spot`. Much of it stays dormant.
 #[cfg(feature = "postgres")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod venue_budget;

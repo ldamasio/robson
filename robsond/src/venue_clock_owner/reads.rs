@@ -8,7 +8,10 @@
 //! At most four reads are in flight: a fifth is refused at once, never
 //! queued. Every wait ends at the caller's deadline, and dropping a read
 //! returns its slot and permits and refunds a charge not yet handed off.
-#![allow(dead_code, reason = "no production caller until PS-6")]
+#![allow(
+    dead_code,
+    reason = "PS-6 builds it; no production read until its consumers"
+)]
 
 use std::{future::Future, pin::Pin, task::Poll};
 
@@ -16,7 +19,7 @@ use robson_connectors::binance::spot::{
     PreparedSpotCommission, PreparedSpotRead, SpotCommission, SpotPreparedRead, SpotReadBody,
     SPOT_COMMISSION_BODY_CAP, SPOT_OPERATED_SYMBOL,
 };
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, TryAcquireError};
 
 use super::{commission::CommissionSigningTime, *};
 use crate::venue_budget::state::{PendingRead, ReadKind};
@@ -116,13 +119,16 @@ impl Read {
 
 impl SpotReads {
     /// The read owner of a non-trading start, on its TIME owner's handle,
-    /// its closed client and its budget. No production caller until PS-6.
+    /// its closed client and its budget, built by that start (PS-6). Its
+    /// slots and blocking permits are the owner's, which the owner's closing
+    /// joins before the stop's marker (PLAN §6.10).
     pub(crate) fn new(
         handle: ClockHandle,
         client: Arc<BinanceRestClient>,
         budget: NonTradingBudget,
     ) -> Self {
-        let (workers, slots) = (Arc::new(Semaphore::new(2)), Arc::new(Semaphore::new(4)));
+        let workers = Arc::clone(&handle.read_workers);
+        let slots = Arc::clone(&handle.reads_in_flight);
         Self { handle, client, budget, workers, slots }
     }
 
@@ -205,14 +211,18 @@ impl SpotReads {
         result
     }
 
-    /// One of the four slots, refused at once (`Busy`) when none is free,
-    /// and the caller's deadline, never later than the composite's default.
+    /// One of the four slots, refused at once (`Busy`) when none is free, or
+    /// as closing once the owner's closing has joined them; and the caller's
+    /// deadline, never later than the composite's default.
     fn slot(
         &self,
         deadline: Instant,
         seconds: u64,
     ) -> Result<(OwnedSemaphorePermit, Instant), TimeError> {
-        let slot = Arc::clone(&self.slots).try_acquire_owned().map_err(|_| TimeError::Busy)?;
+        let slot = Arc::clone(&self.slots).try_acquire_owned().map_err(|error| match error {
+            TryAcquireError::Closed => TimeError::Closing,
+            TryAcquireError::NoPermits => TimeError::Busy,
+        })?;
         Ok((slot, deadline.min(Instant::now() + Duration::from_secs(seconds))))
     }
 
@@ -507,3 +517,6 @@ impl crate::boundary::mark::MarkVenue for SpotReads {
 #[cfg(all(test, feature = "crash-points"))]
 #[path = "reads_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "crash-points", feature = "postgres"))]
+pub(crate) use tests::{CutoverRuntimeVenue, CutoverWire};

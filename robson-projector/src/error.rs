@@ -24,6 +24,9 @@ pub enum ProjectionError {
     #[error("Balance accounting refused: {0}")]
     Accounting(String),
 
+    #[error("First boundary reset COMMIT failed: {0}")]
+    FirstBoundaryCommit(sqlx::Error),
+
     #[error("Database error: {0}")]
     Database(#[from] sqlx::Error),
 

@@ -14,7 +14,10 @@
 use std::convert::TryFrom;
 
 use chrono::{DateTime, Datelike, Utc};
-use robson_eventlog::{certificate::participate, EventEnvelope};
+use robson_eventlog::{
+    certificate::{participate, Participating},
+    EventEnvelope,
+};
 use rust_decimal::Decimal;
 use sqlx::{
     postgres::{PgArguments, PgQueryResult},
@@ -86,11 +89,8 @@ async fn write<'c>(
     Ok(written)
 }
 
-pub(crate) async fn handle_month_boundary_reset<'c>(
-    on: impl Acquire<'c, Database = Postgres> + PgExecutor<'c>,
-    envelope: &EventEnvelope,
-    accounting: Option<&dyn AccountingStep>,
-) -> Result<()> {
+/// The reset's payload, its year and its month.
+fn reset_payload(envelope: &EventEnvelope) -> Result<(MonthBoundaryReset, i16, i16)> {
     let payload: MonthBoundaryReset =
         serde_json::from_value(envelope.payload.clone()).map_err(|e| {
             ProjectionError::InvalidPayload {
@@ -107,31 +107,19 @@ pub(crate) async fn handle_month_boundary_reset<'c>(
         event_type: envelope.event_type.clone(),
         reason: format!("month out of range for SMALLINT: {}", payload.month),
     })?;
+    Ok((payload, year, month))
+}
 
-    let statement = format!(
-        r#"
-        INSERT INTO monthly_state (
-            year, month, capital_base, carried_risk, realized_loss, trades_opened,
-            month_peak_net, monthly_budget_model, boundary_reset_at, created_at
-        )
-        VALUES (
-            $1, $2, $3, $4, 0, 0, 0,
-            {INHERIT_BUDGET_MODEL},
-            $5, $5
-        )
-        ON CONFLICT (year, month) DO UPDATE SET
-            capital_base = EXCLUDED.capital_base,
-            carried_risk = EXCLUDED.carried_risk,
-            realized_loss = 0,
-            trades_opened = 0,
-            month_peak_net = 0,
-            boundary_reset_at = EXCLUDED.boundary_reset_at
-        "#,
-    );
+pub(crate) async fn handle_month_boundary_reset<'c>(
+    on: impl Acquire<'c, Database = Postgres> + PgExecutor<'c>,
+    envelope: &EventEnvelope,
+    accounting: Option<&dyn AccountingStep>,
+) -> Result<()> {
+    let (payload, year, month) = reset_payload(envelope)?;
     write(
         on,
         accounting,
-        sqlx::query(&statement)
+        sqlx::query(include_str!("month_boundary_reset.sql"))
             .bind(year)
             .bind(month)
             .bind(payload.capital_base)
@@ -143,11 +131,86 @@ pub(crate) async fn handle_month_boundary_reset<'c>(
     Ok(())
 }
 
-pub(crate) async fn handle_capital_base_recalibrated(
-    pool: &PgPool,
+/// ADR-0056 step 8p-6: [`handle_month_boundary_reset`] only onto a month no
+/// reset landed in (8p PLAN-r3 §6.6, the zero-basis PLAN's R2), checked by
+/// the write itself under the accounting step's rows: `BEGIN`, the step, the
+/// guarded write, then `COMMIT` when it wrote the row, else `ROLLBACK`, so a
+/// refused apply moves no version and never overwrites another writer's
+/// reset. Whether it wrote.
+pub(crate) async fn handle_first_boundary_reset(
+    connection: &mut PgConnection,
     envelope: &EventEnvelope,
-    accounting: Option<&dyn AccountingStep>,
-) -> Result<()> {
+    accounting: &dyn AccountingStep,
+) -> Result<bool> {
+    let (payload, year, month) = reset_payload(envelope)?;
+    let mut tx = connection
+        .begin()
+        .instrument(
+            tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 2_u64),
+        )
+        .await?;
+    let mut rollback_observation = RollbackObservation::new();
+    step(&mut tx, Some(accounting)).await?;
+    let written = sqlx::query(concat!(
+        include_str!("month_boundary_reset.sql"),
+        "WHERE monthly_state.boundary_reset_at IS NULL",
+    ))
+    .bind(year)
+    .bind(month)
+    .bind(payload.capital_base)
+    .bind(payload.carried_positions_risk)
+    .bind(payload.timestamp)
+    .execute(&mut *tx)
+    .instrument(tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 1_u64))
+    .await?
+    .rows_affected();
+    if written == 1 {
+        tx.commit()
+            .instrument(
+                tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 3_u64),
+            )
+            .await
+            .map_err(ProjectionError::FirstBoundaryCommit)?;
+        rollback_observation.disarm();
+    } else {
+        // Its own attempt is the rollback's observation.
+        rollback_observation.disarm();
+        tx.rollback()
+            .instrument(
+                tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 4_u64),
+            )
+            .await?;
+    }
+    Ok(written == 1)
+}
+
+/// The recalibration's one statement, [`INHERIT_BUDGET_MODEL`] inlined: the
+/// projector's own transaction and 8m-4's caller-owned one send this same
+/// text.
+const RECALIBRATE: &str = r#"
+        INSERT INTO monthly_state (
+            year, month, capital_base, carried_risk, realized_loss, trades_opened,
+            month_peak_net, monthly_budget_model, created_at
+        )
+        VALUES (
+            $1, $2, $3, $4, 0, 0, 0,
+            COALESCE(
+    (SELECT monthly_budget_model
+     FROM monthly_state
+     WHERE (year, month) < ($1::SMALLINT, $2::SMALLINT)
+     ORDER BY year DESC, month DESC
+     LIMIT 1),
+    'hwm_v1'
+),
+            $5
+        )
+        ON CONFLICT (year, month) DO UPDATE SET
+            capital_base = EXCLUDED.capital_base,
+            carried_risk = EXCLUDED.carried_risk
+        "#;
+
+/// A recalibration's year, month and payload, refused when they do not fit.
+fn recalibration(envelope: &EventEnvelope) -> Result<(i16, i16, CapitalBaseRecalibrated)> {
     let payload: CapitalBaseRecalibrated = serde_json::from_value(envelope.payload.clone())
         .map_err(|e| ProjectionError::InvalidPayload {
             event_type: envelope.event_type.clone(),
@@ -162,27 +225,19 @@ pub(crate) async fn handle_capital_base_recalibrated(
         event_type: envelope.event_type.clone(),
         reason: format!("month out of range for SMALLINT: {}", payload.month),
     })?;
+    Ok((year, month, payload))
+}
 
-    let statement = format!(
-        r#"
-        INSERT INTO monthly_state (
-            year, month, capital_base, carried_risk, realized_loss, trades_opened,
-            month_peak_net, monthly_budget_model, created_at
-        )
-        VALUES (
-            $1, $2, $3, $4, 0, 0, 0,
-            {INHERIT_BUDGET_MODEL},
-            $5
-        )
-        ON CONFLICT (year, month) DO UPDATE SET
-            capital_base = EXCLUDED.capital_base,
-            carried_risk = EXCLUDED.carried_risk
-        "#,
-    );
+pub(crate) async fn handle_capital_base_recalibrated(
+    pool: &PgPool,
+    envelope: &EventEnvelope,
+    accounting: Option<&dyn AccountingStep>,
+) -> Result<()> {
+    let (year, month, payload) = recalibration(envelope)?;
     write(
         pool,
         accounting,
-        sqlx::query(&statement)
+        sqlx::query(RECALIBRATE)
             .bind(year)
             .bind(month)
             .bind(payload.new_capital_base)
@@ -190,6 +245,32 @@ pub(crate) async fn handle_capital_base_recalibrated(
             .bind(payload.timestamp),
     )
     .await?;
+
+    Ok(())
+}
+
+/// [`handle_capital_base_recalibrated`]'s statement alone, on a transaction
+/// that already holds the certificate's key (ADR-0056 step 8m-4, 8m-4
+/// PLAN-r2 split C): no `BEGIN`, step or `COMMIT`. Its caller made its own
+/// conditional bump before it and commits the write with its receipt, or
+/// drops both.
+pub(crate) async fn handle_capital_base_recalibrated_participating(
+    connection: &mut PgConnection,
+    _key: &Participating,
+    envelope: &EventEnvelope,
+) -> Result<()> {
+    let (year, month, payload) = recalibration(envelope)?;
+    sqlx::query(RECALIBRATE)
+        .bind(year)
+        .bind(month)
+        .bind(payload.new_capital_base)
+        .bind(payload.carried_risk)
+        .bind(payload.timestamp)
+        .execute(connection)
+        .instrument(
+            tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 1_u64),
+        )
+        .await?;
 
     Ok(())
 }
@@ -330,5 +411,16 @@ impl Drop for RollbackObservation {
         if self.armed {
             tracing::info_span!(target: "robson_operation", parent: &self.origin, "operation_io", io_kind = 4_u64).in_scope(|| {});
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The shared recalibration statement is the one the handler formatted
+    /// before 8m-4: the inherited budget model in place, unchanged.
+    #[test]
+    fn the_recalibration_statement_inlines_the_inherited_model() {
+        let inlined = format!("            {},\n", super::INHERIT_BUDGET_MODEL);
+        assert_eq!(super::RECALIBRATE.matches(&inlined).count(), 1);
     }
 }

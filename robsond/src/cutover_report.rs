@@ -20,7 +20,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{types::Json, PgPool};
+use sqlx::{types::Json, PgConnection, PgPool};
 use uuid::Uuid;
 
 /// The last event types that leave a position stream terminal (C9b): those
@@ -72,14 +72,26 @@ pub(crate) async fn read_database(
 ) -> Result<DatabaseFacts, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
     sqlx::query(crate::balance_accounting::BOUNDS).execute(&mut *tx).await?;
+    let facts = read_facts(&mut tx, tenant, venue, epoch).await?;
+    tx.commit().await?;
+    Ok(facts)
+}
+
+/// The one read, in the caller's snapshot: [`read_database`]'s and 8m-4's
+/// tx1's, which reads its generation in the same snapshot.
+pub(crate) async fn read_facts(
+    connection: &mut PgConnection,
+    tenant: Uuid,
+    venue: &str,
+    epoch: Uuid,
+) -> Result<DatabaseFacts, sqlx::Error> {
     let facts: Json<DatabaseFacts> = sqlx::query_scalar(include_str!("cutover_report.sql"))
         .bind(tenant)
         .bind(venue)
         .bind(epoch)
         .bind(&TERMINAL[..])
-        .fetch_one(&mut *tx)
+        .fetch_one(connection)
         .await?;
-    tx.commit().await?;
     Ok(facts.0)
 }
 
@@ -269,7 +281,7 @@ pub(crate) fn evaluate(
 
 #[cfg(test)]
 #[path = "cutover_report_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "cutover_report_pg_tests.rs"]

@@ -1,6 +1,6 @@
 //! Event Appending with Optimistic Concurrency
 
-use chrono::Utc;
+use chrono::NaiveDate;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use tracing::{debug, warn, Instrument as _};
 use uuid::Uuid;
@@ -74,6 +74,29 @@ pub async fn append_event_tx(
     stream_key: &str,
     expected_seq: Option<i64>,
     event: Event,
+) -> Result<Uuid> {
+    append_event_tx_with_month(tx, stream_key, expected_seq, event, None).await
+}
+
+/// Append a cutover event only within its certified UTC month. The final
+/// stream-state write checks the live clock after sequence allocation has
+/// acquired the stream row. A refusal requires the caller to roll back the
+/// whole transaction, including the tentative event and its idempotency row.
+pub async fn append_event_tx_in_utc_month(
+    tx: &mut Transaction<'_, Postgres>,
+    stream_key: &str,
+    event: Event,
+    month: NaiveDate,
+) -> Result<Uuid> {
+    append_event_tx_with_month(tx, stream_key, None, event, Some(month)).await
+}
+
+async fn append_event_tx_with_month(
+    tx: &mut Transaction<'_, Postgres>,
+    stream_key: &str,
+    expected_seq: Option<i64>,
+    event: Event,
+    month: Option<NaiveDate>,
 ) -> Result<Uuid> {
     // 1. Get next sequence with lock
     let next_seq = get_next_seq(tx, stream_key, &event.tenant_id, expected_seq).await?;
@@ -165,7 +188,7 @@ pub async fn append_event_tx(
     match result {
         Ok(_) => {
             // Update stream state
-            update_stream_state(tx, stream_key, next_seq, event_id).await?;
+            update_stream_state(tx, stream_key, next_seq, event_id, month).await?;
 
             debug!(
                 event_id = %event_id,
@@ -230,17 +253,25 @@ async fn update_stream_state(
     stream_key: &str,
     seq: i64,
     event_id: Uuid,
+    month: Option<NaiveDate>,
 ) -> Result<()> {
-    sqlx::query(
-        "UPDATE stream_state SET last_seq = $1, last_event_id = $2, updated_at = NOW() WHERE stream_key = $3",
+    let result = sqlx::query(
+        "UPDATE stream_state SET last_seq = $1, last_event_id = $2, updated_at = NOW()
+         WHERE stream_key = $3
+           AND ($4::date IS NULL OR
+                date_trunc('month', pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date = $4)",
     )
     .bind(seq)
     .bind(event_id)
     .bind(stream_key)
+    .bind(month)
     .execute(&mut **tx)
     .instrument(tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 1_u64))
-        .await?;
+    .await?;
 
+    if month.is_some() && result.rows_affected() != 1 {
+        return Err(EventLogError::AppendMonthChanged);
+    }
     Ok(())
 }
 

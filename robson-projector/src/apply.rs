@@ -2,7 +2,7 @@
 //!
 //! Routes events to their appropriate projection handlers.
 
-use robson_eventlog::{EventEnvelope, QUERY_STATE_CHANGED_EVENT_TYPE};
+use robson_eventlog::{certificate::Participating, EventEnvelope, QUERY_STATE_CHANGED_EVENT_TYPE};
 use sqlx::{PgConnection, PgPool};
 
 use crate::{
@@ -390,6 +390,45 @@ pub async fn apply_month_boundary_reset_on(
 ) -> Result<()> {
     handlers::monthly_state::handle_month_boundary_reset(connection, envelope, Some(accounting))
         .await
+}
+
+/// [`apply_event_to_projections_with`]'s `monthly_state` write of a
+/// `capital_base_recalibrated`, alone, on a transaction its caller owns and
+/// has keyed (ADR-0056 step 8m-4, 8m-4 PLAN-r2 split C): no `BEGIN`, step or
+/// `COMMIT`. The caller took the certificate's key (`key`) and made its own
+/// conditional bump first, and commits this write together with its receipt
+/// or drops both. Any other event type is refused (`InvalidPayload`) with
+/// nothing sent. Every other caller keeps its own transactions.
+pub async fn apply_capital_base_recalibration_participating(
+    connection: &mut PgConnection,
+    key: &Participating,
+    envelope: &EventEnvelope,
+) -> Result<()> {
+    if projection_route(envelope.event_type.as_str())
+        != Some(ProjectionRoute::CapitalBaseRecalibrated)
+    {
+        return Err(ProjectionError::InvalidPayload {
+            event_type: envelope.event_type.clone(),
+            reason: "not a capital_base_recalibrated event".to_string(),
+        });
+    }
+    handlers::monthly_state::handle_capital_base_recalibrated_participating(
+        connection, key, envelope,
+    )
+    .await
+}
+
+/// [`apply_month_boundary_reset_on`] of 8p-6's first reset (ADR-0056 step
+/// 8p-6): the write lands only on a month whose `boundary_reset_at` is still
+/// unset, checked by the write itself, and a refused one rolls back with
+/// nothing moved. Whether it wrote: `false` means another reset is the
+/// month's, which the caller must not overwrite.
+pub async fn apply_first_boundary_reset_on(
+    connection: &mut PgConnection,
+    envelope: &EventEnvelope,
+    accounting: &dyn AccountingStep,
+) -> Result<bool> {
+    handlers::monthly_state::handle_first_boundary_reset(connection, envelope, accounting).await
 }
 
 #[cfg(test)]

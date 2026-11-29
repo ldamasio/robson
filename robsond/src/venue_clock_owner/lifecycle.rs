@@ -13,6 +13,9 @@ pub(crate) struct ClockClosing {
     pub(super) watchdog: AsyncMutex<Option<JoinHandle<Result<(), TimeError>>>>,
     /// PS-2b's pause keeper of a non-trading owner.
     pub(super) keeper: AsyncMutex<Option<JoinHandle<bool>>>,
+    /// PS-6: the reads' slots and blocking permits, all returned at the join.
+    reads_in_flight: Arc<Semaphore>,
+    read_workers: Arc<Semaphore>,
     failed: AtomicBool,
 }
 
@@ -27,6 +30,8 @@ impl ClockOwner {
         let budget = self.budget.clone();
         let state = Arc::clone(&self.state);
         let cancel = self.cancel.clone();
+        let reads_in_flight = Arc::clone(&self.reads_in_flight);
+        let read_workers = Arc::clone(&self.read_workers);
         let keeper = self.keeper.take().map(|(pool, tenant)| {
             use crate::venue_budget::{pause_store, Trace};
             let clock = Arc::clone(&self.clock);
@@ -47,6 +52,8 @@ impl ClockOwner {
             worker: AsyncMutex::new(Some(worker)),
             watchdog: AsyncMutex::new(Some(watchdog)),
             keeper: AsyncMutex::new(keeper),
+            reads_in_flight,
+            read_workers,
             failed: AtomicBool::new(false),
         })
     }
@@ -141,6 +148,20 @@ impl ClockClosing {
                 *watcher = None;
             }
             drop(watcher);
+            // PS-6 (PLAN §6.10): every read slot returned, so no read is in
+            // flight, and both read permits, so no read's blocking job still
+            // runs. Kept and closed: a later read is refused as closing. Only
+            // this join closes them, so a closed one was taken by an earlier
+            // join that timed out after it.
+            for (permits, count) in [
+                (&self.reads_in_flight, super::READS_IN_FLIGHT),
+                (&self.read_workers, super::READ_WORKERS),
+            ] {
+                if let Ok(held) = permits.acquire_many(count).await {
+                    held.forget();
+                    permits.close();
+                }
+            }
             !self.failed.load(Ordering::Acquire) && !self.budget.pending_pause()
         };
         // A timeout retains the actual join handles in their slots. It is

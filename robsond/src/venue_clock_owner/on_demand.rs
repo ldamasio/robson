@@ -86,6 +86,9 @@ pub(crate) struct ClockHandle {
     pub(super) state: Arc<Mutex<ClockState>>,
     pub(super) cancel: CancellationToken,
     pub(super) requests: Arc<Requests>,
+    /// The owner's read slots and blocking permits, which its closing joins.
+    pub(super) reads_in_flight: Arc<Semaphore>,
+    pub(super) read_workers: Arc<Semaphore>,
 }
 
 impl ClockHandle {

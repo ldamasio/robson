@@ -55,6 +55,23 @@ crash_points! {
     // A balance account's pending boundary snapshot rows are committed;
     // nothing after them has run (ADR-0056 step 8p-2).
     BOUNDARY_AFTER_PENDING = "boundary_after_pending";
+    // The cutover's run is committed pending; tx2 has not begun (8m-4).
+    CUTOVER_AFTER_TX1 = "cutover_after_tx1";
+    // The cutover's recalibration is committed; its apply and tx2b have not
+    // run (8m-4).
+    CUTOVER_AFTER_TX2_APPEND = "cutover_after_tx2_append";
+    // tx2b, the cutover anchor and the pending activation basis, is
+    // committed; O1, O2 and completion have not run (8m-4).
+    CUTOVER_AFTER_TX2 = "cutover_after_tx2";
+    // Completion is committed: the run complete, its activation basis
+    // certified; the clean stop has not run (8m-5b).
+    CUTOVER_AFTER_COMPLETE = "cutover_after_complete";
+
+    // An exact monthly revision is committed before its first reset (8p-5).
+    BOUNDARY_AFTER_COMPLETE = "boundary_after_complete";
+    // A month's first boundary reset and its reset and publication pointers
+    // are committed; its apply has not run (ADR-0056 step 8p-6).
+    BOUNDARY_AFTER_RESET_APPEND = "boundary_after_reset_append";
 }
 
 /// Crash point to arm.

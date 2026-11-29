@@ -238,7 +238,7 @@ pub struct PositionManager<E: ExchangePort + 'static, S: Store + 'static> {
     latent_risk_warning_positions: RwLock<HashSet<PositionId>>,
     /// The streams `persist_event_to_log` writes: their locks and which ones
     /// refuse appends (ADR-0056 step 7, PR P).
-    event_streams: EventStreams,
+    event_streams: Arc<EventStreams>,
     #[cfg(test)]
     risk_inventory_pause: std::sync::Mutex<Option<Arc<crate::reconciliation_worker::TestPause>>>,
     /// Optional postgres pool for persisting domain events to robson-eventlog.
@@ -1107,7 +1107,7 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
             month_peak_refreshed_at: Arc::new(Mutex::new(None)),
             shadow_slots_last: Mutex::new(None),
             latent_risk_warning_positions: RwLock::new(HashSet::new()),
-            event_streams: EventStreams::default(),
+            event_streams: Arc::default(),
             #[cfg(test)]
             risk_inventory_pause: std::sync::Mutex::new(None),
             #[cfg(feature = "postgres")]
@@ -1277,6 +1277,13 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) fn event_streams(&self) -> &EventStreams {
         &self.event_streams
+    }
+
+    /// The same streams for a daemon-owned worker that outlives a manager
+    /// borrow.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn shared_event_streams(&self) -> Arc<EventStreams> {
+        Arc::clone(&self.event_streams)
     }
 
     /// Load the stream suspensions on record that no repair cleared (ADR-0056

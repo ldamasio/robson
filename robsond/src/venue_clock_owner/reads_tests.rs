@@ -134,6 +134,7 @@ struct Wire {
     held: usize,
     unserved: u64,
     used_weight: Option<u32>,
+    serve_clock: bool,
 }
 
 /// The fake Spot venue of these tests, one request per connection: the
@@ -253,9 +254,11 @@ async fn exchange(
         let (on, asked) = (path.to_owned(), query.to_owned());
         wire.seen.push(Seen { path: on, query: asked, signature });
         let served = match path {
+            "/api/v3/time" if wire.serve_clock => Some((false, "")),
             "/api/v3/account" => Some((true, ACCOUNT)),
             "/api/v3/openOrders" | "/api/v3/openOrderList" => Some((true, "[]")),
             "/api/v3/exchangeInfo" => Some((false, EXCHANGE_INFO)),
+            "/api/v3/klines" => Some((false, "[]")),
             _ => None,
         };
         let held = wire.holds.iter().position(|on| on == path);
@@ -277,6 +280,10 @@ async fn exchange(
                 let (_, status, body) = wire.scripts.remove(at);
                 Some((status, body))
             },
+            (Some(_), None, None) if path == "/api/v3/time" => Some((
+                200,
+                format!(r#"{{"serverTime":{}}}"#, chrono::Utc::now().timestamp_millis()),
+            )),
             (Some((_, body)), None, None) => Some((200, body.to_owned())),
         };
         (answer, wire.used_weight)
@@ -566,6 +573,31 @@ async fn a_cancelled_reader_releases_its_slot_and_charge() {
     venue.shutdown().await.unwrap();
 }
 
+/// PS-6 (PLAN §6.10): the stop's one clock closing joins the reads. While a
+/// read slot or a read's blocking permit is still held its join cannot
+/// succeed; once each is back it does, and a read after it is refused as
+/// closing with nothing sent. The sampler's first cycle is out of reach and
+/// the owner keeps no pause keeper: the owner's own tasks end at the cancel.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stop_joins_the_reads_before_the_marker() {
+    let venue = venue().await;
+    let Rig { reads, _owner: mut owner, .. } = rig(venue.url());
+    owner.first = Duration::from_secs(3_600);
+    owner.keeper = None;
+    let slot = Arc::clone(&reads.slots).try_acquire_owned().unwrap();
+    let job = Arc::clone(&reads.workers).try_acquire_owned().unwrap();
+    let closing = owner.spawn();
+    closing.begin_closing();
+    assert!(!closing.join(soon(100)).await, "joined with a read slot held");
+    drop(slot);
+    assert!(!closing.join(soon(100)).await, "joined with a read's job running");
+    drop(job);
+    assert!(closing.join(soon(5_000)).await, "every slot and permit back");
+    assert_eq!(reads.rules(soon(1_000)).await.err(), Some(TimeError::Closing));
+    assert_eq!(venue.requests_total(), 0);
+    venue.shutdown().await.unwrap();
+}
+
 /// O1/O2's observation: the read owner asks for an on-demand sample, which
 /// the sampler (here the test) takes, publishes and answers; ACCOUNT is then
 /// signed on that sample, and its receipt names it.
@@ -588,7 +620,245 @@ async fn an_account_observation_reads_on_its_own_sample() {
     venue.shutdown().await.unwrap();
 }
 
+/// An ACCOUNT body of the run's UID with the base at zero and 1805.12 of the
+/// quote asset.
+const CUTOVER_ACCOUNT: &str = r#"{"makerCommission":15,"takerCommission":15,"buyerCommission":0,"sellerCommission":0,"commissionRates":{"maker":"0.00150000","taker":"0.00150000","buyer":"0.00000000","seller":"0.00000000"},"canTrade":true,"canWithdraw":false,"canDeposit":true,"brokered":false,"requireSelfTradePrevention":false,"preventSor":false,"updateTime":123456789,"accountType":"SPOT","balances":[{"asset":"BTC","free":"0.00000000","locked":"0.00000000"},{"asset":"USDT","free":"1800.00000000","locked":"5.12000000"}],"permissions":["SPOT"],"uid":354937868}"#;
+
+/// 8m-5a on the owner's own receipts: an observation on its on-demand
+/// sample qualifies against the run's UID and quote total and holds again
+/// at once; the next observation's sample replaces it (so completion judges
+/// only O2 again), and a receipt is never of another process's epoch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completion_observation_qualifies_on_the_owners_receipt() {
+    use crate::cutover_observation::{observe, Expected, ObservationRefusal};
+    let venue = venue().await;
+    let owner = rig(venue.url());
+    owner.publish(1);
+    let pair = robson_domain::Symbol::from_pair(SPOT_OPERATED_SYMBOL).unwrap();
+    let expected = Expected {
+        uid: "354937868",
+        quote_total: rust_decimal_macros::dec!(1805.12),
+        epoch: owner.handle.epoch,
+        pair: &pair,
+    };
+    // The sampler's part, as the test above plays it: sample `id` published
+    // and answered.
+    let sampler = &owner;
+    let sampled = |id: u128| async move {
+        let request = sampler.handle.requests.next().await;
+        sampler.publish(id);
+        request.answer(Ok(Uuid::from_u128(id)));
+    };
+    venue.script_next("/api/v3/account", 200, CUTOVER_ACCOUNT);
+    let (o1, ()) = tokio::join!(observe(&owner.reads, &expected), sampled(2));
+    let o1 = o1.unwrap();
+    assert_eq!((o1.sample_id, o1.epoch_id), (Uuid::from_u128(2), owner.handle.epoch));
+    assert_eq!(o1.quote_total, rust_decimal_macros::dec!(1805.12));
+    assert!((0..=1_000_000_000).contains(&o1.u_ns));
+    assert!(o1.observed.cut <= o1.observed.send_at && o1.observed.receive_at <= o1.observed.end);
+    o1.still_holds(&owner.reads).unwrap();
+    // Another process's epoch refuses the owner's next receipt.
+    venue.script_next("/api/v3/account", 200, CUTOVER_ACCOUNT);
+    let elsewhere = Expected { epoch: Uuid::from_u128(6), ..expected };
+    let (refused, ()) = tokio::join!(observe(&owner.reads, &elsewhere), sampled(3));
+    assert_eq!(refused.unwrap_err(), ObservationRefusal::Clock);
+    assert_eq!(o1.still_holds(&owner.reads), Err(ObservationRefusal::Stale));
+    assert_eq!(owner.used(), (40, 2));
+    venue.shutdown().await.unwrap();
+}
+
 const COMMISSION: &str = r#"{"symbol":"BTCUSDT","standardCommission":{"maker":"0.001","taker":"0.001","buyer":"0","seller":"0"},"specialCommission":{"maker":"0","taker":"0","buyer":"0","seller":"0"},"taxCommission":{"maker":"0","taker":"0","buyer":"0","seller":"0"},"discount":{"enabledForAccount":false,"enabledForSymbol":false,"discountAsset":"BNB","discount":"0.25"}}"#;
+
+
+/// The same loopback venue on the daemon's actual clock and budget owner.
+#[cfg(feature = "postgres")]
+pub(crate) struct CutoverRuntimeVenue(Venue);
+
+#[cfg(feature = "postgres")]
+impl CutoverRuntimeVenue {
+    pub(crate) async fn start(uid: u64, quote: rust_decimal::Decimal) -> Self {
+        let venue = venue().await;
+        venue.wire().serve_clock = true;
+        let mut response: serde_json::Value = serde_json::from_str(CUTOVER_ACCOUNT).unwrap();
+        response["uid"] = serde_json::json!(uid);
+        response["balances"][1]["free"] = serde_json::json!(quote.to_string());
+        response["balances"][1]["locked"] = serde_json::json!("0");
+        for _ in 0..2 {
+            venue.script_next("/api/v3/account", 200, &response.to_string());
+        }
+        Self(venue)
+    }
+
+    pub(crate) fn client(&self) -> Arc<BinanceRestClient> {
+        Arc::new(BinanceRestClient::with_harness_base_url(
+            self.0.url(),
+            API_KEY.into(),
+            API_SECRET.into(),
+        ))
+    }
+
+    pub(crate) fn observed_time(&self) -> bool {
+        self.0.requests().iter().any(|request| request.path == "/api/v3/time")
+    }
+
+    pub(crate) async fn verify_and_stop(self) {
+        let requests = self.0.requests();
+        assert_eq!(requests.iter().filter(|request| request.path == "/api/v3/account").count(), 2);
+        assert!(requests.iter().all(|request| match request.path.as_str() {
+            "/api/v3/time" => request.signature.is_none(),
+            "/api/v3/account" => request.signature == Some(true),
+            _ => false,
+        }));
+        assert_eq!(self.0.unserved_total(), 0);
+        self.0.shutdown().await.unwrap();
+    }
+}
+
+/// A budgeted clock and ACCOUNT reader on a fake venue for the certificate
+/// rehearsal. The expired startup grant is fixture time; the owner, clock,
+/// PostgreSQL clock store, signatures and receipt validation are real.
+#[cfg(feature = "postgres")]
+pub(crate) struct CutoverWire {
+    venue: Venue,
+    clock: Arc<NativeClock>,
+    budget: SharedBudget,
+    closing: Arc<ClockClosing>,
+    pub(crate) reads: SpotReads,
+}
+
+#[cfg(feature = "postgres")]
+impl CutoverWire {
+    pub(crate) async fn start(
+        pool: &sqlx::PgPool,
+        tenant: Uuid,
+        epoch: &EpochStart,
+        uid: &str,
+        quote: rust_decimal::Decimal,
+    ) -> Self {
+        let venue = venue().await;
+        venue.wire().serve_clock = true;
+        let mut response: serde_json::Value = serde_json::from_str(CUTOVER_ACCOUNT).unwrap();
+        response["uid"] = serde_json::json!(uid.parse::<u64>().unwrap());
+        response["balances"][1]["free"] = serde_json::json!(quote.to_string());
+        response["balances"][1]["locked"] = serde_json::json!("0");
+        for _ in 0..2 {
+            venue.script_next("/api/v3/account", 200, &response.to_string());
+        }
+        let clock = Arc::new(NativeClock::initialize().unwrap());
+        let now = clock.capture().unwrap();
+        let start = now.nanoseconds() - 61 * SECOND;
+        let grant_start =
+            TickCapture::new(now.domain(), (start / SECOND) as i64, (start % SECOND) as i64)
+                .unwrap();
+        let budget = SharedBudget::non_trading(grant_start, None, false).unwrap();
+        let client = Arc::new(BinanceRestClient::with_harness_base_url(
+            venue.url(),
+            API_KEY.into(),
+            API_SECRET.into(),
+        ));
+        client.close_unbudgeted_sends();
+        let mut owner = ClockOwner::non_trading(
+            Arc::clone(&clock),
+            Arc::clone(&client),
+            pool,
+            tenant,
+            epoch,
+            &budget,
+        )
+        .unwrap();
+        // Only on-demand samples may contribute to the exact four requests.
+        owner.first = Duration::from_secs(3_600);
+        let reads = SpotReads::new(owner.handle(), client, budget.clone());
+        let closing = owner.spawn();
+        Self {
+            venue,
+            clock,
+            budget: budget.time_owner(),
+            closing,
+            reads,
+        }
+    }
+
+    pub(crate) fn script_boundary_mark(&self, start_ms: i64, close: &str) {
+        let rows = serde_json::json!([[start_ms, "0", "0", "0", close, "0", start_ms + 59_999]]);
+        self.venue.script_next("/api/v3/klines", 200, &rows.to_string());
+    }
+
+    pub(crate) async fn verify_boundary_and_stop(self, start_ms: i64) {
+        self.closing.begin_closing();
+        assert!(self.closing.join(soon(5_000)).await);
+        assert_eq!(self.budget.usage(|| self.clock.capture().ok()).unwrap().0, 23);
+        assert_eq!(self.budget.handoffs().unwrap(), 3);
+        let requests = self.venue.requests();
+        assert_eq!(requests.len(), 3);
+        for (request, (path, signature)) in requests.iter().zip([
+            ("/api/v3/time", None),
+            ("/api/v3/account", Some(true)),
+            ("/api/v3/klines", None),
+        ]) {
+            assert_eq!((request.path.as_str(), request.signature), (path, signature));
+        }
+        assert!(requests[2]
+            .query
+            .split('&')
+            .any(|field| field == format!("startTime={start_ms}")));
+        assert_eq!(self.venue.unserved_total(), 0);
+        self.venue.shutdown().await.unwrap();
+    }
+
+    pub(crate) async fn verify_and_stop(self, observations: u64) {
+        self.closing.begin_closing();
+        assert!(self.closing.join(soon(5_000)).await);
+        assert_eq!(self.budget.usage(|| self.clock.capture().ok()).unwrap().0, 21 * observations);
+        assert_eq!(self.budget.handoffs().unwrap(), 2 * observations);
+        let requests = self.venue.requests();
+        let observed: Vec<_> = requests.iter().map(|r| (r.path.as_str(), r.signature)).collect();
+        assert_eq!(observed.len() as u64, 2 * observations);
+        for pair in observed.chunks_exact(2) {
+            assert_eq!(pair, [("/api/v3/time", None), ("/api/v3/account", Some(true))]);
+        }
+        assert_eq!(self.venue.unserved_total(), 0);
+        self.venue.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn cutover_observation_pair_uses_four_loopback_reads_and_weight_42(pool: sqlx::PgPool) {
+    use crate::cutover_observation::{observe_both, Expected};
+
+    let tenant = Uuid::now_v7();
+    let start = crate::process_epoch::start_epoch(&pool, tenant, "cutover-rehearsal")
+        .await
+        .unwrap();
+    let pair = robson_domain::Symbol::from_pair(SPOT_OPERATED_SYMBOL).unwrap();
+    let expected = Expected {
+        uid: "354937868",
+        quote_total: rust_decimal_macros::dec!(1805.12),
+        epoch: start.epoch.epoch_id,
+        pair: &pair,
+    };
+    let wire = CutoverWire::start(&pool, tenant, &start, expected.uid, expected.quote_total).await;
+    let observed = observe_both(&wire.reads, &expected).await.unwrap();
+    assert_ne!(observed.o1.sample_id, observed.o2.sample_id);
+    assert_eq!(observed.o1.epoch_id, expected.epoch);
+    assert_eq!(observed.o2.epoch_id, expected.epoch);
+    assert_eq!(observed.o2.quote_total, expected.quote_total);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.clock_samples WHERE tenant_id = $1 AND process_epoch = $2
+         AND sample_id IN ($3, $4)",
+    )
+    .bind(tenant)
+    .bind(expected.epoch)
+    .bind(observed.o1.sample_id)
+    .bind(observed.o2.sample_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 2);
+    wire.verify_and_stop(2).await;
+}
 
 /// HMAC-SHA256 in hex, independent of the client's signer (the fixed test
 /// secret fits one block).

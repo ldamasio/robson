@@ -1118,7 +1118,7 @@ async fn a_balance_poll_counts_each_statement_under_its_operation(pool: PgPool) 
         ("boundary_zero_reset", 9),
         ("boundary_apply", 7),
     ];
-    let poll = daemon.poll_month_boundary(january);
+    let poll = Box::pin(daemon.poll_month_boundary(january));
     let (polled, jobs, shape) = observed(&proxy, &probe, &owners, poll).await;
     assert!(polled.unwrap());
     assert_eq!(shape.len(), 25, "{shape:?}");
@@ -1129,7 +1129,7 @@ async fn a_balance_poll_counts_each_statement_under_its_operation(pool: PgPool) 
         ("boundary_apply", kinds(&shape[18..]), 7, false, false, 1),
     ]);
     let later = january + chrono::Duration::seconds(60);
-    let poll = daemon.poll_month_boundary(later);
+    let poll = Box::pin(daemon.poll_month_boundary(later));
     let (polled, jobs, shape) = observed(&proxy, &probe, &[("boundary_tick", 7)], poll).await;
     assert!(!polled.unwrap());
     assert_eq!(shape.len(), 7, "{shape:?}");

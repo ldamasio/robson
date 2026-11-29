@@ -134,17 +134,37 @@ fn is_test_attribute(rest: &str) -> bool {
     attribute.starts_with("#[cfg(test)]") || attribute.starts_with("#[cfg(all(test,")
 }
 
-/// Byte offset just past the item that starts at `start` (its attributes
-/// included): its `;`, or the brace that closes its body.
+/// An attributed field starts with its name and type/value separator.
+fn starts_field(mut item: &str) -> bool {
+    item = item.trim_start();
+    while let Some(attribute) = item.strip_prefix("#[") {
+        let Some((_, rest)) = attribute.split_once(']') else {
+            return false;
+        };
+        item = rest.trim_start();
+    }
+    let length = item.bytes().take_while(|b| is_ident(*b)).count();
+    let rest = item[length..].trim_start();
+    length > 0 && rest.starts_with(':') && !rest.starts_with("::")
+}
+
+/// Byte offset past the item: its terminator, closing brace or field comma.
 fn item_end(code: &str, start: usize) -> usize {
-    let (mut braces, mut groups, mut at) = (0i32, 0i32, start);
+    let field = starts_field(&code[start..]);
+    let (mut braces, mut groups, mut angles, mut at) = (0i32, 0i32, 0i32, start);
     for (kind, part) in segments(&code[start..]) {
         if kind == Kind::Code {
             for (offset, c) in part.char_indices() {
                 match c {
                     '(' | '[' => groups += 1,
                     ')' | ']' => groups -= 1,
+                    '<' if field && groups == 0 => angles += 1,
+                    '>' if field && groups == 0 && angles > 0 => angles -= 1,
+                    ',' if field && braces == 0 && groups == 0 && angles == 0 => {
+                        return at + offset + 1;
+                    },
                     '{' => braces += 1,
+                    '}' if field && braces == 0 && groups == 0 => return at + offset,
                     '}' => {
                         braces -= 1;
                         if braces == 0 && groups == 0 {
@@ -581,6 +601,25 @@ fn source(file: &str) -> String {
 
 #[test]
 fn the_guard_reads_production_code_only() {
+    let fields = production(
+        "struct Example {
+    #[cfg(all(test, feature = \"postgres\"))]
+             removed: Option<Result<(u8, u8), ()>>,
+    kept: u8,
+}
+         impl Example {
+fn build() -> Self { Self {
+         #[cfg(test)]
+removed: None,
+kept: 0,
+} }
+}
+",
+    );
+    assert!(!fields.contains("removed"));
+    assert!(fields.contains("kept: u8") && fields.contains("kept: 0"));
+    assert!(fields.contains("fn build"));
+
     let text = production(
         "fn kept() { let s = \"} // {\"; let c = '{'; }\n\
          // PgPool::connect in a comment\n\
@@ -630,14 +669,17 @@ fn every_daemon_pool_and_connection_is_built_where_the_bounds_reach_it() {
         // and the pause restoration (300 ms lock, 1 s statement, 1 s idle at
         // startup).
         ("venue_budget/restore.rs", "", "existing_pause"),
-        // PS-2a's non-trading budget bootstrap (no production caller until
-        // PS-6 composes the non-trading start): one raw connection from the
+        // PS-2a's non-trading budget bootstrap (composed only by PS-6's
+        // non-trading start, which `main` does not build): one raw connection from the
         // pool's options with 300 ms lock, 1 s statement and 1 s idle at
         // startup, then sql/settings.sql checked; 5 s overall with the
         // restoration.
         ("venue_budget/bootstrap.rs", "", "observe_non_trading"),
+        // 8m-4's bounded apply owns a single raw socket and inherits the
+        // daemon's startup limits before BEGIN and the transaction's bounds.
+        ("cutover_tx/tx2.rs", "", "apply_tx"),
         // PS-2b's pause keeper write (spawned only by PS-3's non-trading
-        // TIME owner, itself without a production caller until PS-6): one
+        // TIME owner, built only by PS-6's non-trading start): one
         // raw connection at a time from the pool's options with 300 ms lock,
         // 1 s statement and 1 s idle at startup, sql/settings.sql checked,
         // 2 s per write; its lost-ACK confirmation opens one fresh one alike.
@@ -774,6 +816,9 @@ fn every_mention_of_a_session_bound_is_a_known_one() {
         // reached through.
         ("venue_budget/n5_claim/../sql/settings.sql", settings_sql()),
         ("venue_budget/source_audit/../sql/settings.sql", settings_sql()),
+        // Completion sets its reviewed 2 s / 5 s / 5 s bounds immediately
+        // after BEGIN, before the one exclusive certificate lock.
+        ("cutover_tx/tx2/completion.rs", each("set_config local")),
     ]
     .into_iter()
     .map(|(file, mentions)| (file.to_string(), mentions))
@@ -981,8 +1026,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // 8l-3b's dormant cash writer takes 8k-2's qualified verdict and its
     // interval (`BaseVerdict`, `ObservationInterval`) as its input.
     // 8l-5a's dormant re-anchor runs O1 and O2 through 8k-3a's capture.
+    // 8m-5a's dormant cutover observer reuses only the receipt interval.
     let detector_users = BTreeSet::from(
         [
+            "cutover_observation.rs",
             "lib.rs",
             "venue_ledger_store/cash/writer.rs",
             "venue_ledger_store/cash/reanchor.rs",
@@ -992,6 +1039,18 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(outside("balance_reconciliation", "balance_reconciliation/"), detector_users);
     assert_eq!(source("lib.rs").matches("mod balance_reconciliation;").count(), 1);
     assert_eq!(outside("read_pre", "balance_reconciliation/"), none);
+    let completion = "cutover_tx/tx2/completion.rs";
+    let completion_writes = "cutover_completion_writes.rs";
+    // 8m-6's certificate service adapts its injected evidence to completion's
+    // observation port.
+    let certificate = "cutover_certificate.rs";
+    let observation_users: BTreeSet<_> =
+        ["lib.rs", completion, completion_writes, certificate].map(String::from).into();
+    assert_eq!(outside("cutover_observation", "cutover_observation"), observation_users);
+    // 8m-6: the daemon's non-trading start reads and labels its mode (§6.9
+    // step 1); nothing else names the module.
+    let mode_users: BTreeSet<String> = ["daemon.rs", "lib.rs", "api.rs"].map(String::from).into();
+    assert_eq!(outside("cutover_mode", "cutover_mode"), mode_users);
     // 8l-1: S8-4's tables are migrations only; the production texts that
     // name any of them are 8l-2's read-only barrier statement, 8l-3a's
     // read-only cash statements, record_trades' one write, the
@@ -1037,14 +1096,41 @@ fn package5a_owners_stay_dormant_or_bounded() {
     ];
     // 8p-4's leg-facts statement, which has no production caller (below).
     let leg_facts_sql = "venue_ledger_store/leg_facts.sql";
+    // 8m-4's tx2b: the cutover anchor's insert (quote, no observation) and
+    // its re-read, which has no production caller (8m-6).
+    let tx2_rs = "cutover_tx/tx2.rs";
     let expected: BTreeSet<String> = cash_sql
         .iter()
-        .chain([&barrier, &trades, &leg_facts_sql])
+        .chain([
+            &barrier,
+            &trades,
+            &leg_facts_sql,
+            &tx2_rs,
+            &completion,
+            &completion_writes,
+            &"boundary/boundary_completion_context.sql",
+            &"boundary/digest.sql",
+        ])
         .chain(&writer)
         .chain(&reanchor_sql)
         .map(|file| file.to_string())
         .collect();
     assert_eq!(named, expected);
+    let tx2_tables: Vec<&str> =
+        tables.into_iter().filter(|table| naming(table).contains(tx2_rs)).collect();
+    assert_eq!(tx2_tables, ["cash_anchors"]);
+    let completion_tables = |owner: &str| {
+        tables
+            .into_iter()
+            .filter(|table| naming(table).contains(owner))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(completion_tables(completion), ["cash_anchors", "cash_discrepancies"]);
+    assert_eq!(completion_tables(completion_writes), [
+        "cash_anchors",
+        "cash_checkpoints",
+        "cash_discrepancies"
+    ]);
     for file in cash_sql.iter().chain([&barrier, &writer[0], &reanchor_sql[0], &leg_facts_sql]) {
         let text = source(file);
         assert!(["INSERT", "UPDATE", "DELETE"].iter().all(|w| !text.contains(w)), "{file}");
@@ -1057,7 +1143,14 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(naming("INSERT INTO accounting_invalidations"), only(trades));
     // 8l-3a: E(t) and the cash predicates run on their caller's connection
     // and have no production caller yet (8l-3b, 8l-8, 8p, 8n).
-    assert_eq!(outside("read_cash_state", "venue_ledger_store/cash"), none);
+    let boundary_readers: BTreeSet<String> = [
+        "boundary/context.rs",
+        "boundary/validity.rs",
+        "boundary/first_reset.rs",
+    ]
+    .map(String::from)
+    .into();
+    assert_eq!(outside("read_cash_state", "venue_ledger_store/cash"), boundary_readers);
     assert_eq!(outside("CASH_STATE", "venue_ledger_store/cash"), none);
     // 8l-3b: the cash writer is declared; 8k-3c's dormant route is its one
     // caller (8k-3d's task calls the route).
@@ -1073,30 +1166,128 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(outside("CashReanchor", "venue_ledger_store/cash"), only("api/cash_reanchor.rs"));
     let service: BTreeSet<String> = [reanchor, commit].map(String::from).into();
     assert_eq!(naming("CashReanchor {"), service);
-    // 8p-1: S8-5's tables are migrations; 8p-2's boundary owner is the one
-    // production text naming any of them. It inserts the pending snapshot
-    // rows and reads the activation basis 8m will write, on the bounds of
-    // balance_accounting.rs; the other three wait for 8p-5..9.
-    assert_eq!(naming("boundary_snapshots"), only("boundary.rs"));
-    assert_eq!(naming("activation_bases"), only("boundary.rs"));
-    let later = [
-        "boundary_reopenings",
-        "boundary_snapshot_revisions",
-        "boundary_carried_legs",
-    ];
-    assert_eq!(later.iter().flat_map(|table| naming(table)).collect::<BTreeSet<_>>(), none);
+    // 8p-2 writes pending rows; 8p-5 locks its exact row and writes its
+    // revision and carried legs; 8p-8 reads the revision and actual inputs.
+    let names = |files: &[&str]| files.iter().map(|file| file.to_string()).collect::<BTreeSet<_>>();
+    let context = "boundary/boundary_completion_context.sql";
+    let writes = "boundary/completion_writes.rs";
+    let boundary_completion = "boundary/completion.rs";
+    let validity = "boundary/validity_head.sql";
+    let first_reset = "boundary/first_reset.rs";
+    let reset_guard = "boundary/first_reset_guard.sql";
+    let reset_view = "boundary/first_reset_view.sql";
+    assert_eq!(
+        naming("boundary_snapshots"),
+        names(&[
+            "boundary.rs",
+            context,
+            writes,
+            validity,
+            first_reset,
+            reset_guard,
+            reset_view
+        ])
+    );
+    assert_eq!(
+        naming("activation_bases"),
+        names(&[
+            "boundary.rs",
+            context,
+            validity,
+            tx2_rs,
+            completion,
+            completion_writes
+        ])
+    );
+    assert_eq!(
+        naming("boundary_snapshot_revisions"),
+        names(&[context, writes, validity, reset_guard, reset_view])
+    );
+    assert_eq!(naming("boundary_carried_legs"), only(writes));
+    assert_eq!(naming("boundary_reopenings"), none);
+    assert_eq!(naming("write_completion("), names(&[completion, completion_writes]));
+    assert_eq!(naming("write_snapshot_completion("), names(&[writes, boundary_completion]));
+    assert_eq!(outside("boundary::validity", "boundary/"), none);
+    assert_eq!(outside("boundary::context", "boundary/"), none);
+    assert!(squeeze(&source(writes)).contains("_key:&Participating"));
+    let context_sql = source(context);
+    assert!(context_sql.contains("FOR UPDATE OF s"));
+    assert!(["INSERT INTO", "UPDATE public.", "DELETE FROM"]
+        .iter()
+        .all(|x| !context_sql.contains(x)));
+    assert_eq!(
+        naming("digest.sql"),
+        names(&["boundary/validity.rs", boundary_completion, first_reset])
+    );
+    assert_eq!(outside("boundary::completion", "boundary/"), none);
     let boundary = squeeze(&source("boundary.rs"));
     assert!(boundary.contains("sqlx::query(BOUNDS)"), "{boundary}");
     assert!(!boundary.contains("set_config"), "only the ledger's bounds: {boundary}");
-    // 8m-1 and 8m-3: S8-6's runs are read only by the cutover report's
-    // statement (no writer yet, 8m-4 and 8m-5), and the report is dormant:
-    // only its module declaration names it (8m-4 and 8m-6 call it).
-    assert_eq!(naming("venue_cutover"), only("cutover_report.sql"));
-    assert_eq!(outside("cutover_report", "cutover_report"), only("lib.rs"));
+    // 8m-1, 8m-3 and 8m-4: S8-6's runs are read by the cutover report's
+    // statement and written only by 8m-4's dormant tx1, tx2 and abandonment
+    // (8m-5's completion follows); the report is named only by its module
+    // declaration, tx1 and tx2's resume, which have no production caller
+    // (8m-6). tx2 is tx1's child module, declared there, and runs on the
+    // ledger's bounds: the resume, tx2a, the apply (8m-4 PLAN-r2 split C),
+    // tx2b and abandonment.
+    let tx2_rs = "cutover_tx/tx2.rs";
+    let runs: BTreeSet<String> = [
+        "cutover_report.sql",
+        "cutover_tx.rs",
+        tx2_rs,
+        completion,
+        completion_writes,
+        "cutover_mode.rs",
+    ]
+    .map(String::from)
+    .into();
+    assert_eq!(naming("venue_cutover"), runs);
+    // 8m-6: the certificate service is the one caller of the report, tx1,
+    // tx2, resume, abandonment and completion; it runs no statement of its
+    // own: its endpoints take it as a router extension, which only the
+    // daemon's cutover-mode composition adds, on the manager's own streams
+    // and PS's reads, and only with injected evidence. No production code
+    // implements that evidence or builds the report's venue facts (8m-7).
+    let report_users: BTreeSet<String> =
+        ["lib.rs", "cutover_tx.rs", tx2_rs, certificate].map(String::from).into();
+    assert_eq!(outside("cutover_report", "cutover_report"), report_users);
+    let tx_users: BTreeSet<String> = ["lib.rs", certificate].map(String::from).into();
+    assert_eq!(outside("cutover_tx", "cutover_tx"), tx_users);
+    assert_eq!(
+        naming("cutover_generation.sql"),
+        ["cutover_tx.rs", completion].map(String::from).into()
+    );
+    assert_eq!(outside("tx1(", "cutover_tx"), only(certificate));
+    assert_eq!(outside("continue_run(", "cutover_tx"), only(certificate));
+    assert_eq!(outside("tx2::", "cutover_tx"), only(certificate));
+    assert_eq!(naming("exclude("), only(completion));
+    assert_eq!(outside("write_completion(", "cutover_completion_writes"), only(completion));
+    assert_eq!(outside("CompletionInput", "cutover_tx"), only(certificate));
+    assert_eq!(outside("cutover_certificate", "cutover_certificate"), {
+        ["lib.rs", "api/cutover.rs", "daemon.rs", "stop.rs"].map(String::from).into()
+    });
+    assert_eq!(outside("CutoverCertificate", "cutover_certificate"), {
+        ["api/cutover.rs", "daemon.rs", "stop.rs"].map(String::from).into()
+    });
+    assert_eq!(naming("CutoverCertificate {"), only(certificate));
+    assert_eq!(naming("CutoverEvidence for"), none);
+    assert_eq!(naming("VenueFacts {"), only("cutover_report.rs"));
+    let service = squeeze(&source(certificate));
+    assert!(!service.contains("sqlx::query"), "the service sends no statement of its own");
+    let tx1 = squeeze(&source("cutover_tx.rs"));
+    assert!(tx1.contains("sqlx::query(BOUNDS)"), "{tx1}");
+    assert_eq!(tx1.matches(".begin_with(").count(), 1, "{tx1}");
+    assert_eq!(tx1.matches("pub(crate)modtx2;").count(), 1, "{tx1}");
+    let tx2 = squeeze(&source(tx2_rs));
+    assert_eq!(tx2.matches("sqlx::query(BOUNDS)").count(), 5, "{tx2}");
+    assert!(!tx2.contains("set_config"), "only the ledger's bounds: {tx2}");
     // 8l-2: the barrier runs on its caller's connection, and neither it nor
     // the gate's invalidity marks has a production caller yet (8l-3, 8l-7,
     // 8l-8, 8n).
-    assert_eq!(outside("read_settlement", "venue_ledger_store/settlement.rs"), none);
+    assert_eq!(
+        outside("read_settlement", "venue_ledger_store/settlement.rs"),
+        names(&["boundary/context.rs", "boundary/validity.rs"])
+    );
     // 8l-3b's context read embeds the barrier (one statement, PLAN-r4 §6.4)
     // and its final qualification reads the marks; the writer is dormant.
     // 8k-3a's dormant capture reads them before pre and after post.
@@ -1107,7 +1298,11 @@ fn package5a_owners_stay_dormant_or_bounded() {
         writer_rs.iter().cloned().chain([commit.to_string()]).collect();
     assert_eq!(outside("SETTLEMENT_BARRIER", "venue_ledger_store/settlement.rs"), barrier_users);
     let capture = "balance_reconciliation/capture.rs".to_string();
-    let marks = barrier_users.iter().cloned().chain([capture]).collect::<BTreeSet<_>>();
+    let marks = barrier_users
+        .iter()
+        .cloned()
+        .chain([capture, boundary_completion.to_string()])
+        .collect::<BTreeSet<_>>();
     assert_eq!(naming("invalidity_marks"), marks);
     assert_eq!(naming(".pending_evidence("), none);
     // 8l-4a: its writers run on the journal's and the clear's bounded
@@ -1122,6 +1317,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // 8l-4b: every production projector apply passes the context's step (its
     // bounds first, on the projector's pool): the append path, the stream
     // repair and the projection worker, which takes the manager's context.
+    // 8m-4's tx2 (PLAN-r2 split C) applies its recalibration through the
+    // projector's keyed entry instead, inside its own bounded transaction on
+    // one raw connection: the bounds, the key and its context's conditional
+    // bump first, its receipt after. An unfinished socket is dropped raw.
     assert_eq!(naming("apply_event_to_projections("), none);
     let steps: BTreeSet<String> = [
         "event_streams.rs",
@@ -1131,6 +1330,32 @@ fn package5a_owners_stay_dormant_or_bounded() {
     .map(String::from)
     .into();
     assert_eq!(outside("projector_step(", "balance_accounting.rs"), steps);
+    assert_eq!(
+        naming("apply_capital_base_recalibration_participating("),
+        only("cutover_tx/tx2.rs")
+    );
+    let apply = squeeze(&function(&source("cutover_tx/tx2.rs"), "async fn apply_tx("));
+    assert!(
+        apply.contains(
+            "letmutconnection=PgConnection::connect_with(&ctx.pool.connect_options()).await?;\
+             letmuttx=connection\
+             .begin().instrument(io(2)).await?;sqlx::query(BOUNDS).execute(&mut*tx).instrument(io(1))\
+             .await?;"
+        ),
+        "{apply}"
+    );
+    // In order: the key, the conditional bump from v₁, the recalibration on
+    // the same transaction, the receipt and COMMIT.
+    let at =
+        |needle: &str| apply.find(needle).unwrap_or_else(|| panic!("`{needle}` not in {apply}"));
+    let order = [
+        at("letkey=participate(&muttx).await?;"),
+        at("matchaccounting.advance_from(&muttx,&key,run.v1).await{"),
+        at("apply_capital_base_recalibration_participating(&muttx,&key,&envelope).await"),
+        at("sqlx::query_as(RECEIPT)"),
+        at("tx.commit()"),
+    ];
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}: {apply}");
     assert!(
         daemon.contains("letaccounting=self.position_manager.read().await.balance_accounting();")
     );
@@ -1138,6 +1363,9 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // owned-connection entry, on a connection it holds as a LedgerConnection,
     // so a late or failed apply retires it raw.
     assert_eq!(naming("apply_month_boundary_reset_on("), only("boundary.rs"));
+    assert_eq!(naming("apply_first_boundary_reset_on("), only(first_reset));
+    assert_eq!(outside("boundary::first_reset", "boundary/"), none);
+    assert!(source(reset_guard).contains("FOR UPDATE OF s"));
     let zero_reset = squeeze(&function(&source("boundary.rs"), "async fn zero_reset("));
     assert!(
         zero_reset.contains(
@@ -1178,49 +1406,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // connection its caller passes, so it opens none and sets no bound; nothing
     // outside it calls it or names its statement until 8p-5.
     let reader = "venue_ledger_store/leg_facts.rs";
-    assert_eq!(outside("read_leg_facts", reader), none);
+    assert_eq!(outside("read_leg_facts", reader), only(boundary_completion));
     assert_eq!(outside("LEG_FACTS", reader), none);
 }
 
-/// PS-2a's non-trading budget bootstrap (its connection owner is allowed
-/// above), the budget it builds and PS-3's TIME owner on it have no
-/// production caller until PS-6 composes the non-trading start.
-#[test]
-fn ps2a_non_trading_budget_stays_dormant() {
-    let sources = production_sources();
-    // PS-3: the TIME owner's non-trading constructor takes the budget and its
-    // TIME handle; nothing else does, and nothing calls the constructor yet.
-    // PS-5b: the read owner holds the same budget; nothing constructs it yet.
-    let (clock, reads) = ("venue_clock_owner.rs", "venue_clock_owner/reads.rs");
-    for (needle, owners) in [
-        ("observe_non_trading", &[][..]),
-        ("bootstrap::non_trading(", &[]),
-        ("NonTradingBudget", &[clock, reads]),
-        (".time_owner()", &[clock]),
-        ("ClockOwner::non_trading(", &[]),
-        ("SpotReads::new(", &[]),
-    ] {
-        let outside: BTreeSet<&str> = sources
-            .iter()
-            .filter(|s| s.text.contains(needle) && !s.file.starts_with("venue_budget/"))
-            .map(|s| s.file.as_str())
-            .filter(|file| !owners.contains(file))
-            .collect();
-        assert!(outside.is_empty(), "{needle} reached from {outside:?}");
-    }
-    let owner = source("venue_clock_owner.rs");
-    assert_eq!(owner.matches(".time_owner()").count(), 1, "{owner}");
-    // Its one connection inherits the pool's bounds and tightens them at
-    // startup, before its first statement.
-    let observe = squeeze(&function(
-        &source("venue_budget/bootstrap.rs"),
-        "pub(crate) async fn observe_non_trading(",
-    ));
-    assert!(
-        observe.contains(
-            r#"letoptions=(*pool.connect_options()).clone().options([("lock_timeout","300ms"),("statement_timeout","1s"),("idle_in_transaction_session_timeout","1s"),]);"#
-        ),
-        "{observe}"
-    );
-    assert!(observe.contains("letmutconnection=options.connect().await"), "{observe}");
-}
+#[cfg(all(test, feature = "postgres"))]
+#[path = "session_bounds_ps6/ps6_spot_source_guards.rs"]
+mod ps6_guards;
