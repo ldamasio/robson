@@ -514,7 +514,7 @@ async fn guarded_append(
         now: reset.now,
         assets: reset.assets,
     };
-    let cash = read_cash_state(&mut **tx, &query).instrument(io(1)).await?;
+    let cash = read_cash_state(tx, &query).instrument(io(1)).await?;
     if let Err(refusal) = qualify_cash(&approved, &cash) {
         return Ok(Err(refusal));
     }

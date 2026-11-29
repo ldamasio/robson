@@ -287,8 +287,8 @@ impl CutoverCertificate {
         Tx2Context {
             pool: &self.pool,
             accounting: &self.accounting,
-            streams: &*self.streams,
-            journal: &*self.journal,
+            streams: &self.streams,
+            journal: &self.journal,
         }
     }
 

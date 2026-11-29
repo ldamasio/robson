@@ -821,7 +821,8 @@ async fn anchor_mutations_refuse_the_wrong_rows(pool: PgPool) -> Result<()> {
     ensure!(t.rows(first.cutover_id).await? == (1, 1));
     ensure!(abandon(&t.rig.pool, first.cutover_id, AbandonReason::Operator).await?);
 
-    let planted: [(&str, Option<&str>, Option<(i32, &str, Option<&str>)>); 5] = [
+    type Activation<'a> = Option<(i32, &'a str, Option<&'a str>)>;
+    let planted: [(&str, Option<&str>, Activation<'_>); 5] = [
         ("anchor quote", Some("2100"), None),
         ("anchor rescaled quote", Some("2100.12345678910"), None),
         ("activation quote", None, Some((0, "0", Some("2100")))),
@@ -1222,7 +1223,8 @@ async fn abandoned_run_leaves_the_activation_pending(pool: PgPool) -> Result<()>
     ensure!(second.v1 == first.v1 + 2, "{second:?}");
     let done = continue_run(t.ctx(), second.cutover_id).await?;
     ensure!(done.version == second.v1 + 2);
-    let rows: Vec<(Uuid, String, Option<DateTime<Utc>>, Option<DateTime<Utc>>)> = sqlx::query_as(
+    type Bases = (Uuid, String, Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+    let rows: Vec<Bases> = sqlx::query_as(
         "SELECT b.cutover_id, b.state, b.as_of, a.as_of FROM activation_bases b
          JOIN cash_anchors a USING (tenant_id, venue_id, cutover_id) ORDER BY b.created_at",
     )

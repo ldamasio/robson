@@ -818,7 +818,7 @@ pub(crate) fn changed(
     if report
         .checks
         .iter()
-        .any(|(id, verdict)| !verdict.pass && !(*id == "c9c" && unapplied_basis))
+        .any(|(id, verdict)| !(verdict.pass || *id == "c9c" && unapplied_basis))
     {
         return Some(AbandonReason::CheckFailed);
     }

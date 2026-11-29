@@ -79,7 +79,8 @@ fn the_verdict_refuses_each_clause_with_its_reason() {
         verdict(&run, &rebuilt, fresh)
     };
     assert_eq!(judge(|_| {}), Ok(ANCHOR));
-    let cases: [(fn(&mut Fresh), Attempt); 17] = [
+    type Case = (fn(&mut Fresh), Attempt);
+    let cases: [Case; 17] = [
         (|f| f.state = Some("complete".into()), Ended),
         (|f| f.state = None, Ended),
         (|f| f.fresh_month = false, Refused(A::MonthChanged)),

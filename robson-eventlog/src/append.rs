@@ -1,6 +1,6 @@
 //! Event Appending with Optimistic Concurrency
 
-use chrono::{NaiveDate, Utc};
+use chrono::NaiveDate;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use tracing::{debug, warn, Instrument as _};
 use uuid::Uuid;

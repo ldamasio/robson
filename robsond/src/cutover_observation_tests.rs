@@ -280,7 +280,8 @@ fn the_clock_evidence_is_the_receipts_own() {
     aged.handoff = tick(aged.receive.after_ns - 60 * SECOND);
     one(aged).unwrap();
 
-    let cases: [(&str, fn(&mut ReadReceipt)); 10] = [
+    type Case = (&'static str, fn(&mut ReadReceipt));
+    let cases: [Case; 10] = [
         ("no sample", |r| r.sample = None),
         ("u above 1 s", |r| r.sample = Some((Uuid::from_u128(1), 2 * SECOND + 1))),
         ("a negative u2", |r| r.sample = Some((Uuid::from_u128(1), -1))),

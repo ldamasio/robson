@@ -116,7 +116,7 @@ fn only_the_identical_event_under_the_command_id_is_reused() {
     let rebuilt = rebuild(Uuid::now_v7(), &run).unwrap();
     let same = existing(&rebuilt);
     assert_eq!(identity(&[], &rebuilt), Identity::None);
-    assert_eq!(identity(&[same.clone()], &rebuilt), Identity::Same(same.event_id));
+    assert_eq!(identity(std::slice::from_ref(&same), &rebuilt), Identity::Same(same.event_id));
     let mut retyped = same.clone();
     retyped.event_type = "month_boundary_reset".into();
     let mut based = same.clone();
@@ -126,7 +126,11 @@ fn only_the_identical_event_under_the_command_id_is_reused() {
     let mut extended = same.clone();
     extended.payload["note"] = json!("x");
     for different in [retyped, based, restamped, extended] {
-        assert_eq!(identity(&[different.clone()], &rebuilt), Identity::Different, "{different:?}");
+        assert_eq!(
+            identity(std::slice::from_ref(&different), &rebuilt),
+            Identity::Different,
+            "{different:?}"
+        );
     }
     assert_eq!(identity(&[same.clone(), existing(&rebuilt)], &rebuilt), Identity::Different);
 }
@@ -216,17 +220,31 @@ fn a_receipt_counts_only_for_the_exact_run_event_and_sequence() {
                 run.cutover_id,
                 v1,
                 Some(observed),
-                &[event.clone()],
-                &[wrong.clone()],
+                std::slice::from_ref(&event),
+                std::slice::from_ref(wrong),
                 &rebuilt,
             );
             assert_eq!(stage, Err(AbandonReason::CheckFailed), "{wrong:?}");
         }
         // A receipt with no exact event of the run, or two receipts.
-        let none = classify(run.cutover_id, v1, Some(observed), &[], &[exact.clone()], &rebuilt);
+        let none = classify(
+            run.cutover_id,
+            v1,
+            Some(observed),
+            &[],
+            std::slice::from_ref(&exact),
+            &rebuilt,
+        );
         assert_eq!(none, Err(AbandonReason::CheckFailed));
         let two = [exact.clone(), other_event.clone()];
-        let twice = classify(run.cutover_id, v1, Some(observed), &[event.clone()], &two, &rebuilt);
+        let twice = classify(
+            run.cutover_id,
+            v1,
+            Some(observed),
+            std::slice::from_ref(&event),
+            &two,
+            &rebuilt,
+        );
         assert_eq!(twice, Err(AbandonReason::CheckFailed));
     }
 }
