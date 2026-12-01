@@ -1056,8 +1056,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // read-only cash statements, record_trades' one write, the
     // unattributed-fill invalidation (PLAN-r4 §6.10), 8l-3b's cash writer
     // (its context read and its checkpoint, discrepancy and sighting writes;
-    // PLAN-r4 §6.4), which has no production caller, and 8p-4's read-only
-    // leg-facts statement, which names dust_ledger only.
+    // PLAN-r4 §6.4), which has no production caller, 8p-4's read-only
+    // leg-facts statement, which names dust_ledger only, and 8l-6b's read-only
+    // cohort-net statement, which names dust_ledger only and has no
+    // production caller (8l-8 composes it).
     let tables = [
         "cash_anchors",
         "cash_checkpoints",
@@ -1096,6 +1098,9 @@ fn package5a_owners_stay_dormant_or_bounded() {
     ];
     // 8p-4's leg-facts statement, which has no production caller (below).
     let leg_facts_sql = "venue_ledger_store/leg_facts.sql";
+    // 8l-6b's cohort-net statement (PLAN-r4 §6.1), which has no production
+    // caller.
+    let cohort_sql = "venue_ledger_store/trade_accounting.sql";
     // 8m-4's tx2b: the cutover anchor's insert (quote, no observation) and
     // its re-read, which has no production caller (8m-6).
     let tx2_rs = "cutover_tx/tx2.rs";
@@ -1105,6 +1110,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
             &barrier,
             &trades,
             &leg_facts_sql,
+            &cohort_sql,
             &tx2_rs,
             &completion,
             &completion_writes,
@@ -1131,7 +1137,13 @@ fn package5a_owners_stay_dormant_or_bounded() {
         "cash_checkpoints",
         "cash_discrepancies"
     ]);
-    for file in cash_sql.iter().chain([&barrier, &writer[0], &reanchor_sql[0], &leg_facts_sql]) {
+    for file in cash_sql.iter().chain([
+        &barrier,
+        &writer[0],
+        &reanchor_sql[0],
+        &leg_facts_sql,
+        &cohort_sql,
+    ]) {
         let text = source(file);
         assert!(["INSERT", "UPDATE", "DELETE"].iter().all(|w| !text.contains(w)), "{file}");
     }
@@ -1140,6 +1152,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
         .filter(|table| naming(table).contains(leg_facts_sql))
         .collect();
     assert_eq!(leg_facts, ["dust_ledger"]);
+    let cohort: Vec<&str> =
+        tables.into_iter().filter(|table| naming(table).contains(cohort_sql)).collect();
+    assert_eq!(cohort, ["dust_ledger"]);
+    assert_eq!(outside("read_cohort_net", "venue_ledger_store/trade_accounting"), none);
     assert_eq!(naming("INSERT INTO accounting_invalidations"), only(trades));
     // 8l-3a: E(t) and the cash predicates run on their caller's connection
     // and have no production caller yet (8l-3b, 8l-8, 8p, 8n).
