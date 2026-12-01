@@ -127,6 +127,34 @@ pub fn leg_month_net(
     floor_to_decimal(&numerator, &(&q.n * pow10(scale)))
 }
 
+/// The cohort's realized net of `month` (v16 C7): Σ [`leg_month_net`] over
+/// the legs of cohort M, each floored once, summed exactly. A sum finer than a
+/// `Decimal` holds is floored to the finest scale that holds it, toward the
+/// lower net (the larger charge), by less than one unit of that scale; one
+/// that does not fit at all refuses. The first leg without a net refuses the
+/// whole month, by its index.
+pub fn cohort_month_net<'a>(
+    legs: impl IntoIterator<Item = &'a LegEconomics<'a>>,
+    month: &Range<DateTime<Utc>>,
+) -> Result<Decimal, CohortRefusal> {
+    let mut total = Exact::zero();
+    for (index, leg) in legs.into_iter().enumerate() {
+        let net =
+            leg_month_net(leg, month).map_err(|refusal| CohortRefusal::Leg(index, refusal))?;
+        total = total.plus(&Exact::of(net));
+    }
+    total.to_decimal().map_err(|_| CohortRefusal::Overflow)
+}
+
+/// Why a cohort month has no net: never read as zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum CohortRefusal {
+    #[error("leg {0}: {1}")]
+    Leg(usize, NetRefusal),
+    #[error("the cohort's net is not representable as a decimal")]
+    Overflow,
+}
+
 /// `n / 10^scale`, exact and signed.
 #[derive(Debug, Clone)]
 struct Exact {

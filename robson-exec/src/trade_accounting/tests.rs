@@ -228,6 +228,54 @@ fn events_are_dated_in_their_half_open_month() {
     assert_eq!(dec!(-61) + dec!(-371), lifetime);
 }
 
+/// The cohort sums each leg's floored net exactly, in any order; one leg
+/// without a net refuses the month, by its index; a sum finer than a
+/// `Decimal` holds is floored once more, toward the lower net.
+#[test]
+fn cohort_month_net_sums_exactly_and_refuses_whole() {
+    let open = partition(dec!(10), dec!(1000), dec!(0.1), dec!(9));
+    let third = partition(dec!(3), dec!(1), dec!(1), dec!(2));
+    let sells = [sell(at(5), dec!(2), dec!(120), dec!(1))];
+    let legs = [leg(open, &sells, None), leg(third, &[], None)];
+    let net = cohort_month_net(&legs, &november());
+    assert_eq!(net, Ok(dec!(-61.333333333333333333333333334)));
+    let reversed = [legs[1], legs[0]];
+    assert_eq!(cohort_month_net(&reversed, &november()), net);
+    assert_eq!(cohort_month_net(&[], &november()), Ok(Decimal::ZERO));
+
+    let finer = [leg(open, &[], None), leg(third, &[], None)];
+    assert_eq!(cohort_month_net(&finer, &november()), Ok(dec!(-100.33333333333333333333333334)));
+    // 9 + 1e-28 holds 29 digits a `Decimal` cannot: floored to 9, never up.
+    let nine = partition(dec!(1), dec!(1), dec!(0), dec!(1));
+    let nine_sells = [sell(at(5), dec!(1), dec!(10), dec!(0))];
+    let tiny = partition(dec!(1), dec!(0.0000000000000000000000000001), dec!(0), dec!(1));
+    let tiny_sells = [sell(
+        at(5),
+        dec!(1),
+        dec!(0.0000000000000000000000000002),
+        dec!(0),
+    )];
+    let fine = [leg(nine, &nine_sells, None), leg(tiny, &tiny_sells, None)];
+    assert_eq!(leg_month_net(&fine[1], &november()), Ok(dec!(0.0000000000000000000000000001)));
+    assert_eq!(cohort_month_net(&fine, &november()), Ok(dec!(9)));
+    let huge = partition(dec!(1), dec!(1), dec!(0), dec!(1));
+    let huge_sells = [sell(at(5), dec!(1), Decimal::MAX, dec!(0))];
+    let overflow = [leg(huge, &huge_sells, None), leg(huge, &huge_sells, None)];
+    assert_eq!(cohort_month_net(&overflow, &november()), Err(CohortRefusal::Overflow));
+
+    let provisional = LegPartition { base_fee_final: false, ..open.unwrap() };
+    let refused = [legs[0], legs[1], leg(Some(provisional), &[], None)];
+    assert_eq!(
+        cohort_month_net(&refused, &november()),
+        Err(CohortRefusal::Leg(2, NetRefusal::ProvisionalFee))
+    );
+    let first = [leg(None, &[], None), legs[0]];
+    assert_eq!(
+        cohort_month_net(&first, &november()),
+        Err(CohortRefusal::Leg(0, NetRefusal::NoPartition))
+    );
+}
+
 fn amount(max_units: u64, scale: u32) -> impl Strategy<Value = Decimal> {
     (1..=max_units).prop_map(move |units| Decimal::new(units as i64, scale))
 }

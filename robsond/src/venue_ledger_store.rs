@@ -21,6 +21,8 @@ mod entry_fee;
 pub mod leg_facts;
 mod orders;
 pub mod settlement;
+// ADR-0056 step 8l-6b: the realized net of a cohort month.
+pub mod trade_accounting;
 mod trades;
 
 #[cfg(all(test, feature = "crash-points"))]
