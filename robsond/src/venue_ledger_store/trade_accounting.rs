@@ -6,10 +6,11 @@
 //! and applies [`month_net`](robson_exec::boundary_carry::month_net) with 8p's
 //! carried consumption. Inert: no production caller until 8l-8.
 //!
-//! The barrier already holds incomplete fills, provisional B, unexpected
-//! commission assets and a broken closed X; the reader refuses them again
-//! for its own legs, so a caller that skipped the barrier gets no answer
-//! rather than a wrong one. Every refusal is no answer, never zero.
+//! The reader is not a barrier. It refuses only the facts that would make
+//! its own arithmetic wrong (incomplete fills, a sell commission outside the
+//! quote asset, an unproven close, a D that disagrees with the partition);
+//! unknown orders, unrowed intents, suspension, invalidations and month
+//! lives are the barrier's alone. Every refusal is no answer, never zero.
 use std::ops::Range;
 
 use chrono::{DateTime, Datelike as _, Months, NaiveDate, NaiveTime, Utc};
@@ -84,6 +85,12 @@ pub enum LegRefusal {
 /// The realized net of cohort M on the venue: Σ E1–E4 dated in M over the
 /// legs with `cohort_month = M` (8l-6a's arithmetic). Any refusal or store
 /// error is no answer: M stays without a net.
+///
+/// Precondition (the caller's, not checked here beyond the isolation level):
+/// one explicit REPEATABLE READ transaction whose first statement after BEGIN
+/// sets lock ≤ 300 ms, statement ≤ 1 s and idle ≤ 1 s (PLAN-r4 §7.2), in
+/// which [`read_settlement`](super::settlement::read_settlement) for M found
+/// the venue settled and M not invalid. Only then is the number M's net.
 pub async fn read_cohort_net(
     connection: &mut PgConnection,
     query: &CohortNetQuery<'_>,
