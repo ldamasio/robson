@@ -170,6 +170,40 @@ fn deficit_or_missing_facts_refuses_net() {
     assert_eq!(net, Err(NetRefusal::Invalid));
 }
 
+/// Every refusal holds for the leg as a whole, whatever month is read: an
+/// out-of-domain amount, an invalid fill dated in another month, and a close
+/// that leaves X unaccounted (R = 0 included, closed in another month too).
+#[test]
+fn refusals_hold_across_months_and_signs() {
+    let month = november();
+    for (q, c, b, x) in [
+        (dec!(10), dec!(1000), dec!(-1), dec!(9)),
+        (dec!(10), dec!(1000), dec!(0.1), dec!(-1)),
+        (dec!(10), dec!(-1000), dec!(0.1), dec!(9)),
+    ] {
+        let p = partition(q, c, b, x);
+        assert_eq!(leg_month_net(&leg(p, &[], None), &month), Err(NetRefusal::Invalid));
+    }
+    let p = partition(dec!(10), dec!(1000), dec!(0.1), dec!(9));
+    let bad = [
+        sell(at(5), dec!(-1), dec!(120), dec!(0)),
+        sell(at(5), dec!(1), dec!(-120), dec!(0)),
+        sell(at(5) + Duration::days(30), dec!(0), dec!(120), dec!(0)),
+    ];
+    for fill in bad {
+        let net = leg_month_net(&leg(p, &[fill], None), &month);
+        assert_eq!(net, Err(NetRefusal::Invalid));
+    }
+    for day in [9, 35] {
+        let close = Some(LegClose {
+            at: at(1) + Duration::days(day - 1),
+            write_off: dec!(0),
+        });
+        let net = leg_month_net(&leg(p, &[], close), &month);
+        assert_eq!(net, Err(NetRefusal::InconsistentClose));
+    }
+}
+
 /// Events are dated by the month's half-open range: the boundary instant
 /// belongs to the later month, and each month sums only its own events.
 #[test]
