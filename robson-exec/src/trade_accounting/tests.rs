@@ -117,6 +117,15 @@ fn zero_executable_pools_all_net_acquisition() {
     assert_eq!(net, Ok(dec!(-5.8627208)));
 }
 
+/// A negative net smaller than the finest unit floors to −1e-28, never to
+/// zero (a truncated quotient of 0 still rounds toward the larger charge).
+#[test]
+fn negative_sub_unit_net_floors_below_zero() {
+    let p = partition(dec!(3), dec!(0.0000000000000000000000000001), dec!(1), dec!(2));
+    let net = leg_month_net(&leg(p, &[], None), &november());
+    assert_eq!(net, Ok(dec!(-0.0000000000000000000000000001)));
+}
+
 #[test]
 fn provisional_fee_never_yields_canonical_net() {
     let mut p = partition(dec!(10), dec!(1000), dec!(0.1), dec!(9)).unwrap();

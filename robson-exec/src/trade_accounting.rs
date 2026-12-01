@@ -196,8 +196,10 @@ fn floor_to_decimal(numerator: &BigInt, denominator: &BigInt) -> Result<Decimal,
         .rev()
         .find_map(|scale| {
             let scaled = numerator * pow10(scale);
+            // BigInt division truncates toward zero: a negative inexact
+            // quotient, zero included, moves down by one.
             let mut floor = &scaled / denominator;
-            if floor.sign() == Sign::Minus && &floor * denominator != scaled {
+            if scaled.sign() == Sign::Minus && &floor * denominator != scaled {
                 floor -= 1;
             }
             let coefficient = i128::try_from(&floor).ok()?;
