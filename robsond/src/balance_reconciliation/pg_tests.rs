@@ -12,6 +12,7 @@ use robson_exec::{
     venue::VenueId,
 };
 use robson_testkit::{daemon_process::database_url_through, db_proxy::DbProxy};
+use rust_decimal_macros::dec;
 use sqlx::{
     postgres::{PgArguments, PgConnectOptions},
     query::Query,
@@ -1051,3 +1052,450 @@ async fn the_scan_holds_nothing_across_the_inventory(pool: PgPool) -> Result<()>
 
 // 8k-3c (PLAN-r2 §6.4, §6.5, §8): the route of every scan's result.
 mod routing;
+
+/// 8l-6d1 (v16 §3.10): the pre statement reads W_pool, the operated pair's
+/// written-off pool, as one exact sum of its closed legs' dust rows on their
+/// full key, and counts a closed leg with no dust row and an open leg with
+/// one. Closed legs of another scope, symbol or tenant never count. 200
+/// closed legs still return one header row: no cap. Rows of other writers
+/// are inserted under `session_replication_role = replica`.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn the_pre_read_pools_written_off_legs(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(&pool).await?;
+    let other = Fixture::new(&pool).await?;
+    let (generation, audit) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query("INSERT INTO spot_order_set_generation (tenant_id,venue_id,account_scope,generation_id,process_epoch,source_audit_id,accounting_version,position_hints_complete) VALUES ($1,'binance:spot',$2,$3,$4,$5,0,true)")
+        .bind(f.tenant).bind(&f.scope).bind(generation).bind(f.epoch).bind(audit)
+        .execute(&pool).await?;
+    let scope = DetectorScope {
+        expected: ExpectedGeneration {
+            generation_id: generation,
+            source_audit_id: audit,
+            ..f.scope().detector.expected
+        },
+        ..f.scope().detector
+    };
+    // A closed leg with its dust row W = D + R (`None`: no dust row), or an
+    // open one with a dust row.
+    let leg = |tenant: Uuid, scope: &str, symbol: &str, closed: bool, pooled: Option<&str>| {
+        let position = Uuid::now_v7();
+        let closed_at = if closed {
+            "'2026-11-20T00:00:00Z'"
+        } else {
+            "NULL"
+        };
+        let mut sql = format!(
+            "INSERT INTO balance_legs (position_id,tenant_id,venue_id,account_scope,symbol,admission_intent_id,decided_month,target_trigger,gross_qty,acquisition_cost,base_commission,base_commission_final,executable_qty,consumed_cum,created_at,closed_at)
+             VALUES ('{position}','{tenant}','binance:spot','{scope}','{symbol}',gen_random_uuid(),'2026-11-01',90,1,100,0.001,true,0.9,0.9,'2026-11-01T00:00:00Z',{closed_at});"
+        );
+        if let Some(pooled) = pooled {
+            sql.push_str(&format!(
+                "INSERT INTO dust_ledger (position_id,tenant_id,venue_id,account_scope,symbol,entry_dust,write_off,pooled,close_at,last_fill_at)
+                 VALUES ('{position}','{tenant}','binance:spot','{scope}','{symbol}',{pooled},0,{pooled},'2026-11-20T00:00:00Z','2026-11-19T00:00:00Z');"
+            ));
+        }
+        sql
+    };
+    let replica = |sql: String| {
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await?;
+            sqlx::query("SET LOCAL session_replication_role = replica")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::raw_sql(&sql).execute(&mut *tx).await?;
+            tx.commit().await?;
+            anyhow::Ok(())
+        }
+    };
+    let other_scope = format!("{}-other", f.scope);
+    replica(
+        [
+            leg(f.tenant, &f.scope, "BTCUSDT", true, Some("0.00007989")),
+            leg(f.tenant, &f.scope, "BTCUSDT", true, Some("0.9")),
+            leg(f.tenant, &f.scope, "BTCUSDT", true, Some("0.00000999")),
+            leg(f.tenant, &other_scope, "BTCUSDT", true, Some("5")),
+            leg(f.tenant, &f.scope, "ETHUSDT", true, Some("7")),
+            leg(other.tenant, &f.scope, "BTCUSDT", true, Some("11")),
+        ]
+        .concat(),
+    )
+    .await?;
+    let pre = read_pre(&pool.connect_options(), scope, deadline()).await;
+    let pooled = pre
+        .as_ref()
+        .map(|p| (p.w_pool, p.w_pool_unfit, p.unpooled_closed, p.pooled_open, p.legs.len()));
+    ensure!(pooled == Ok((dec!(0.90008988), false, 0, 0, 0)), "{pooled:?}");
+
+    // A closed leg of the pair with no dust row, and an open one with a dust
+    // row, are counted for the classifier to refuse.
+    replica(
+        [
+            leg(f.tenant, &f.scope, "BTCUSDT", true, None),
+            leg(f.tenant, &f.scope, "BTCUSDT", false, Some("0.1")),
+        ]
+        .concat(),
+    )
+    .await?;
+    let pre = read_pre(&pool.connect_options(), scope, deadline()).await;
+    let pooled = pre.as_ref().map(|p| (p.w_pool, p.unpooled_closed, p.pooled_open));
+    ensure!(pooled == Ok((dec!(0.90008988), 1, 1)), "{pooled:?}");
+
+    // 200 closed pooled legs: one header row, no cap.
+    // The two broken legs go (immutable rows, so under replica), then 200
+    // closed pooled legs come.
+    replica(format!(
+        "DELETE FROM dust_ledger WHERE account_scope='{0}' AND pooled=0.1;
+         DELETE FROM balance_legs WHERE account_scope='{0}' AND position_id NOT IN (SELECT position_id FROM dust_ledger);",
+        f.scope
+    ))
+    .await?;
+    replica(
+        (0..200)
+            .map(|_| leg(f.tenant, &f.scope, "BTCUSDT", true, Some("0.00000001")))
+            .collect::<String>(),
+    )
+    .await?;
+    let pre = read_pre(&pool.connect_options(), scope, deadline()).await;
+    let pooled = pre.as_ref().map(|p| (p.w_pool, p.unpooled_closed, p.pooled_open));
+    ensure!(pooled == Ok((dec!(0.90009188), 0, 0)), "{pooled:?}");
+    Ok(())
+}
+
+/// A generation of `f`'s scope, as the order-set owner installs it, and the
+/// detector scope bound to it.
+async fn installed(pool: &PgPool, f: &Fixture) -> Result<(Uuid, Uuid)> {
+    let (generation, audit) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query("INSERT INTO spot_order_set_generation (tenant_id,venue_id,account_scope,generation_id,process_epoch,source_audit_id,accounting_version,position_hints_complete) VALUES ($1,'binance:spot',$2,$3,$4,$5,0,true)")
+        .bind(f.tenant).bind(&f.scope).bind(generation).bind(f.epoch).bind(audit)
+        .execute(pool).await?;
+    Ok((generation, audit))
+}
+
+fn bound_to(f: &Fixture, (generation, audit): (Uuid, Uuid)) -> DetectorScope<'_> {
+    DetectorScope {
+        expected: ExpectedGeneration {
+            generation_id: generation,
+            source_audit_id: audit,
+            ..f.scope().detector.expected
+        },
+        ..f.scope().detector
+    }
+}
+
+/// Rows of other writers, under `session_replication_role = replica`.
+async fn replica(pool: &PgPool, sql: &str) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql(sql).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+fn holding(btc: Decimal) -> robson_connectors::binance::spot::SpotAccount {
+    robson_connectors::binance::spot::SpotAccount {
+        uid: 4242,
+        can_trade: true,
+        account_type: "SPOT".into(),
+        permissions: vec!["SPOT".into()],
+        balances: vec![robson_connectors::binance::spot::SpotAccountBalance {
+            asset: "BTC".into(),
+            free: btc,
+            locked: Decimal::ZERO,
+        }],
+    }
+}
+
+/// The ACCOUNT-only classification of the scope's pre read at `btc` held.
+async fn judged(pool: &PgPool, scope: DetectorScope<'_>, btc: Decimal) -> Result<Classification> {
+    let pre = read_pre(&pool.connect_options(), scope, deadline())
+        .await
+        .map_err(|refusal| anyhow::anyhow!("{refusal:?}"))?;
+    Ok(classify_account(
+        &ScanScope { detector: scope, quote_asset: "USDT" },
+        &pre,
+        &holding(btc),
+    ))
+}
+
+/// A closed leg proven never to have executed (no partition, nothing
+/// consumed, one current entry, terminal with nothing executed, no fill)
+/// counts nowhere and classifies Clean at zero holdings; each variant that
+/// breaks the proof is a closed leg without a write-off record.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_closed_never_executed_leg_counts_nowhere(pool: PgPool) -> Result<()> {
+    // (name, entry phase, entry executed, a fill on it, an entry order at all)
+    let cases = [
+        ("proven", "terminal", 0, false, true, 0),
+        ("a fill", "terminal", 0, true, true, 1),
+        ("executed", "terminal", 1, false, true, 1),
+        ("live entry", "live", 0, false, true, 1),
+        ("no entry order", "terminal", 0, false, false, 1),
+    ];
+    for (name, phase, executed, fill, entry, unpooled) in cases {
+        let f = Fixture::new(&pool).await?;
+        let scope = bound_to(&f, installed(&pool, &f).await?);
+        let (position, admission) = (Uuid::now_v7(), Uuid::now_v7());
+        let terminal = if phase == "terminal" {
+            "'2026-11-02T00:00:00Z'"
+        } else {
+            "NULL"
+        };
+        let (tenant, s) = (f.tenant, &f.scope);
+        let mut sql = format!(
+            "INSERT INTO balance_legs (position_id,tenant_id,venue_id,account_scope,symbol,admission_intent_id,decided_month,target_trigger,created_at,closed_at)
+             VALUES ('{position}','{tenant}','binance:spot','{s}','BTCUSDT','{admission}','2026-11-01',90,'2026-11-01T00:00:00Z','2026-11-03T00:00:00Z');"
+        );
+        if entry {
+            sql.push_str(&format!(
+                "INSERT INTO venue_orders (venue_id,account_scope,symbol,exchange_order_id,tenant_id,client_order_id,last_client_order_id,owner,intent_id,position_id,kind,side,order_type,orig_qty,status,phase,executed_cum,fills_qty,last_checked_at,live_seen_at,terminal_seen_at)
+                 VALUES ('binance:spot','{s}','BTCUSDT','9001','{tenant}','e-1','e-1','leg','{admission}','{position}','entry','BUY','LIMIT',1,'EXPIRED','{phase}',{executed},0,'2026-11-02T00:00:00Z','2026-11-01T00:00:00Z',{terminal});"
+            ));
+        }
+        if fill {
+            sql.push_str(&format!(
+                "INSERT INTO order_fills VALUES ('binance:spot','{s}','BTCUSDT','91','9001','{tenant}',100,0.1,10,0,'BTC','2026-11-02T00:00:00Z','2026-11-02T00:00:00Z');"
+            ));
+        }
+        replica(&pool, &sql).await?;
+        let pre = read_pre(&pool.connect_options(), scope, deadline()).await;
+        let counted = pre.as_ref().map(|p| (p.unpooled_closed, p.w_pool));
+        ensure!(counted == Ok((unpooled, Decimal::ZERO)), "{name}: {counted:?}");
+        let verdict = judged(&pool, scope, Decimal::ZERO).await?;
+        let expected = if unpooled == 0 {
+            Classification::Clean
+        } else {
+            Classification::Incomplete(IncompleteReason::ClosedLegWithoutWriteOff)
+        };
+        ensure!(verdict == expected, "{name}: {verdict:?}");
+    }
+    Ok(())
+}
+
+/// Two written-off pools that each fit a `Decimal` but whose exact sum does
+/// not are flagged, never rounded, and conclude nothing.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn an_unfit_pool_is_flagged_not_rounded(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(&pool).await?;
+    let scope = bound_to(&f, installed(&pool, &f).await?);
+    let (tenant, s) = (f.tenant, &f.scope);
+    let mut sql = String::new();
+    for pooled in ["4", "4.0000000000000000000000000001"] {
+        let position = Uuid::now_v7();
+        sql.push_str(&format!(
+            "INSERT INTO balance_legs (position_id,tenant_id,venue_id,account_scope,symbol,admission_intent_id,decided_month,target_trigger,gross_qty,acquisition_cost,base_commission,base_commission_final,executable_qty,consumed_cum,created_at,closed_at)
+             VALUES ('{position}','{tenant}','binance:spot','{s}','BTCUSDT',gen_random_uuid(),'2026-11-01',90,{pooled},100,0,true,0,0,'2026-11-01T00:00:00Z','2026-11-20T00:00:00Z');
+             INSERT INTO dust_ledger (position_id,tenant_id,venue_id,account_scope,symbol,entry_dust,write_off,pooled,close_at,last_fill_at)
+             VALUES ('{position}','{tenant}','binance:spot','{s}','BTCUSDT',{pooled},0,{pooled},'2026-11-20T00:00:00Z','2026-11-19T00:00:00Z');"
+        ));
+    }
+    replica(&pool, &sql).await?;
+    let pre = read_pre(&pool.connect_options(), scope, deadline()).await;
+    let flagged = pre.as_ref().map(|p| (p.w_pool_unfit, p.w_pool));
+    ensure!(flagged == Ok((true, Decimal::ZERO)), "{flagged:?}");
+    let verdict = judged(&pool, scope, dec!(8)).await?;
+    ensure!(
+        verdict == Classification::Incomplete(IncompleteReason::Unrepresentable),
+        "{verdict:?}"
+    );
+    Ok(())
+}
+
+/// 200 closed legs, each written off with W 0.099, whose entry, protection
+/// and exit intents link exactly to terminal orders, plus 64 cancels each with
+/// a true terminal-target proof: the header alone comes back (no `Cap`) and
+/// the scope is Clean at W_pool. One row that the classifier must judge, put
+/// alone on such a history, is returned and judged.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn closed_histories_never_reach_the_cap(pool: PgPool) -> Result<()> {
+    let w_pool = dec!(19.8);
+    let cases: [(&str, &str, Option<IncompleteReason>); 7] = [
+        ("clean", "", None),
+        ("a client order id that differs",
+         "UPDATE order_intents SET client_order_id = 'other' WHERE client_order_id = 'x-7' AND account_scope = '{scope}';",
+         Some(IncompleteReason::AttributionContradiction)),
+        ("a live sell",
+         "UPDATE venue_orders SET phase = 'live', status = 'NEW', terminal_seen_at = NULL WHERE client_order_id = 'x-7' AND account_scope = '{scope}';",
+         Some(IncompleteReason::InFlightOrder)),
+        ("an exit with no venue order",
+         "INSERT INTO order_intents (intent_id,tenant_id,venue_id,account_scope,client_order_id,position_id,kind,params,created_at)
+          SELECT gen_random_uuid(),tenant_id,venue_id,account_scope,'x-lost',position_id,'exit','{}','2026-10-03T00:00:00Z' FROM order_intents WHERE client_order_id = 'x-7' AND account_scope = '{scope}';",
+         Some(IncompleteReason::UncertainIntent)),
+        ("an exit linked to a stop",
+         "INSERT INTO order_intents (intent_id,tenant_id,venue_id,account_scope,client_order_id,position_id,kind,params,venue_outcome,created_at)
+          SELECT '40000000-0000-0000-0000-000000000001',tenant_id,venue_id,account_scope,'x-stop',position_id,'exit','{}','success','2026-10-03T00:00:00Z' FROM order_intents WHERE client_order_id = 'x-7' AND account_scope = '{scope}';
+          INSERT INTO venue_orders (venue_id,account_scope,symbol,exchange_order_id,tenant_id,client_order_id,last_client_order_id,owner,intent_id,position_id,kind,side,order_type,orig_qty,stop_price,status,phase,executed_cum,fills_qty,last_checked_at,live_seen_at,terminal_seen_at)
+          SELECT venue_id,account_scope,symbol,'3999999999',tenant_id,'x-stop','x-stop','leg','40000000-0000-0000-0000-000000000001',position_id,'stop','SELL','STOP_LOSS_LIMIT',1,90,'EXPIRED','terminal',0,0,'2026-10-03T00:00:00Z','2026-10-02T00:00:00Z','2026-10-03T00:00:00Z' FROM venue_orders WHERE client_order_id = 'x-7' AND account_scope = '{scope}';",
+         Some(IncompleteReason::AttributionContradiction)),
+        ("a cancel of a live order",
+         "UPDATE venue_orders SET phase = 'live', status = 'NEW', terminal_seen_at = NULL WHERE client_order_id = 'p-7' AND account_scope = '{scope}';",
+         Some(IncompleteReason::UncertainCancel)),
+        ("a cancel of another tenant's order",
+         "UPDATE order_intents SET cancels_order_id = '3999999998' WHERE client_order_id = 'c-7' AND account_scope = '{scope}';
+          INSERT INTO venue_orders (venue_id,account_scope,symbol,exchange_order_id,tenant_id,client_order_id,last_client_order_id,owner,side,order_type,orig_qty,status,phase,executed_cum,fills_qty,last_checked_at,live_seen_at,terminal_seen_at)
+          SELECT venue_id,account_scope,symbol,'3999999998',gen_random_uuid(),'web-9','web-9','unauthored','SELL','LIMIT',1,'CANCELED','terminal',0,0,'2026-10-03T00:00:00Z','2026-10-02T00:00:00Z','2026-10-03T00:00:00Z' FROM venue_orders WHERE client_order_id = 'p-7' AND account_scope = '{scope}';",
+         Some(IncompleteReason::UncertainCancel)),
+    ];
+    for (name, change, refused) in cases {
+        let f = Fixture::new(&pool).await?;
+        let scope = bound_to(&f, installed(&pool, &f).await?);
+        let (tenant, s) = (f.tenant, &f.scope);
+        let change = change.replace("{scope}", s);
+        replica(&pool, &format!("
+            CREATE TEMP TABLE h AS SELECT n, gen_random_uuid() AS p, gen_random_uuid() AS e, gen_random_uuid() AS pr,
+                gen_random_uuid() AS x FROM generate_series(1,200) n;
+            INSERT INTO balance_legs (position_id,tenant_id,venue_id,account_scope,symbol,admission_intent_id,decided_month,target_trigger,gross_qty,acquisition_cost,base_commission,base_commission_final,executable_qty,consumed_cum,created_at,closed_at)
+                SELECT p,'{tenant}','binance:spot','{s}','BTCUSDT',e,'2026-10-01',90,1,100,0.001,true,0.9,0.9,'2026-10-01T00:00:00Z','2026-10-20T00:00:00Z' FROM h;
+            INSERT INTO dust_ledger (position_id,tenant_id,venue_id,account_scope,symbol,entry_dust,write_off,pooled,close_at,last_fill_at)
+                SELECT p,'{tenant}','binance:spot','{s}','BTCUSDT',0.099,0,0.099,'2026-10-20T00:00:00Z','2026-10-19T00:00:00Z' FROM h;
+            INSERT INTO order_intents (intent_id,tenant_id,venue_id,account_scope,client_order_id,position_id,kind,params,venue_outcome,created_at)
+                SELECT i, '{tenant}','binance:spot','{s}', c || '-' || n, p, k, '{{}}', 'success', '2026-10-02T00:00:00Z'
+                FROM h, LATERAL (VALUES (e,'e','entry'),(pr,'p','protection'),(x,'x','exit')) v(i,c,k);
+            INSERT INTO venue_orders (venue_id,account_scope,symbol,exchange_order_id,tenant_id,client_order_id,last_client_order_id,owner,intent_id,position_id,kind,side,order_type,orig_qty,stop_price,status,phase,executed_cum,fills_qty,last_checked_at,live_seen_at,terminal_seen_at)
+                SELECT 'binance:spot','{s}','BTCUSDT',(3000000000 + n * 10 + o)::text,'{tenant}',c || '-' || n,c || '-' || n,'leg',i,p,k,side,'LIMIT',1,
+                       CASE WHEN k = 'stop' THEN 90 END,st,'terminal',q,q,'2026-10-03T00:00:00Z','2026-10-02T00:00:00Z','2026-10-03T00:00:00Z'
+                FROM h, LATERAL (VALUES (1,e,'e','entry','BUY','FILLED',1),(2,pr,'p','stop','SELL','CANCELED',0),(3,x,'x','sell','SELL','FILLED',0.9)) v(o,i,c,k,side,st,q);
+            INSERT INTO order_intents (intent_id,tenant_id,venue_id,account_scope,client_order_id,position_id,kind,cancels_order_id,params,created_at)
+                SELECT gen_random_uuid(),'{tenant}','binance:spot','{s}','c-' || n,p,'cancel',(3000000000 + n * 10 + 2)::text,'{{}}','2026-10-03T00:00:00Z'
+                FROM h WHERE n <= 64;
+            {change}
+            DROP TABLE h;"))
+        .await?;
+        let pre = read_pre(&pool.connect_options(), scope, deadline()).await;
+        let rows = pre.as_ref().map(|p| (p.legs.len(), p.orders.len(), p.intents.len(), p.w_pool));
+        let verdict = judged(&pool, scope, w_pool).await?;
+        match refused {
+            None => {
+                ensure!(rows == Ok((0, 0, 0, w_pool)), "{name}: {rows:?}");
+                ensure!(verdict == Classification::Clean, "{name}: {verdict:?}");
+            },
+            Some(reason) => {
+                ensure!(
+                    verdict == Classification::Incomplete(reason),
+                    "{name}: {verdict:?} {rows:?}"
+                );
+            },
+        }
+    }
+    Ok(())
+}
+
+/// [AE] The pre statement with the pool at 8l's §7.2 cardinality in the
+/// scope (200 legs, half closed and written off, 2,000 intents, 1,000 orders,
+/// 10,000 fills): one statement per read, EXPLAIN (ANALYZE, BUFFERS)
+/// printed, and the max of 20 runs far inside 1 s.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn the_pre_statement_stays_within_its_bound(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(&pool).await?;
+    let scope = bound_to(&f, installed(&pool, &f).await?);
+    let (tenant, s) = (f.tenant, &f.scope);
+    replica(&pool, &format!("
+        CREATE TEMP TABLE g AS SELECT n, gen_random_uuid() AS p, gen_random_uuid() AS a, n % 2 = 0 AS closed
+            FROM generate_series(1,200) n;
+        INSERT INTO balance_legs (position_id,tenant_id,venue_id,account_scope,symbol,admission_intent_id,decided_month,target_trigger,gross_qty,acquisition_cost,base_commission,base_commission_final,executable_qty,consumed_cum,created_at,closed_at)
+            SELECT p,'{tenant}','binance:spot','{s}','BTCUSDT',a,'2026-10-01',90,1,100,0.001,true,0.9,
+                   CASE WHEN closed THEN 0.9 ELSE 0 END,'2026-10-01T00:00:00Z',CASE WHEN closed THEN timestamptz '2026-10-20T00:00:00Z' END FROM g;
+        INSERT INTO dust_ledger (position_id,tenant_id,venue_id,account_scope,symbol,entry_dust,write_off,pooled,close_at,last_fill_at)
+            SELECT p,'{tenant}','binance:spot','{s}','BTCUSDT',0.099,0,0.099,'2026-10-20T00:00:00Z','2026-10-20T00:00:00Z' FROM g WHERE closed;
+        CREATE TEMP TABLE j AS SELECT g.p, g.a, k, CASE WHEN k = 1 THEN g.a ELSE gen_random_uuid() END AS i
+            FROM g, generate_series(1,10) k;
+        INSERT INTO order_intents (intent_id,tenant_id,venue_id,account_scope,client_order_id,position_id,kind,params,venue_outcome,created_at)
+            SELECT i,'{tenant}','binance:spot','{s}',i::text,p,CASE WHEN k=1 THEN 'entry' WHEN k<=5 THEN 'protection' ELSE 'cancel' END,
+                   '{{}}','success','2026-10-02T00:00:00Z' FROM j;
+        INSERT INTO venue_orders (venue_id,account_scope,symbol,exchange_order_id,tenant_id,client_order_id,last_client_order_id,owner,intent_id,position_id,kind,side,order_type,orig_qty,stop_price,status,phase,executed_cum,fills_qty,last_checked_at,live_seen_at,terminal_seen_at)
+            SELECT 'binance:spot','{s}','BTCUSDT',(2000000000+row_number() OVER ())::text,'{tenant}',i::text,i::text,'leg',i,p,
+                   CASE WHEN k=1 THEN 'entry' ELSE 'stop' END,CASE WHEN k=1 THEN 'BUY' ELSE 'SELL' END,'MARKET',1,
+                   CASE WHEN k>1 THEN 90 END,'FILLED','terminal',1,1,'2026-10-03T00:00:00Z','2026-10-02T00:00:00Z','2026-10-03T00:00:00Z' FROM j WHERE k<=5;
+        INSERT INTO order_fills SELECT 'binance:spot','{s}','BTCUSDT',(o.exchange_order_id::bigint*10+t)::text,o.exchange_order_id,
+                   '{tenant}',100,0.1,10,0.0001,CASE o.side WHEN 'BUY' THEN 'BTC' ELSE 'USDT' END,'2026-10-02T00:00:00Z','2026-10-03T00:00:00Z'
+            FROM venue_orders o, generate_series(1,10) t WHERE o.tenant_id='{tenant}';
+        DROP TABLE j; DROP TABLE g;")).await?;
+    sqlx::raw_sql("ANALYZE balance_legs, dust_ledger, venue_orders, order_fills, order_intents")
+        .execute(&pool)
+        .await?;
+    let counts: (i64, i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM balance_legs WHERE tenant_id=$1),(SELECT count(*) FROM order_intents WHERE tenant_id=$1),(SELECT count(*) FROM venue_orders WHERE tenant_id=$1),(SELECT count(*) FROM order_fills WHERE tenant_id=$1)")
+        .bind(tenant).fetch_one(&pool).await?;
+    ensure!(counts == (200, 2000, 1000, 10000), "{counts:?}");
+    let e = scope.expected;
+    let bound = |sql: &'static str| {
+        sqlx::query(sql)
+            .bind(e.tenant_id)
+            .bind(e.venue.as_str())
+            .bind(e.account_scope)
+            .bind(e.generation_id)
+            .bind(e.process_epoch)
+            .bind(e.source_audit_id)
+            .bind(scope.uid)
+            .bind(scope.operated)
+    };
+    let explain: &'static str = Box::leak(
+        format!("EXPLAIN (ANALYZE, BUFFERS)\n{}", include_str!("btc_partition.sql"))
+            .into_boxed_str(),
+    );
+    for row in bound(explain).fetch_all(&pool).await? {
+        println!("PRE_BOUND {}", row.get::<String, _>(0));
+    }
+    let mut max = Duration::ZERO;
+    let mut returned = 0;
+    for _ in 0..20 {
+        let at = std::time::Instant::now();
+        returned = bound(include_str!("btc_partition.sql")).fetch_all(&pool).await?.len();
+        max = max.max(at.elapsed());
+    }
+    let (proxy, options) = proxied(&pool).await?;
+    proxy.enable_exact_query_trace(8);
+    let _ = read_pre(&options, scope, deadline()).await;
+    let statements = proxy.query_trace().len();
+    println!(
+        "PRE_BOUND max_ms={:.3} rows={returned} statements={statements}",
+        max.as_secs_f64() * 1e3
+    );
+    ensure!(statements == 1, "{:?}", proxy.query_trace());
+    ensure!(max < Duration::from_secs(1), "{max:?}");
+    Ok(())
+}
+
+/// An open leg's admission is always returned, whatever its proof: an
+/// admission that names a cancel intent linked to the leg's entry order is an
+/// attribution contradiction, even when that cancel's target is a correctly
+/// linked terminal stop (its proof is true). Leaving it out would leave the
+/// leg with no admission to judge and classify Clean (8l-6d1 code review r1).
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn an_open_leg_admission_is_judged_even_when_proven(pool: PgPool) -> Result<()> {
+    let f = Fixture::new(&pool).await?;
+    let scope = bound_to(&f, installed(&pool, &f).await?);
+    let (tenant, s) = (f.tenant, &f.scope);
+    let (position, admission, protection) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    replica(&pool, &format!("
+        INSERT INTO balance_legs (position_id,tenant_id,venue_id,account_scope,symbol,admission_intent_id,decided_month,target_trigger,gross_qty,acquisition_cost,base_commission,base_commission_final,executable_qty,consumed_cum,created_at)
+            VALUES ('{position}','{tenant}','binance:spot','{s}','BTCUSDT','{admission}','2026-11-01',90,1,100,0.001,true,0.9,0,'2026-11-01T00:00:00Z');
+        INSERT INTO order_intents (intent_id,tenant_id,venue_id,account_scope,client_order_id,position_id,kind,cancels_order_id,params,created_at)
+            VALUES ('{admission}','{tenant}','binance:spot','{s}','adm-1','{position}','cancel','4000000002','{{}}','2026-11-02T00:00:00Z');
+        INSERT INTO order_intents (intent_id,tenant_id,venue_id,account_scope,client_order_id,position_id,kind,params,venue_outcome,created_at)
+            VALUES ('{protection}','{tenant}','binance:spot','{s}','p-1','{position}','protection','{{}}','success','2026-11-02T00:00:00Z');
+        INSERT INTO venue_orders (venue_id,account_scope,symbol,exchange_order_id,tenant_id,client_order_id,last_client_order_id,owner,intent_id,position_id,kind,side,order_type,orig_qty,stop_price,status,phase,executed_cum,fills_qty,last_checked_at,live_seen_at,terminal_seen_at)
+            VALUES ('binance:spot','{s}','BTCUSDT','4000000001','{tenant}','adm-1','adm-1','leg','{admission}','{position}','entry','BUY','LIMIT',1,NULL,'FILLED','terminal',1,1,'2026-11-02T00:00:00Z','2026-11-02T00:00:00Z','2026-11-02T00:00:00Z'),
+                   ('binance:spot','{s}','BTCUSDT','4000000002','{tenant}','p-1','p-1','leg','{protection}','{position}','stop','SELL','STOP_LOSS_LIMIT',1,90,'CANCELED','terminal',0,0,'2026-11-02T00:00:00Z','2026-11-02T00:00:00Z','2026-11-02T00:00:00Z');"))
+    .await?;
+    let pre = read_pre(&pool.connect_options(), scope, deadline()).await;
+    let admission_row = pre.as_ref().map(|p| {
+        p.intents
+            .iter()
+            .any(|i| i.intent_id == admission && i.admission_of == Some(position))
+    });
+    ensure!(admission_row == Ok(true), "{pre:?}");
+    let verdict = judged(&pool, scope, dec!(0.95)).await?;
+    ensure!(
+        verdict == Classification::Incomplete(IncompleteReason::AttributionContradiction),
+        "{verdict:?}"
+    );
+    Ok(())
+}

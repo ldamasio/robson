@@ -1,6 +1,8 @@
 //! The 8k-2 pre statement: one bounded autocommit read of the ledger rows the
-//! base check needs. Rows are decoded one by one into native Decimal; no SQL
-//! aggregate of an amount is decoded. 8k-3a adds the non-trading scope's
+//! base check needs. Rows are decoded one by one into native Decimal; the one
+//! SQL aggregate of an amount decoded is W_pool, the pair's written-off pool
+//! (8l-6d1), an exact NUMERIC sum decoded only when `ledger_amount_fits`
+//! holds it. 8k-3a adds the non-trading scope's
 //! pre and post statement under the same connection owner, [`fetch`].
 use chrono::{DateTime, Utc};
 use robson_exec::venue::VenueId;
@@ -38,7 +40,15 @@ pub(crate) enum PreRefusal {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct PreSnapshot {
     pub(crate) version: i64,
-    pub(crate) closed_legs: i64,
+    /// Closed legs of the pair with no `dust_ledger` row.
+    pub(crate) unpooled_closed: i64,
+    /// Open legs of the pair with a `dust_ledger` row.
+    pub(crate) pooled_open: i64,
+    /// W_pool: the pair's written-off pool, Σ `pooled` of its closed legs
+    /// (v16 §3.10), exact; 0 when `w_pool_unfit`.
+    pub(crate) w_pool: Decimal,
+    /// The pool's exact sum does not fit a `Decimal`.
+    pub(crate) w_pool_unfit: bool,
     pub(crate) legs: Vec<LegRow>,
     pub(crate) orders: Vec<OrderRow>,
     pub(crate) intents: Vec<IntentRow>,
@@ -204,7 +214,10 @@ pub(super) fn decode(rows: &[PgRow]) -> Result<PreSnapshot, PreRefusal> {
     let version: i64 = header.try_get("version").map_err(bad)?;
     let mut snapshot = PreSnapshot {
         version,
-        closed_legs: header.try_get("closed_legs").map_err(bad)?,
+        unpooled_closed: header.try_get("unpooled_closed").map_err(bad)?,
+        pooled_open: header.try_get("pooled_open").map_err(bad)?,
+        w_pool: header.try_get::<Option<Decimal>, _>("w_pool").map_err(bad)?.unwrap_or_default(),
+        w_pool_unfit: !header.try_get::<bool, _>("w_pool_fits").map_err(bad)?,
         legs: Vec::new(),
         orders: Vec::new(),
         intents: Vec::new(),

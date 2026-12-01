@@ -1103,6 +1103,9 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // 8l-6b's cohort-net statement (PLAN-r4 §6.1), which has no production
     // caller.
     let cohort_sql = "venue_ledger_store/trade_accounting.sql";
+    // 8k-2's pre statement reads the written-off pool (8l-6d1), read-only,
+    // naming dust_ledger only.
+    let partition_sql = "balance_reconciliation/btc_partition.sql";
     let dust = [
         "venue_ledger_store/dust/context.sql",
         "venue_ledger_store/dust/write.sql",
@@ -1117,6 +1120,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
             &trades,
             &leg_facts_sql,
             &cohort_sql,
+            &partition_sql,
             &tx2_rs,
             &completion,
             &completion_writes,
@@ -1150,6 +1154,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
         &reanchor_sql[0],
         &leg_facts_sql,
         &cohort_sql,
+        &partition_sql,
         &dust[0],
     ]) {
         let text = source(file);
@@ -1171,6 +1176,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
             .collect::<Vec<_>>()
     };
     assert_eq!(dust_tables(dust[0]), ["dust_ledger"]);
+    assert_eq!(dust_tables(partition_sql), ["dust_ledger"]);
     assert_eq!(dust_tables(dust[1]), ["dust_ledger"]);
     assert_eq!(outside("DustWriter", "venue_ledger_store/dust"), none);
     assert_eq!(naming("INSERT INTO accounting_invalidations"), only(trades));
