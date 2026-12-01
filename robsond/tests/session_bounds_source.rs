@@ -1059,7 +1059,9 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // PLAN-r4 §6.4), which has no production caller, 8p-4's read-only
     // leg-facts statement, which names dust_ledger only, and 8l-6b's read-only
     // cohort-net statement, which names dust_ledger only and has no
-    // production caller (8l-8 composes it).
+    // production caller (8l-8 composes it), and 8l-6c's dust close writer
+    // (its read-only context and its one write; PLAN-r4 §6.1), which has no
+    // production caller (8j's close path calls it).
     let tables = [
         "cash_anchors",
         "cash_checkpoints",
@@ -1101,6 +1103,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // 8l-6b's cohort-net statement (PLAN-r4 §6.1), which has no production
     // caller.
     let cohort_sql = "venue_ledger_store/trade_accounting.sql";
+    let dust = [
+        "venue_ledger_store/dust/context.sql",
+        "venue_ledger_store/dust/write.sql",
+    ];
     // 8m-4's tx2b: the cutover anchor's insert (quote, no observation) and
     // its re-read, which has no production caller (8m-6).
     let tx2_rs = "cutover_tx/tx2.rs";
@@ -1119,6 +1125,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
         ])
         .chain(&writer)
         .chain(&reanchor_sql)
+        .chain(&dust)
         .map(|file| file.to_string())
         .collect();
     assert_eq!(named, expected);
@@ -1143,6 +1150,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
         &reanchor_sql[0],
         &leg_facts_sql,
         &cohort_sql,
+        &dust[0],
     ]) {
         let text = source(file);
         assert!(["INSERT", "UPDATE", "DELETE"].iter().all(|w| !text.contains(w)), "{file}");
@@ -1156,6 +1164,15 @@ fn package5a_owners_stay_dormant_or_bounded() {
         tables.into_iter().filter(|table| naming(table).contains(cohort_sql)).collect();
     assert_eq!(cohort, ["dust_ledger"]);
     assert_eq!(outside("read_cohort_net", "venue_ledger_store/trade_accounting"), none);
+    let dust_tables = |file: &str| {
+        tables
+            .into_iter()
+            .filter(|table| naming(table).contains(file))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(dust_tables(dust[0]), ["dust_ledger"]);
+    assert_eq!(dust_tables(dust[1]), ["dust_ledger"]);
+    assert_eq!(outside("DustWriter", "venue_ledger_store/dust"), none);
     assert_eq!(naming("INSERT INTO accounting_invalidations"), only(trades));
     // 8l-3a: E(t) and the cash predicates run on their caller's connection
     // and have no production caller yet (8l-3b, 8l-8, 8p, 8n).
