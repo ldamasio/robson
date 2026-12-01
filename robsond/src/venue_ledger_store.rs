@@ -23,6 +23,7 @@ mod orders;
 pub mod settlement;
 // ADR-0056 step 8l-6b: the realized net of a cohort month.
 pub mod trade_accounting;
+pub mod valuation;
 // ADR-0056 step 8l-6c: the dust close writer.
 #[cfg_attr(
     not(test),

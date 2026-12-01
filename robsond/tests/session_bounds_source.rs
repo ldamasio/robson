@@ -1059,7 +1059,8 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // PLAN-r4 §6.4), which has no production caller, 8p-4's read-only
     // leg-facts statement, which names dust_ledger only, and 8l-6b's read-only
     // cohort-net statement, which names dust_ledger only and has no
-    // production caller (8l-8 composes it), and 8l-6c's dust close writer
+    // production caller (8l-8 composes it), 8l-6d2's valuation statement (the
+    // same), and 8l-6c's dust close writer
     // (its read-only context and its one write; PLAN-r4 §6.1), which has no
     // production caller (8j's close path calls it).
     let tables = [
@@ -1106,6 +1107,9 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // 8k-2's pre statement reads the written-off pool (8l-6d1), read-only,
     // naming dust_ledger only.
     let partition_sql = "balance_reconciliation/btc_partition.sql";
+    // 8l-6d2's open-leg valuation and written-off pools, read-only, naming
+    // dust_ledger only, with no production caller (8l-8 composes it).
+    let valuation_sql = "venue_ledger_store/valuation.sql";
     let dust = [
         "venue_ledger_store/dust/context.sql",
         "venue_ledger_store/dust/write.sql",
@@ -1121,6 +1125,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
             &leg_facts_sql,
             &cohort_sql,
             &partition_sql,
+            &valuation_sql,
             &tx2_rs,
             &completion,
             &completion_writes,
@@ -1155,6 +1160,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
         &leg_facts_sql,
         &cohort_sql,
         &partition_sql,
+        &valuation_sql,
         &dust[0],
     ]) {
         let text = source(file);
@@ -1177,6 +1183,8 @@ fn package5a_owners_stay_dormant_or_bounded() {
     };
     assert_eq!(dust_tables(dust[0]), ["dust_ledger"]);
     assert_eq!(dust_tables(partition_sql), ["dust_ledger"]);
+    assert_eq!(dust_tables(valuation_sql), ["dust_ledger"]);
+    assert_eq!(outside("read_valuation", "venue_ledger_store/valuation"), none);
     assert_eq!(dust_tables(dust[1]), ["dust_ledger"]);
     assert_eq!(outside("DustWriter", "venue_ledger_store/dust"), none);
     assert_eq!(naming("INSERT INTO accounting_invalidations"), only(trades));
