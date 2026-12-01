@@ -58,6 +58,7 @@ pub mod ports;
 pub mod quantize;
 pub mod request_budget;
 pub mod stub;
+pub mod trade_accounting;
 pub mod venue;
 pub mod venue_clock;
 pub mod venue_ledger;
