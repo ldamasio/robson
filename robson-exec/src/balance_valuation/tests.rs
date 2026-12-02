@@ -479,3 +479,15 @@ proptest! {
         prop_assert_eq!(got.latent, expected);
     }
 }
+
+/// ADR-0056 step 8l-8b1: a product is summed exactly and rounded once, never
+/// below the bound its decimal product rounds under.
+#[test]
+fn an_exact_sum_rounds_products_once() {
+    let mut sum = ExactSum::new();
+    sum.add_product(dec!(33.332334333333333333333333334), dec!(3));
+    assert_eq!(sum.round_up(), Some(dec!(99.99700300000000000000000001)));
+    assert!(dec!(33.332334333333333333333333334) * dec!(3) < dec!(99.99700300000000000000000001));
+    sum.add(dec!(0.00000000000000000000000001));
+    assert_eq!(sum.round_up(), Some(dec!(99.99700300000000000000000002)));
+}

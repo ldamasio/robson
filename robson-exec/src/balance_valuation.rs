@@ -107,6 +107,10 @@ pub struct LegValue {
     /// holds nothing and owes nothing, so the admission path neither
     /// reserves for it nor counts it a duplicate (8l-8a2, DESIGN-r6 §2.4).
     pub holds_nothing: bool,
+    /// The acquisition's VWAP, rounded down; `None` before a partition.
+    pub entry_price: Option<Decimal>,
+    /// The highest live stop trigger, else the admission's target trigger.
+    pub stop_price: Decimal,
     pub unrealized: Decimal,
     pub marked: Decimal,
 }
@@ -275,6 +279,16 @@ fn value_leg(
         in_flight,
         unresolved,
         holds_nothing: leg.never_executed && !in_flight && !unresolved,
+        entry_price: match leg.partition {
+            Some(p) if p.gross > Decimal::ZERO => Some(
+                Ratio::of(p.cost)
+                    .over(&Ratio::of(p.gross))
+                    .round(Round::Down)
+                    .ok_or(LegRefusal::Unrepresentable)?,
+            ),
+            _ => None,
+        },
+        stop_price: leg.stop_triggers.iter().copied().max().unwrap_or(leg.target_trigger),
         unrealized: unrealized.round(Round::Down).ok_or(LegRefusal::Unrepresentable)?,
         marked: marked.round(Round::Down).ok_or(LegRefusal::Unrepresentable)?,
     })
@@ -284,10 +298,43 @@ fn value_leg(
 /// §4.1): never below any sum of the same values rounded part by part.
 /// `None` when the sum is not representable.
 pub fn sum_rounded_up(values: &[Decimal]) -> Option<Decimal> {
-    values
-        .iter()
-        .fold(Ratio::zero(), |sum, v| sum.plus(&Ratio::of(*v)))
-        .round(Round::Up)
+    let mut sum = ExactSum::new();
+    for value in values {
+        sum.add(*value);
+    }
+    sum.round_up()
+}
+
+/// An exact rational sum of decimal terms and products, rounded once at the
+/// end (8l-8b1's reservation: the legs' latents and the pending approvals'
+/// stop distance times quantity, none rounded on its own).
+#[derive(Debug, Clone)]
+pub struct ExactSum(Ratio);
+
+impl Default for ExactSum {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExactSum {
+    pub fn new() -> Self {
+        Self(Ratio::zero())
+    }
+
+    pub fn add(&mut self, value: Decimal) {
+        self.0 = self.0.plus(&Ratio::of(value));
+    }
+
+    /// Adds `a × b`, exactly.
+    pub fn add_product(&mut self, a: Decimal, b: Decimal) {
+        self.0 = self.0.plus(&Ratio::of(a).times(&Ratio::of(b)));
+    }
+
+    /// The sum rounded up once; `None` when not representable.
+    pub fn round_up(&self) -> Option<Decimal> {
+        self.0.round(Round::Up)
+    }
 }
 
 /// λ(t) for a held remainder `g` bought at `vwap`.

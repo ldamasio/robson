@@ -466,4 +466,4 @@ fn conclude(
 
 #[cfg(test)]
 #[path = "balance_snapshot_pg_tests.rs"]
-mod pg_tests;
+pub(crate) mod pg_tests;

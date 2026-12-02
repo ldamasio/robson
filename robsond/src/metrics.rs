@@ -343,6 +343,21 @@ pub fn observe_cash_conclusion(outcome: &str) {
     CASH_CONCLUSIONS.with_label_values(&[outcome]).inc();
 }
 
+/// A balance account's budget denial or exhaustion that a final snapshot did
+/// not confirm for MonthlyHalt (ADR-0056 step 8l-8b1): a correction-only
+/// closure, another month, or an invalid read.
+pub static BALANCE_HALT_NOT_CONFIRMED: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
+    prometheus::register_int_counter!(
+        "robsond_balance_halt_not_confirmed_total",
+        "Balance MonthlyHalt evaluations a final snapshot did not confirm"
+    )
+    .expect("failed to register robsond_balance_halt_not_confirmed_total")
+});
+
+pub fn observe_balance_halt_not_confirmed() {
+    BALANCE_HALT_NOT_CONFIRMED.inc();
+}
+
 /// Re-anchors by direction (ADR-0056 step 8l-5); no production composition
 /// yet.
 pub static CASH_REANCHORS: LazyLock<CounterVec> = LazyLock::new(|| {

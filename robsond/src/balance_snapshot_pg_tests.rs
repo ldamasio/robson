@@ -130,10 +130,10 @@ fn only_the_snapshots_barrier_binds_the_proven_unsent_set() {
 /// certified at basis 1805 on its observed anchor of quote 1805, with
 /// `monthly_state` carrying that basis under net-from-start, and the scope
 /// bound to uid 4242.
-struct Rig {
-    pool: PgPool,
-    accounting: BalanceAccounting,
-    tenant: Uuid,
+pub(crate) struct Rig {
+    pub(crate) pool: PgPool,
+    pub(crate) accounting: BalanceAccounting,
+    pub(crate) tenant: Uuid,
     anchor: Uuid,
     sample: Uuid,
     epoch: Uuid,
@@ -142,7 +142,7 @@ struct Rig {
 }
 
 impl Rig {
-    async fn new(pool: PgPool) -> Result<Self> {
+    pub(crate) async fn new(pool: PgPool) -> Result<Self> {
         let (tenant, epoch, sample) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         let (cutover, anchor) = (Uuid::now_v7(), Uuid::now_v7());
         sqlx::query("SELECT create_event_log_partitions(3)").execute(&pool).await?;
@@ -321,7 +321,7 @@ impl Rig {
     /// January 2027's snapshot completed at revision 1 on the cutover anchor
     /// (8p-2's and 8p-5's writes, as fixtures): no leg, quote_B 1805, basis
     /// 1805, digest (0, 0, 0).
-    async fn complete_january(&self) -> Result<()> {
+    pub(crate) async fn complete_january(&self) -> Result<()> {
         let b = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET LOCAL session_replication_role = replica")
@@ -410,7 +410,7 @@ impl Rig {
     }
 
     /// `script`'s statements (separated by "; ") on `tenant`, triggers off.
-    async fn script(&self, script: &str, tenant: Uuid) -> Result<()> {
+    pub(crate) async fn script(&self, script: &str, tenant: Uuid) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET LOCAL session_replication_role = replica")
             .execute(&mut *tx)
@@ -474,7 +474,7 @@ impl Rig {
 
     /// An open leg of cohort December with no order: its admission's
     /// intent is `intent` (the leg rows only; triggers off, as fixtures).
-    async fn unsent_leg(&self, position: Uuid, intent: Uuid) -> Result<()> {
+    pub(crate) async fn unsent_leg(&self, position: Uuid, intent: Uuid) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET LOCAL session_replication_role = replica")
             .execute(&mut *tx)
@@ -485,7 +485,7 @@ impl Rig {
     }
 
     /// `statement` on `intent`, triggers off (a fixture's direct write).
-    async fn raw(&self, statement: &str, intent: Uuid) -> Result<()> {
+    pub(crate) async fn raw(&self, statement: &str, intent: Uuid) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET LOCAL session_replication_role = replica")
             .execute(&mut *tx)
@@ -1132,7 +1132,7 @@ async fn a_durably_unsent_admission_holds_nothing(pool: PgPool) -> Result<()> {
 }
 
 /// A pool through 8m's database proxy (as 8p-6's tests build it).
-async fn through_proxy(pool: &PgPool) -> Result<(DbProxy, PgPool)> {
+pub(crate) async fn through_proxy(pool: &PgPool) -> Result<(DbProxy, PgPool)> {
     let options = pool.connect_options();
     let host = (options.get_host(), options.get_port());
     let upstream = tokio::net::lookup_host(host)
@@ -1157,7 +1157,7 @@ async fn through_proxy(pool: &PgPool) -> Result<(DbProxy, PgPool)> {
 /// Waits until every connection of `pool` is idle (SQLx returns a finished
 /// connection from a spawned task), so the next read reuses one and a
 /// retirement shows as one connection fewer. The pool's size then.
-async fn settled(pool: &PgPool) -> Result<u32> {
+pub(crate) async fn settled(pool: &PgPool) -> Result<u32> {
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while pool.num_idle() != pool.size() as usize {
         ensure!(std::time::Instant::now() < deadline, "the pool did not settle");
