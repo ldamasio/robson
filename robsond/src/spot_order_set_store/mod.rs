@@ -53,8 +53,9 @@ pub(crate) enum JournalPrior {
     /// reads it. Absent J is a fresh intent and refuses.
     Cancel { pending: bool, conflict: bool },
     /// One admitted Entry, as journal_entry_before_write.sql read it and its
-    /// caller qualified it: a fresh birth or the same admission's replay.
-    Entry { birth: bool },
+    /// caller qualified it: a fresh birth or the same admission's replay, and
+    /// whether the batch carries the Entry's outcome (OS-E).
+    Entry { birth: bool, outcome: bool },
 }
 
 /// One statement on the caller's transaction after an Entry's original
@@ -67,6 +68,7 @@ pub(crate) async fn maintain_entry_admission(
     intent: &IntentRow,
     symbol: &str,
     birth: bool,
+    outcome: bool,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(JOURNAL_ENTRY)
         .bind(generation.tenant_id)
@@ -80,6 +82,7 @@ pub(crate) async fn maintain_entry_admission(
         .bind(intent.position_id)
         .bind(symbol)
         .bind(birth)
+        .bind(outcome)
         .fetch_optional(connection)
         .instrument(
             tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 1_u64),

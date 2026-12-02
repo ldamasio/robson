@@ -9,6 +9,9 @@ use super::*;
 
 const SYMBOL: &str = "BTCUSDT";
 
+#[path = "order_journal_entry_outcome_pg_tests.rs"]
+mod outcome;
+
 async fn arm(pool: &PgPool, g: &JournalGeneration) -> Result<JournalBatch> {
     let id = Uuid::now_v7();
     let position = Uuid::now_v7();
@@ -313,10 +316,14 @@ async fn projected_entry_rejects_unsupported_payload_and_preserves_exact_current
     Arc::make_mut(invalid.balance.as_mut().unwrap().admission.as_mut().unwrap()).position_id =
         Uuid::now_v7();
     ensure!(matches!(wire.commit(&invalid).await, Err(CommitFailure::Known(_))));
+    ensure!(proxy.query_trace().is_empty());
+    // OS-E: an Entry outcome is supported under the projection, so a birth
+    // carrying one is refused by the pre-read (not before SQL), with nothing
+    // written.
     invalid = j.clone();
     invalid.outcome = Some(OutcomeRow { not_sent: true, ..OutcomeRow::default() });
     ensure!(matches!(wire.commit(&invalid).await, Err(CommitFailure::Known(_))));
-    ensure!(proxy.query_trace().is_empty());
+    ensure!(!j_present(&pool, j.intent.intent_id).await? && fields(&pool, &g).await? == initial);
 
     insist(writer.commit(&j).await)?;
     let mut changed = j.clone();
@@ -429,6 +436,7 @@ async fn projected_entry_reads_both_original_hints_by_exact_default_plans(
         .bind(pos)
         .bind(SYMBOL)
         .bind(true)
+        .bind(false)
         .fetch_one(&mut *tx)
         .await?;
     let next: i64 = sqlx::query_scalar(
@@ -496,16 +504,15 @@ async fn projected_entry_closes_legacy_generation_even_without_hint_rows(
     Ok(())
 }
 
-/// 8l-7b with the order-set projection installed, until OS-E (8l-7
-/// DESIGN-r4 §2.4): a balance entry's strict commit lands and is maintained;
-/// its authorization refuses (no pending-evidence owner is bound) and the
-/// entry is proven unsent at once; its `not_sent` outcome is refused before
-/// SQL by the projection, so it stays in the retry set and in the
-/// proven-unsent set, never retired; the durable intent stays unknown, which
-/// a restarted journal (empty set) sees as unknown: fail closed.
+/// 8l-7b with the order-set projection installed, after OS-E: a balance
+/// entry's strict commit lands and is maintained; its authorization refuses
+/// (no pending-evidence owner is bound) and the entry is proven unsent at
+/// once; its `not_sent` outcome now lands under the projection (no native
+/// order), the retry set empties and the proven-unsent set retires it; the
+/// intent is durably `not_sent`.
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires isolated PostgreSQL DATABASE_URL"]
-async fn projected_entry_refusal_stays_proven_unsent_until_os_e(pool: PgPool) -> Result<()> {
+async fn projected_entry_refusal_retires_once_its_not_sent_lands(pool: PgPool) -> Result<()> {
     use chrono::Datelike as _;
     use robson_exec::order_journal::{
         EntryDecision, IntentSpec, OrderJournal, SendRefusal, DEFAULT_ACCOUNT_SCOPE,
@@ -560,8 +567,8 @@ async fn projected_entry_refusal_stays_proven_unsent_until_os_e(pool: PgPool) ->
             );
             ensure!(journal.proven_unsent() == [intent.intent_id()], "proven unsent at once");
             journal.finish_failed(&intent).await;
-            ensure!(journal.retry_set_depth() == 1, "the refused outcome stays queued");
-            ensure!(journal.proven_unsent() == [intent.intent_id()], "never retired");
+            ensure!(journal.retry_set_depth() == 0, "the not_sent outcome landed");
+            ensure!(journal.proven_unsent().is_empty(), "retired once durable");
             Ok::<_, anyhow::Error>(intent)
         })
         .await?;
@@ -570,14 +577,6 @@ async fn projected_entry_refusal_stays_proven_unsent_until_os_e(pool: PgPool) ->
             .bind(intent.intent_id())
             .fetch_one(&pool)
             .await?;
-    ensure!(!not_sent && outcome.is_none(), "durable and still unknown");
-    let restarted = OrderJournal::new(
-        Arc::new(PgJournalBackend::new(&pool, g.tenant_id).with_balance_account(true)),
-        &VenueId::new(VenueId::BINANCE_SPOT),
-    );
-    ensure!(
-        restarted.proven_unsent().is_empty(),
-        "a restart keeps no exclusion: fail closed"
-    );
+    ensure!(not_sent && outcome.is_none(), "durably not_sent");
     Ok(())
 }

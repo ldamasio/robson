@@ -3,7 +3,7 @@
 -- transaction. The before-write branch was checked by the caller; this proves
 -- the resulting current pointer and that no prior membership can gain
 -- attribution from it. Two exact hint probes, no journal scan, and only the
--- generation row is written.
+-- generation row is written. $12: the batch carries the Entry's outcome.
 WITH entry AS MATERIALIZED (
     SELECT j.tenant_id, j.venue_id, j.account_scope, g.generation_id
     FROM public.order_intents j
@@ -30,11 +30,17 @@ WITH entry AS MATERIALIZED (
       AND g.position_hints_complete
       AND j.client_order_id = $8 AND j.position_id = $9 AND l.symbol = $10
       AND j.kind = 'entry'
-      -- No linked outcome: an Entry outcome can change a CANCEL mask.
-      AND NOT j.not_sent AND j.venue_outcome IS NULL AND j.venue_evidence IS NULL
-      AND j.uncertain_at IS NULL
-      -- No native reverse edge on the entry after the source effects.
-      AND NOT EXISTS (SELECT 1 FROM public.venue_orders o WHERE o.intent_id = j.intent_id)
+      -- OS-E: an Entry's outcome reaches the projection only through not_sent,
+      -- which masks the CANCEL group of the entry's own native order
+      -- (order_source.sql mask_next): with a native edge, not_sent refuses.
+      AND (NOT j.not_sent
+           OR NOT EXISTS (SELECT 1 FROM public.venue_orders o WHERE o.intent_id = j.intent_id))
+      -- Without an outcome (the strict pre-send or its replay): no linked
+      -- outcome and no native reverse edge, as before OS-E.
+      AND ($12::boolean OR (
+           NOT j.not_sent AND j.venue_outcome IS NULL AND j.venue_evidence IS NULL
+           AND j.uncertain_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM public.venue_orders o WHERE o.intent_id = j.intent_id)))
       -- Admission replay preserves the exact current leg. Only birth can
       -- newly attribute its historical unbound members.
       AND (NOT $11::boolean OR (
