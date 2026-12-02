@@ -1167,6 +1167,13 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
     /// Best-effort: logs a warning on failure and continues with the
     /// placeholder so the daemon can still start during exchange outages.
     async fn initialize_capital(&self) {
+        // ADR-0056 step 8l-8c1: a balance account's capital is its balance
+        // snapshot's effective basis, never an exchange read; it is read
+        // after the stream repair (`initialize_balance_capital`).
+        #[cfg(feature = "postgres")]
+        if self.position_manager.read().await.balance_accounting().is_some() {
+            return;
+        }
         match crate::api::refresh_capital_from_exchange(&self.exchange, &self.position_manager)
             .await
         {
@@ -1180,6 +1187,23 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
                      Position sizing may be incorrect until the first arm request."
                 );
             },
+        }
+    }
+
+    /// A balance account's engine capital at startup (ADR-0056 step 8l-8c1):
+    /// one snapshot and its sync, once the streams earlier processes left
+    /// suspended are loaded and repaired. Best-effort: an invalid or
+    /// unanswered snapshot leaves the placeholder until the first capital
+    /// observation.
+    #[cfg(feature = "postgres")]
+    async fn initialize_balance_capital(&self) {
+        let manager = self.position_manager.read().await;
+        if let Some(Ok(result)) = manager.observe_balance_capital().await {
+            info!(
+                result = result.label(),
+                capital = %manager.engine_capital(),
+                "Engine capital from the balance snapshot at startup"
+            );
         }
     }
 
@@ -1409,6 +1433,10 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
                 );
             }
         }
+        // 0b. A balance account's capital from its snapshot (ADR-0056 step
+        // 8l-8c1), on the repaired streams.
+        #[cfg(feature = "postgres")]
+        self.initialize_balance_capital().await;
 
         // 1. Rebuild store from event log (crash recovery)
         self.rebuild_store().await?;
@@ -2894,7 +2922,19 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
 
             DaemonEvent::MarketData(data) => {
                 let manager = self.position_manager.read().await;
-                manager.process_market_data(data).await?;
+                let processed = manager.process_market_data(data).await;
+                // ADR-0056 step 8l-8c1: the capital observation the tick's
+                // throttle slot asked for, in its own task (one snapshot),
+                // never inside the tick's exit work.
+                #[cfg(feature = "postgres")]
+                if manager.take_capital_observation_due() {
+                    let position_manager = Arc::clone(&self.position_manager);
+                    tokio::spawn(async move {
+                        position_manager.read().await.observe_balance_capital().await;
+                    });
+                }
+                drop(manager);
+                processed?;
             },
 
             DaemonEvent::OrderFill(fill) => {

@@ -1446,11 +1446,13 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // names are the seam's trait and failure type); nothing calls the mark
     // until 8p-5, and no other production text names the seam.
     // 8l-8a2: the balance snapshot composes 8p-8's validity facts and its
-    // qualification, and reuses the boundary's span and reset id.
+    // qualification, and reuses the boundary's span and reset id. 8l-8c1:
+    // the snapshot's leg-symbol lookup counts under the same span.
     let users: BTreeSet<String> = [
         "daemon.rs",
         "venue_clock_owner/reads.rs",
         "balance_snapshot.rs",
+        "position_manager/balance_budget.rs",
     ]
     .map(String::from)
     .into();

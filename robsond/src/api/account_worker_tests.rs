@@ -126,10 +126,13 @@ async fn balance_funding_api_and_direct_manual_refuse_before_permit_or_io() {
 }
 
 #[tokio::test]
-async fn balance_capital_refresh_api_and_helper_refuse_before_lock_and_read() {
+/// ADR-0056 step 8l-8c1: a balance account's refresh reads its balance
+/// snapshot through the manager, so it takes the manager's read lock; with
+/// no balance accounting composed it still refuses at once, before any
+/// venue read, with the capital unchanged.
+async fn balance_capital_refresh_api_and_helper_refuse_before_read() {
     let state = state(AccountKind::BalanceAccount, FundingRouteMode::Selected).await;
-    let held = state.position_manager.write().await;
-    let before = held.configured_capital();
+    let before = state.position_manager.read().await.configured_capital();
     refused(
         immediately(capital_refresh_handler(State(state.clone()))).await,
         "capital refresh",
@@ -140,7 +143,7 @@ async fn balance_capital_refresh_api_and_helper_refuse_before_lock_and_read() {
         Err(DaemonError::Config(message)) if message == "capital refresh requires a position account")
     );
     assert_eq!(state.exchange.requests(), 0);
-    assert_eq!(held.configured_capital(), before);
+    assert_eq!(state.position_manager.read().await.configured_capital(), before);
 }
 
 #[tokio::test]
@@ -190,7 +193,6 @@ async fn balance_funding_http_routes_send_zero_physical_sql(pool: sqlx::PgPool) 
             serde_json::json!({"asset":"USDT", "dry_run":false, "execute":true, "confirm":"TRANSFER_SPOT_USDT_TO_FUTURES"}),
             "funding",
         ),
-        ("/capital/refresh", serde_json::json!({}), "capital refresh"),
     ] {
         let response = app
             .clone()
@@ -207,6 +209,26 @@ async fn balance_funding_http_routes_send_zero_physical_sql(pool: sqlx::PgPool) 
             .unwrap();
         refused(response, operation).await;
     }
+    // ADR-0056 step 8l-8c1: a balance account's refresh reads its snapshot
+    // through the manager (its read lock); with no balance accounting
+    // composed it refuses with no SQL, no venue request and the capital
+    // unchanged, once the manager is free.
+    drop(held);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/capital/refresh")
+                .header("content-type", "application/json")
+                .header("Idempotency-Key", "fixture-http")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    refused(response, "capital refresh").await;
+    let held = state.position_manager.write().await;
     let ready = proxied.acquire().await.unwrap();
     assert_eq!(proxy.stats().statements - before, 0);
     assert!(proxy.query_trace().is_empty());

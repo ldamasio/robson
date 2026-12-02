@@ -12,7 +12,7 @@ use robson_domain::{MonthlyBudgetModel, Symbol};
 use robson_engine::{PositionSummary, RiskContext};
 use robson_exec::balance_valuation::ExactSum;
 use rust_decimal::Decimal;
-use tracing::{error, warn};
+use tracing::{error, warn, Instrument};
 
 use super::{BalanceAdmission, LatchOutcome, PositionManager};
 use crate::{
@@ -268,6 +268,7 @@ impl<E: robson_exec::ExchangePort + 'static, S: robson_store::Store + 'static>
                 .bind(accounting.tenant_id)
                 .bind(accounting.venue.as_str())
                 .fetch_all(held.connection())
+                .instrument(crate::boundary::io(1))
                 .await?;
             held.finished = true;
             Ok::<_, sqlx::Error>(traded)
@@ -308,9 +309,41 @@ impl<E: robson_exec::ExchangePort + 'static, S: robson_store::Store + 'static>
         now: DateTime<Utc>,
         also: Option<&Symbol>,
     ) -> Result<BalanceSnapshot, String> {
+        let snapshot = self.read_snapshot_unsynced(accounting, now, also).await?;
+        // Every snapshot syncs the engine's capital (8l-8c1, DESIGN-r6 §4.4).
+        self.sync_from_snapshot(&snapshot);
+        Ok(snapshot)
+    }
+
+    /// One balance snapshot, the engine's capital untouched: the ledger's
+    /// leg symbols and the snapshot's statements under ONE client deadline,
+    /// so a caller (the manager's lock holder) waits at most that long; a
+    /// connection still open at the deadline is retired.
+    pub(crate) async fn read_snapshot_unsynced(
+        &self,
+        accounting: &BalanceAccounting,
+        now: DateTime<Utc>,
+        also: Option<&Symbol>,
+    ) -> Result<BalanceSnapshot, String> {
+        tokio::time::timeout(
+            crate::balance_snapshot::CLIENT_DEADLINE,
+            self.read_snapshot_within(accounting, now, also),
+        )
+        .await
+        .map_err(|_| "the balance snapshot passed its client deadline".to_string())?
+    }
+
+    async fn read_snapshot_within(
+        &self,
+        accounting: &BalanceAccounting,
+        now: DateTime<Utc>,
+        also: Option<&Symbol>,
+    ) -> Result<BalanceSnapshot, String> {
         use crate::{balance_snapshot, venue_ledger_store::settlement::CommissionAssets};
         let pool = self.event_log_pool.as_ref().ok_or("no ledger pool")?;
         let (marks, assets) = self.snapshot_market(pool, accounting, also).await?;
+        #[cfg(test)]
+        self.after_snapshot_symbols().await;
         let marks: Vec<(&str, Decimal)> = marks.iter().map(|(s, p)| (s.as_str(), *p)).collect();
         let assets: Vec<CommissionAssets<'_>> = assets
             .iter()

@@ -60,13 +60,18 @@ pub enum Job {
     /// without a generation; a refusal rolls back after 7 (the guard's) or 8
     /// (`E(B)`'s), one fewer each without a generation.
     BoundaryFirstReset,
+    /// A balance account's capital observation (ADR-0056 step 8l-8c1): one
+    /// balance snapshot, 10 statements (the ledger's leg symbols, then the
+    /// snapshot's nine), whatever the legs.
+    CapitalObservation,
 }
 /// The [`Job`]s' `operation` labels, in its order.
-const JOBS: [&str; 4] = [
+const JOBS: [&str; 5] = [
     "boundary_tick",
     "boundary_zero_reset",
     "boundary_apply",
     "boundary_first_reset",
+    "capital_observation",
 ];
 /// Serializes the tests that run job roots, so each reads its own global
 /// deltas exactly.

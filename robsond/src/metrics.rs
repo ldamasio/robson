@@ -358,6 +358,21 @@ pub fn observe_balance_halt_not_confirmed() {
     BALANCE_HALT_NOT_CONFIRMED.inc();
 }
 
+/// Engine capital syncs from balance snapshots by result (ADR-0056 step
+/// 8l-8c1): applied, stale, invalid, other_month, refused, failure.
+pub static ENGINE_CAPITAL_SYNC: LazyLock<CounterVec> = LazyLock::new(|| {
+    register_counter_vec!(
+        "robsond_engine_capital_sync_total",
+        "Engine capital syncs from balance snapshots by result",
+        &["result"]
+    )
+    .expect("failed to register robsond_engine_capital_sync_total")
+});
+
+pub fn observe_engine_capital_sync(result: &str) {
+    ENGINE_CAPITAL_SYNC.with_label_values(&[result]).inc();
+}
+
 /// Re-anchors by direction (ADR-0056 step 8l-5); no production composition
 /// yet.
 pub static CASH_REANCHORS: LazyLock<CounterVec> = LazyLock::new(|| {

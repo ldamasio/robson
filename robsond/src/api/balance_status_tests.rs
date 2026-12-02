@@ -422,6 +422,44 @@ async fn the_status_is_bounded_in_positions(pool: PgPool) -> Result<()> {
 /// one income count.
 const STATUS_STATEMENTS: usize = 12;
 
+/// ADR-0056 step 8l-8c1: `/capital/refresh` on a balance account is a
+/// fresh snapshot and its sync (200 with the effective basis), 503 with the
+/// capital unchanged when the snapshot gives none; the futures balance is
+/// never read.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn the_capital_refresh_reads_the_snapshot(pool: PgPool) -> Result<()> {
+    let rig = Rig::new(pool).await?;
+    let (manager, exchange) = balance_manager(&rig, in_december(), Some(rig.pool.clone())).await?;
+    manager.update_engine_capital(dec!(1));
+    let (app, state) = router(manager, exchange, Some(rig.pool.clone()));
+    let refresh = || async {
+        let before = state.exchange.fixture_read_counts();
+        let response = app
+            .clone()
+            .oneshot(Request::builder().method("POST").uri("/capital/refresh").body(Body::empty())?)
+            .await?;
+        ensure!(state.exchange.fixture_read_counts()[1] == before[1], "no futures balance read");
+        let status = response.status();
+        let body = response.into_body().collect().await?.to_bytes();
+        Ok::<_, anyhow::Error>((status, serde_json::from_slice::<serde_json::Value>(&body)?))
+    };
+    let (status, body) = refresh().await?;
+    ensure!(status == StatusCode::OK && body["capital"] == "1805", "{status} {body}");
+    ensure!(state.position_manager.read().await.engine_capital() == dec!(1805));
+
+    rig.script(
+        "UPDATE accounting_state SET budget_model = 'hwm_v1', version = version + 1 WHERE tenant_id = $1",
+        rig.tenant,
+    )
+    .await?;
+    state.position_manager.read().await.update_engine_capital(dec!(1777));
+    let (status, body) = refresh().await?;
+    ensure!(status == StatusCode::SERVICE_UNAVAILABLE, "{status} {body}");
+    ensure!(state.position_manager.read().await.engine_capital() == dec!(1777));
+    Ok(())
+}
+
 /// A position-account daemon's `/status` keeps today's response: the same
 /// keys in the same order, no `balance_account`, its futures balance read.
 #[tokio::test]

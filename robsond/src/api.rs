@@ -2098,6 +2098,41 @@ where
     E: ExchangePort + 'static,
     S: Store + 'static,
 {
+    // ADR-0056 step 8l-8c1: a balance account's refresh is a fresh snapshot
+    // and its sync, never a futures balance read.
+    #[cfg(feature = "postgres")]
+    {
+        let manager = state.position_manager.read().await;
+        if let Some(observed) = manager.observe_balance_capital().await {
+            use crate::position_manager::capital_owner::CapitalSync;
+            return match observed {
+                Ok(CapitalSync::Applied | CapitalSync::Stale) => (
+                    StatusCode::OK,
+                    Json(CapitalRefreshResponse { capital: manager.engine_capital() }),
+                )
+                    .into_response(),
+                Ok(other) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ErrorResponse {
+                        error: format!(
+                            "balance snapshot gave no capital ({}): engine capital unchanged",
+                            other.label()
+                        ),
+                    }),
+                )
+                    .into_response(),
+                Err(failure) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ErrorResponse {
+                        error: format!(
+                            "balance snapshot unanswered ({failure}): engine capital unchanged"
+                        ),
+                    }),
+                )
+                    .into_response(),
+            };
+        }
+    }
     if let Some(response) = account_operation_refusal(state.exchange.as_ref(), "capital refresh") {
         return response;
     }
@@ -2722,7 +2757,20 @@ where
     // from the operated wallet.
     let capital = {
         let manager = state.position_manager.read().await;
-        manager.admission_capital_base(chrono::Utc::now()).await
+        // ADR-0056 step 8l-8c1: on a balance account the snapshot's
+        // effective basis, for the response and the 503 when invalid; the
+        // arm itself keeps the engine's capital (the capital owner's).
+        #[cfg(feature = "postgres")]
+        let balance = match manager.balance_accounting() {
+            Some(accounting) => Some(manager.arm_balance_basis(&accounting).await),
+            None => None,
+        };
+        #[cfg(not(feature = "postgres"))]
+        let balance = None;
+        match balance {
+            Some(basis) => basis,
+            None => manager.admission_capital_base(chrono::Utc::now()).await,
+        }
     };
     let capital = capital.map_err(|e| match e {
         DaemonError::AdmissionsClosed { .. } => to_error_response(e),

@@ -23,6 +23,8 @@
 pub(crate) mod balance_budget;
 #[cfg(test)]
 mod capability_tests;
+#[cfg(feature = "postgres")]
+pub(crate) mod capital_owner;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -254,12 +256,26 @@ pub struct PositionManager<E: ExchangePort + 'static, S: Store + 'static> {
     /// passed by the append path's apply and the startup stream repair.
     #[cfg(feature = "postgres")]
     balance_accounting: Option<crate::balance_accounting::BalanceAccounting>,
+    /// The capital owner's stamp (ADR-0056 step 8l-8c1): the last applied
+    /// balance snapshot's `(month, version)`, held across the engine lock by
+    /// every capital write on a balance account.
+    #[cfg(feature = "postgres")]
+    capital_stamp: std::sync::Mutex<Option<(chrono::NaiveDate, i64)>>,
+    /// A capital observation the price tick's throttle slot asked for, which
+    /// the daemon runs in its own task.
+    #[cfg(feature = "postgres")]
+    capital_observation_due: std::sync::atomic::AtomicBool,
     /// Test seams (8l-8b1): the balance budget's clock, and a pause between
     /// the automatic MonthlyHalt's two snapshots.
     #[cfg(all(test, feature = "postgres"))]
     balance_clock: std::sync::Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     #[cfg(all(test, feature = "postgres"))]
     balance_halt_seam: std::sync::Mutex<Option<balance_budget::HaltSeam>>,
+    /// Test seam (8l-8c1): a delay, then an action, between the snapshot's
+    /// symbol lookup and its statements.
+    #[cfg(all(test, feature = "postgres"))]
+    snapshot_symbols_seam:
+        std::sync::Mutex<Option<(std::time::Duration, Box<dyn FnOnce() + Send>)>>,
 }
 
 /// The balance snapshot an admission's risk context came from (ADR-0056 step
@@ -1149,11 +1165,17 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
             #[cfg(feature = "postgres")]
             event_log_tenant_id: None,
             #[cfg(feature = "postgres")]
+            capital_stamp: std::sync::Mutex::new(None),
+            #[cfg(feature = "postgres")]
+            capital_observation_due: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "postgres")]
             balance_accounting: None,
             #[cfg(all(test, feature = "postgres"))]
             balance_clock: std::sync::Mutex::new(None),
             #[cfg(all(test, feature = "postgres"))]
             balance_halt_seam: std::sync::Mutex::new(None),
+            #[cfg(all(test, feature = "postgres"))]
+            snapshot_symbols_seam: std::sync::Mutex::new(None),
         }
     }
 
@@ -3430,8 +3452,17 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
         // change cannot move a live stop.
         let stop_buffer_bps_at_arm = risk_config.stop_buffer_bps();
 
-        // Update engine with operator-supplied capital before any sizing.
-        {
+        // Update engine with operator-supplied capital before any sizing. On
+        // a balance account the capital owner keeps the engine's capital
+        // (ADR-0056 step 8l-8c1): an arm never writes a basis.
+        #[cfg(feature = "postgres")]
+        let balance_owned = self.balance_accounting.is_some();
+        #[cfg(not(feature = "postgres"))]
+        let balance_owned = false;
+        if balance_owned {
+            #[cfg(feature = "postgres")]
+            self.apply_arm_config_keeping_capital(risk_config);
+        } else {
             let mut engine = self.engine.lock().unwrap();
             let capital = risk_config.capital();
             let risk_pct = risk_config.risk_per_trade_pct();
@@ -5588,6 +5619,16 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
             }
         };
         if should_refresh_peak {
+            // On a balance account the slot asks for a capital observation
+            // (ADR-0056 step 8l-8c1), run in its own task; no peak exists
+            // there and the legacy budget reader is never called.
+            #[cfg(feature = "postgres")]
+            if self.balance_accounting.is_some() {
+                self.request_capital_observation();
+            } else {
+                self.canonical_budget_snapshot(chrono::Utc::now()).await?;
+            }
+            #[cfg(not(feature = "postgres"))]
             self.canonical_budget_snapshot(chrono::Utc::now()).await?;
         }
         crate::metrics::CYCLES.with_label_values(&["success"]).inc();
