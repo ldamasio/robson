@@ -595,6 +595,15 @@ impl GateState {
         self.invalidity = self.invalidity.wrapping_add(1);
     }
 
+    /// The invalidity marks, read in the caller's critical section (8l-7b's
+    /// entry authorization checks them with its ticket).
+    pub(crate) fn marks(&self) -> InvalidityMarks {
+        InvalidityMarks {
+            generation: self.invalidity,
+            pending: self.pending_evidence(),
+        }
+    }
+
     /// Whether an entry may start its send now. Anything else may in every
     /// phase.
     pub(crate) fn entry_send_allowed(&self) -> bool {
@@ -965,6 +974,13 @@ impl OperationGate {
     }
 
     /// Refuse the ordinary class from now on.
+    /// Test seam (8l-7b): move the invalidity generation alone, with no
+    /// fence, latch or pending evidence.
+    #[cfg(all(test, feature = "crash-points"))]
+    pub(crate) fn invalidate_for_test(&self) {
+        self.lock().invalidate();
+    }
+
     pub fn begin_draining(&self) {
         let mut state = self.lock();
         state.phase = state.phase.max(Phase::Draining);

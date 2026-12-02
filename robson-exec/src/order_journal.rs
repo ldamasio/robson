@@ -90,7 +90,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike as _, NaiveDate, Utc};
 use robson_domain::{OrderSide, PositionId, Side, Symbol};
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -102,7 +102,7 @@ use crate::{
     error::ExecError,
     gate::{
         orphan_sweep_cancel, GateState, Incident, IncidentReason, Occurrence, OperationGate,
-        OperationKind, OrphanSweepCancel, PermitRefusal, Phase, ALLOCATED_SLOTS,
+        OperationKind, OrphanSweepCancel, PendingEvidence, PermitRefusal, Phase, ALLOCATED_SLOTS,
     },
     ports::StopCancelOutcome,
     quantize::Submission,
@@ -113,6 +113,16 @@ use crate::{
 pub const COMMIT_BOUND: Duration = Duration::from_millis(500);
 /// `persistence_pending`: intents with something that has not landed.
 pub const RETRY_SET_CAPACITY: usize = 1024;
+
+/// The most intents this process holds as proven unsent at once (ADR-0056
+/// step 8l-7b): a spot entry is attempted a few times a day. Past it a refused
+/// entry is not excluded from a snapshot's unknown intents, which keeps the
+/// venue's admissions closed, and the journal fences.
+pub const PROVEN_UNSENT_CAPACITY: usize = 64;
+
+/// A balance entry's authorization transaction, in statements (8l-7b; 8l
+/// PLAN-r4 §7.2's four plus the certificate's key).
+pub const AUTHORIZATION_STATEMENTS: u32 = 5;
 /// `operations_in_flight`: one entry per permit, at most [`ALLOCATED_SLOTS`],
 /// and the rest for operations without one.
 pub const OPERATIONS_CAPACITY: usize = 32;
@@ -499,6 +509,21 @@ pub trait JournalBackend: Send + Sync + 'static {
         Ok(())
     }
 
+    /// A balance entry's authorization (ADR-0056 step 8l-7b, v16 §3.7.3 step
+    /// 2): hold the venue's accounting row; only if its version is
+    /// `expected`, call `decide` once, synchronously, with the row held; then
+    /// end the transaction without writing. `Ok` only when `decide` returned
+    /// true and the transaction ended cleanly. A backend with no accounting
+    /// row refuses.
+    async fn authorize_entry(
+        &self,
+        _venue_id: &str,
+        _expected: i64,
+        _decide: &mut (dyn FnMut() -> bool + Send),
+    ) -> Result<(), String> {
+        Err("this backend holds no accounting row".to_string())
+    }
+
     /// Record a stream suspension in one transaction. An open suspension of
     /// the same stream already on record stands, so a replay changes nothing.
     async fn record_suspension(
@@ -603,9 +628,79 @@ pub struct StubJournalBackend {
     release_fails: AtomicBool,
     balance_schema_checks: Mutex<Vec<(String, bool)>>,
     balance_schema_error: Mutex<Option<String>>,
+    /// The venue's accounting version when modelled (8l-7): balance commits
+    /// then bump it and refuse a moved expected version, and the
+    /// authorization compares it; `None` models nothing.
+    accounting: Mutex<Option<i64>>,
+    authorize_faults: Mutex<VecDeque<AuthorizeFault>>,
+    authorize_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    row_held: AtomicBool,
+    authorizations: AtomicU64,
+    /// The modelled row's lock: an authorization holds it from its version
+    /// read to its end; a commit's bump and [`Self::bump_accounting_held`]
+    /// wait for it.
+    row: tokio::sync::Mutex<()>,
+}
+
+/// A scripted failure of the stub's entry authorization (8l-7b), taken in
+/// order, one per authorization.
+#[derive(Debug, Clone)]
+pub enum AuthorizeFault {
+    /// No answer before the ticket: refused, `decide` never runs.
+    BeforeDecide,
+    /// `decide` runs, then the ROLLBACK fails.
+    RollbackFails,
+    /// `decide` runs, then the ROLLBACK waits for the notify.
+    HoldRollback(Arc<tokio::sync::Notify>),
+    /// Waits for the notify before taking the row.
+    HoldBeforeRow(Arc<tokio::sync::Notify>),
 }
 
 impl StubJournalBackend {
+    /// Model the venue's accounting row at `version` (8l-7).
+    pub fn model_accounting(&self, version: i64) {
+        *self.accounting.lock().unwrap() = Some(version);
+    }
+
+    /// The modelled accounting version.
+    pub fn accounting_version(&self) -> Option<i64> {
+        *self.accounting.lock().unwrap()
+    }
+
+    /// Another writer bumps the modelled version, waiting for the row as
+    /// PostgreSQL's would.
+    pub async fn bump_accounting_held(&self) {
+        let _row = self.row.lock().await;
+        self.bump_accounting();
+    }
+
+    /// Another writer bumps the modelled version.
+    pub fn bump_accounting(&self) {
+        if let Some(version) = self.accounting.lock().unwrap().as_mut() {
+            *version += 1;
+        }
+    }
+
+    pub fn push_authorize_fault(&self, fault: AuthorizeFault) {
+        self.authorize_faults.lock().unwrap().push_back(fault);
+    }
+
+    /// Run `hook` once, inside the next authorization whose `decide`
+    /// returned true, with the row still held (the callback boundary).
+    pub fn on_authorized(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.authorize_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Whether an authorization holds the modelled row now.
+    pub fn row_held(&self) -> bool {
+        self.row_held.load(Ordering::SeqCst)
+    }
+
+    /// Authorizations run.
+    pub fn authorizations(&self) -> u64 {
+        self.authorizations.load(Ordering::SeqCst)
+    }
+
     pub fn push_fault(&self, fault: JournalFault) {
         self.faults.lock().unwrap().push_back(fault);
     }
@@ -816,6 +911,21 @@ impl JournalBackend for StubJournalBackend {
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
+        // 8l-7: the modelled accounting row, as PostgreSQL's bump does it,
+        // the row held only for the check and the bump.
+        let modelled = self.accounting.lock().unwrap().is_some();
+        if modelled && batch.balance.is_some() {
+            let _row = self.row.lock().await;
+            let mut accounting = self.accounting.lock().unwrap();
+            if let (Some(balance), Some(version)) = (&batch.balance, accounting.as_mut()) {
+                if balance.expected_version.is_some_and(|expected| expected != *version) {
+                    return Err(CommitFailure::Known(
+                        "the accounting version moved since the budget decision".to_string(),
+                    ));
+                }
+                *version += 1;
+            }
+        }
         match self.next_fault() {
             None | Some(JournalFault::Pass) => self.land(batch),
             Some(JournalFault::Known) => Err(CommitFailure::Known("injected".to_string())),
@@ -829,6 +939,48 @@ impl JournalBackend for StubJournalBackend {
             Some(JournalFault::Hang) => std::future::pending().await,
             Some(JournalFault::IdSpent) => Err(CommitFailure::IdSpent),
         }
+    }
+
+    async fn authorize_entry(
+        &self,
+        _venue_id: &str,
+        expected: i64,
+        decide: &mut (dyn FnMut() -> bool + Send),
+    ) -> Result<(), String> {
+        self.authorizations.fetch_add(1, Ordering::SeqCst);
+        let fault = self.authorize_faults.lock().unwrap().pop_front();
+        if let Some(AuthorizeFault::HoldBeforeRow(hold)) = &fault {
+            hold.notified().await;
+        }
+        if matches!(fault, Some(AuthorizeFault::BeforeDecide)) {
+            return Err("injected: no answer before the ticket".to_string());
+        }
+        let _row = self.row.lock().await;
+        let version = *self.accounting.lock().unwrap();
+        if let Some(version) = version.filter(|version| *version != expected) {
+            return Err(format!("the accounting version is {version}, not {expected}"));
+        }
+        self.row_held.store(true, Ordering::SeqCst);
+        let decided = decide();
+        if decided {
+            let hook = self.authorize_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let result = match (decided, fault) {
+            (false, _) => Err("refused at its ticket".to_string()),
+            (true, Some(AuthorizeFault::RollbackFails)) => {
+                Err("injected: the rollback failed".to_string())
+            },
+            (true, Some(AuthorizeFault::HoldRollback(hold))) => {
+                hold.notified().await;
+                Ok(())
+            },
+            (true, _) => Ok(()),
+        };
+        self.row_held.store(false, Ordering::SeqCst);
+        result
     }
 
     async fn check_balance_schema(&self, venue: &str, one_attempt: bool) -> Result<(), String> {
@@ -1015,6 +1167,9 @@ pub struct SendAuthorization {
     journal: Arc<OrderJournal>,
     client_order_id: String,
     grant_id: Option<u64>,
+    /// A balance entry's linearized authorization (8l-7b): dropped while
+    /// still `Ready`, it never reached transport.
+    entry: bool,
 }
 
 impl SendAuthorization {
@@ -1038,12 +1193,65 @@ impl fmt::Debug for SendAuthorization {
 }
 
 impl Drop for SendAuthorization {
-    /// Takes the journal's memory mutex only: never drop a guard while
-    /// holding it (the journal itself never holds a guard).
+    /// Takes the gate's mutex and the journal's memory: never drop a guard
+    /// while holding either (the journal itself never holds a guard).
     fn drop(&mut self) {
         if let Some(grant_id) = self.grant_id {
             self.journal.revoke(&self.client_order_id, grant_id);
         }
+        if self.entry {
+            self.journal.abandon_authorization(&self.client_order_id);
+        }
+    }
+}
+
+/// A balance entry's authorization in progress (8l-7b), armed from the
+/// landed strict commit: dropped armed, on any refusal, error or
+/// cancellation, it makes the entry proven unsent. Internal, never returned.
+struct PendingGuard<'a> {
+    journal: &'a OrderJournal,
+    client_order_id: String,
+    armed: bool,
+}
+
+impl<'a> PendingGuard<'a> {
+    /// `Armed` and the guard in one critical section, right after the strict
+    /// commit landed.
+    fn arm(journal: &'a OrderJournal, client_order_id: &str) -> Self {
+        {
+            let (_gate, mut state) = journal.lock_both();
+            if let Some(memory) = state.intents.get_mut(client_order_id) {
+                memory.authorization = Authorization::Armed;
+            }
+        }
+        Self {
+            journal,
+            client_order_id: client_order_id.to_string(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.journal.abandon_authorization(&self.client_order_id);
+        }
+    }
+}
+
+/// A test hook run inside an entry's ticket (8l-7b).
+#[cfg(test)]
+type TicketHook = Box<dyn FnOnce(crate::gate::InvalidityMarks) + Send>;
+
+/// A refusal's reason, for an authorization's message (8l-7b).
+fn refusal_reason(refusal: SendRefusal) -> String {
+    match refusal {
+        SendRefusal::NotSent(reason) | SendRefusal::UncertainCommit(reason) => reason,
     }
 }
 
@@ -1176,11 +1384,38 @@ struct IntentMemory {
     grant: Option<Grant>,
     /// A balance entry's budget decision (8l-7), `None` elsewhere.
     decision: Option<EntryDecision>,
+    /// A balance entry's authorization (8l-7b).
+    authorization: Authorization,
+    /// Known never to have reached transport after its strict commit (8l-7b):
+    /// its failed outcome is `not_sent`, whatever its ticket.
+    proven_unsent: bool,
     /// Failure finalization has begun, on a one-attempt journal (ADR-0056
     /// step 8): set in the critical section that computes the failed outcome,
     /// so no grant is given or taken after that snapshot. Distinct from
     /// `sealed`, which an overflow sets too without closing the first send.
     closing: bool,
+}
+
+/// Where a balance entry's linearized authorization stands (ADR-0056 step
+/// 8l-7b). `Armed` from the landed strict commit, `Pending` once its ticket
+/// was issued inside the accounting row's lock, `Ready` once that
+/// transaction ended cleanly, `Taken` by the transport. Only `Ready` is
+/// consumable; `Armed`, `Pending` and `Ready` are proven unsent whenever they
+/// end otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Authorization {
+    #[default]
+    None,
+    Armed,
+    Pending,
+    Ready,
+    Taken,
+}
+
+impl Authorization {
+    fn in_progress(self) -> bool {
+        matches!(self, Self::Armed | Self::Pending | Self::Ready)
+    }
 }
 
 /// One authorized send (ADR-0056 step 8). A plain value: the guard that
@@ -1420,6 +1655,10 @@ struct JournalState {
     /// operations' entries.
     claims: HashMap<OwnershipKey, KeyClaims>,
     next_claim_token: u64,
+    /// Intent ids proven unsent and not yet durable as `not_sent` (8l-7b):
+    /// what a snapshot excludes from its unknown intents. Bounded by
+    /// [`PROVEN_UNSENT_CAPACITY`]; retired from the acknowledged batch.
+    proven_unsent: std::collections::BTreeSet<Uuid>,
 }
 
 impl JournalState {
@@ -1461,6 +1700,10 @@ pub struct OrderJournal {
     /// Test seam: runs once between a failure's snapshot and its registration.
     #[cfg(test)]
     after_failure_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test seam (8l-7b): runs once inside an entry's ticket, with the gate's
+    /// marks, the critical section still held.
+    #[cfg(test)]
+    at_entry_ticket: Mutex<Option<TicketHook>>,
 }
 
 impl OrderJournal {
@@ -1487,6 +1730,8 @@ impl OrderJournal {
             next_grant: AtomicU64::new(1),
             #[cfg(test)]
             after_failure_snapshot: Mutex::new(None),
+            #[cfg(test)]
+            at_entry_ticket: Mutex::new(None),
         }
     }
 
@@ -2000,6 +2245,8 @@ impl OrderJournal {
             ownership: None,
             grant: None,
             decision,
+            authorization: Authorization::None,
+            proven_unsent: false,
             closing: false,
         });
         handle
@@ -2195,6 +2442,11 @@ impl OrderJournal {
             if cancel {
                 return Err(SendRefusal::NotSent("a cancel takes no send grant".to_string()));
             }
+            if self.balance_entry(&self.lock(), &intent.client_order_id) {
+                return Err(SendRefusal::NotSent(
+                    "a balance entry is authorized by authorize_entry_send".to_string(),
+                ));
+            }
             self.before_send(intent, class).await?;
             // No await from here to the guard: a cancellation lands before the
             // grant or after the guard holds it. The grant re-checks, under
@@ -2209,7 +2461,222 @@ impl OrderJournal {
             journal: Arc::clone(self),
             client_order_id: intent.client_order_id.clone(),
             grant_id,
+            entry: false,
         })
+    }
+
+    /// Authorize a balance entry's send, linearized at its ticket (ADR-0056
+    /// step 8l-7b; v16 §3.7.3 steps 1-6). The strict commit bumps only from
+    /// the decision's version `v`; then, holding the venue's accounting row at
+    /// `v + 1`, the ticket is issued under the gate if the invalidity
+    /// generation is the decision's, no venue evidence is pending (or the
+    /// owner unbound), the month is the admission's, and the send start's
+    /// rules hold. The authorization is consumable only after that
+    /// transaction ended cleanly. Every refusal after the strict commit
+    /// landed, and any cancellation, leaves the entry proven unsent.
+    ///
+    /// # Errors
+    /// Not a balance entry with a decision on a one-attempt journal; what
+    /// [`Self::before_send`] refuses; any authorization refusal (`NotSent`).
+    pub async fn authorize_entry_send(
+        self: &Arc<Self>,
+        intent: &JournaledIntent,
+    ) -> Result<SendAuthorization, SendRefusal> {
+        let refused = |why: String| SendRefusal::NotSent(format!("entry not authorized: {why}"));
+        let decided = {
+            let state = self.lock();
+            state
+                .intents
+                .get(&intent.client_order_id)
+                .filter(|memory| {
+                    memory.row.intent_id == intent.intent_id
+                        && memory.row.kind == IntentKind::Entry
+                        && self.balance_account
+                        && self.one_attempt_per_client_id
+                })
+                .and_then(|memory| {
+                    let month = memory.balance.as_ref()?.admission.as_ref()?.decided_month;
+                    Some((memory.decision?, month))
+                })
+        };
+        let Some((decision, decided_month)) = decided else {
+            return Err(refused("not a balance entry with a budget decision".to_string()));
+        };
+        let Some(expected) = decision.version.checked_add(1) else {
+            return Err(refused("the decided version cannot advance".to_string()));
+        };
+        self.before_send(intent, WriteClass::Strict).await?;
+        // The strict commit landed: from here every ending but `Ready` taken
+        // by the transport is a proven no-send.
+        let mut guard = PendingGuard::arm(self, &intent.client_order_id);
+        self.grant_last(intent)?;
+        // The authorization's planned statements (BEGIN, bounds, the
+        // certificate's key, the row, ROLLBACK), counted as a commit's are.
+        self.statements_total
+            .fetch_add(u64::from(AUTHORIZATION_STATEMENTS), Ordering::Relaxed);
+        let _ = CURRENT_OPERATION.try_with(|current| {
+            current.statements.fetch_add(AUTHORIZATION_STATEMENTS, Ordering::Relaxed);
+        });
+        let mut why = None;
+        let result = {
+            let mut decide =
+                || match self.entry_ticket(&intent.client_order_id, decision, decided_month) {
+                    Ok(()) => true,
+                    Err(reason) => {
+                        why = Some(reason);
+                        false
+                    },
+                };
+            self.backend.authorize_entry(&self.venue_id, expected, &mut decide).await
+        };
+        if let Err(error) = result {
+            return Err(refused(why.unwrap_or(error)));
+        }
+        if !self.make_ready(&intent.client_order_id) {
+            return Err(refused("its ending was registered while it was authorized".to_string()));
+        }
+        guard.disarm();
+        Ok(SendAuthorization {
+            journal: Arc::clone(self),
+            client_order_id: intent.client_order_id.clone(),
+            grant_id: None,
+            entry: true,
+        })
+    }
+
+    /// The ticket of a balance entry's authorization (8l-7b), synchronous,
+    /// with the accounting row held: under the gate, then this journal's
+    /// memory, the linearized checks, the grant's take and the send start's
+    /// rules, then the ticket and `Pending`.
+    fn entry_ticket(
+        &self,
+        client_order_id: &str,
+        decision: EntryDecision,
+        decided_month: NaiveDate,
+    ) -> Result<(), String> {
+        let (mut gate, mut state) = self.lock_both();
+        let armed = state
+            .intents
+            .get(client_order_id)
+            .is_some_and(|memory| memory.authorization == Authorization::Armed);
+        if !armed {
+            return Err("the authorization is no longer armed".to_string());
+        }
+        let marks = gate.marks();
+        if marks.generation != decision.generation {
+            return Err("the invalidity generation moved since the budget decision".to_string());
+        }
+        match marks.pending {
+            PendingEvidence::Clear => {},
+            PendingEvidence::Unbound => {
+                return Err("no pending-evidence owner is bound".to_string());
+            },
+            PendingEvidence::Pending => return Err("venue evidence is pending".to_string()),
+        }
+        let today = Utc::now().date_naive();
+        if (today.year(), today.month()) != (decided_month.year(), decided_month.month()) {
+            return Err("the month changed since the budget decision".to_string());
+        }
+        self.take_grant(&mut state, client_order_id).map_err(refusal_reason)?;
+        if let Err((refusal, observe)) = self.ticket(&mut gate, &mut state, client_order_id) {
+            drop((gate, state));
+            if observe {
+                self.gate.observe_entry_refused_ownership();
+            }
+            return Err(refusal_reason(refusal));
+        }
+        if let Some(memory) = state.intents.get_mut(client_order_id) {
+            memory.authorization = Authorization::Pending;
+        }
+        #[cfg(test)]
+        {
+            let hook = self.at_entry_ticket.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(hook) = hook {
+                hook(gate.marks());
+            }
+        }
+        Ok(())
+    }
+
+    /// Run `hook` once inside the next entry ticket, with the gate's marks.
+    #[cfg(all(test, feature = "crash-points"))]
+    pub(crate) fn on_entry_ticket(
+        &self,
+        hook: impl FnOnce(crate::gate::InvalidityMarks) + Send + 'static,
+    ) {
+        *self.at_entry_ticket.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
+    /// `Pending` → `Ready` after the authorization's transaction ended
+    /// cleanly, unless the intent's ending was registered meanwhile.
+    fn make_ready(&self, client_order_id: &str) -> bool {
+        let (_gate, mut state) = self.lock_both();
+        let live: HashSet<u64> = state.operations.keys().copied().collect();
+        let Some(memory) = state.intents.get_mut(client_order_id) else {
+            return false;
+        };
+        let ready = memory.authorization == Authorization::Pending
+            && memory.outcome.is_none()
+            && !memory.closing
+            && live.contains(&memory.operation);
+        if ready {
+            memory.authorization = Authorization::Ready;
+        }
+        ready
+    }
+
+    /// An authorization that ended before the transport took it (8l-7b):
+    /// `Armed`, `Pending` or `Ready` becomes proven unsent. Under the gate,
+    /// then memory; never call it holding either.
+    fn abandon_authorization(&self, client_order_id: &str) {
+        let occurrence = {
+            let (mut gate, mut state) = self.lock_both();
+            let in_progress = state.intents.get_mut(client_order_id).is_some_and(|memory| {
+                let in_progress = memory.authorization.in_progress();
+                if in_progress {
+                    memory.authorization = Authorization::None;
+                    memory.grant = None;
+                }
+                in_progress
+            });
+            if !in_progress {
+                return;
+            }
+            Self::mark_proven_unsent(&mut gate, &mut state, client_order_id)
+        };
+        if let Some(occurrence) = occurrence {
+            occurrence.log();
+        }
+    }
+
+    /// Mark an intent proven unsent (8l-7b), in the caller's critical section
+    /// (the gate, then memory): its failed outcome is `not_sent`, and it joins
+    /// the set a snapshot excludes. A full set takes no new member and the
+    /// journal fences: the intent stays unknown to every snapshot, which keeps
+    /// the venue's admissions closed. Idempotent for a member.
+    fn mark_proven_unsent(
+        gate: &mut GateState,
+        state: &mut JournalState,
+        client_order_id: &str,
+    ) -> Option<Occurrence> {
+        let memory = state.intents.get_mut(client_order_id)?;
+        memory.proven_unsent = true;
+        let intent_id = memory.row.intent_id;
+        if state.proven_unsent.contains(&intent_id) {
+            return None;
+        }
+        if state.proven_unsent.len() >= PROVEN_UNSENT_CAPACITY {
+            return Some(gate.occur(IncidentReason::PersistenceFailure));
+        }
+        state.proven_unsent.insert(intent_id);
+        None
+    }
+
+    /// The intents this process knows never reached transport and whose
+    /// `not_sent` is not yet durable (8l-7b): what 8l-8's snapshot excludes
+    /// from its unknown intents.
+    pub fn proven_unsent(&self) -> Vec<Uuid> {
+        self.lock().proven_unsent.iter().copied().collect()
     }
 
     /// Grant the send of `intent`'s one attempt, which `before_send` just
@@ -2488,11 +2955,37 @@ impl OrderJournal {
     }
 
     fn begin_send_checked(&self, client_order_id: &str, granted: bool) -> Result<(), SendRefusal> {
-        let mut gate = self.gate.lock();
-        let mut state = self.lock();
+        let (mut gate, mut state) = self.lock_both();
+        // 8l-7b: a balance entry's ticket was issued inside its authorization;
+        // its send start only takes the authorization that is ready.
+        if granted && self.balance_entry(&state, client_order_id) {
+            return self.take_ready(&mut state, client_order_id);
+        }
         if granted {
             self.take_grant(&mut state, client_order_id)?;
         }
+        match self.ticket(&mut gate, &mut state, client_order_id) {
+            Ok(()) => Ok(()),
+            Err((refusal, observe)) => {
+                drop((gate, state));
+                if observe {
+                    self.gate.observe_entry_refused_ownership();
+                }
+                Err(refusal)
+            },
+        }
+    }
+
+    /// The send start's rules and ticket, in the caller's critical section
+    /// (the gate, then this journal's memory). A refusal is a proven no-send;
+    /// `true` with it asks the caller to report the ownership refusal once
+    /// both are released.
+    fn ticket(
+        &self,
+        gate: &mut GateState,
+        state: &mut JournalState,
+        client_order_id: &str,
+    ) -> Result<(), (SendRefusal, bool)> {
         let entry = state
             .intents
             .get(client_order_id)
@@ -2500,8 +2993,11 @@ impl OrderJournal {
         // From PR P the latch closes admissions until a restart. The admission
         // checks see it first; this is for one already past them.
         if entry && self.latch.load(Ordering::SeqCst) {
-            return Err(SendRefusal::NotSent(
-                "entry refused at its send: the journal latch is set".to_string(),
+            return Err((
+                SendRefusal::NotSent(
+                    "entry refused at its send: the journal latch is set".to_string(),
+                ),
+                false,
             ));
         }
         // From PR F the fence: an entry ticketed before it closed is in
@@ -2512,9 +3008,10 @@ impl OrderJournal {
             } else {
                 gate.phase().as_str()
             };
-            return Err(SendRefusal::NotSent(format!(
-                "entry refused at its send: the daemon is {why}"
-            )));
+            return Err((
+                SendRefusal::NotSent(format!("entry refused at its send: the daemon is {why}")),
+                false,
+            ));
         }
         // PR O: the entry claims the inventory it opens, in this section, with
         // its ticket; while a sweep's close holds the key it is a no-send.
@@ -2526,11 +3023,12 @@ impl OrderJournal {
             if let Some((key, operation)) = claim {
                 if state.claims.get(&key).is_some_and(|claims| claims.sweep.is_some()) {
                     gate.entry_refused_ownership();
-                    drop((gate, state));
-                    self.gate.observe_entry_refused_ownership();
-                    return Err(SendRefusal::NotSent(format!(
-                        "entry refused at its send: a sweep close is in flight on {key}"
-                    )));
+                    return Err((
+                        SendRefusal::NotSent(format!(
+                            "entry refused at its send: a sweep close is in flight on {key}"
+                        )),
+                        true,
+                    ));
                 }
                 if state.operations.contains_key(&operation) {
                     let claims = state.claims.entry(key).or_default();
@@ -2554,6 +3052,54 @@ impl OrderJournal {
                 entry.ticket_issued = true;
             }
         }
+        Ok(())
+    }
+
+    /// A balance-account entry: its send goes through
+    /// [`Self::authorize_entry_send`] (8l-7b).
+    fn balance_entry(&self, state: &JournalState, client_order_id: &str) -> bool {
+        self.balance_account
+            && state
+                .intents
+                .get(client_order_id)
+                .is_some_and(|memory| memory.row.kind == IntentKind::Entry)
+    }
+
+    /// The transport's take of a balance entry's ready authorization (8l-7b):
+    /// this task's live operation, no outcome, not closing, and `Ready`,
+    /// which becomes `Taken`. No second ticket: it was issued at the
+    /// linearization point.
+    fn take_ready(
+        &self,
+        state: &mut JournalState,
+        client_order_id: &str,
+    ) -> Result<(), SendRefusal> {
+        let refused = |why: &str| {
+            Err(SendRefusal::NotSent(format!("entry not authorized at its send: {why}")))
+        };
+        let operation = CURRENT_OPERATION
+            .try_with(|current| {
+                std::ptr::eq(Arc::as_ptr(&current.journal), self).then_some(current.id)
+            })
+            .ok()
+            .flatten();
+        let Some(operation) = operation else {
+            return refused("not in an operation of this journal");
+        };
+        let registered = state.operations.contains_key(&operation);
+        let Some(memory) = state.intents.get_mut(client_order_id) else {
+            return refused("no intent with this id");
+        };
+        if memory.operation != operation || !registered {
+            return refused("the intent belongs to another operation");
+        }
+        if memory.outcome.is_some() || memory.closing {
+            return refused("its ending is registered or being finalized");
+        }
+        if memory.authorization != Authorization::Ready {
+            return refused("no ready authorization");
+        }
+        memory.authorization = Authorization::Taken;
         Ok(())
     }
 
@@ -2653,22 +3199,39 @@ impl OrderJournal {
     /// and register its failed ending, unless it has one. The batch still to
     /// write, or `None` when nothing is (no request left, or it has landed).
     fn register_failed_own(&self, intent: &JournaledIntent) -> Option<JournalBatch> {
-        let ending = {
-            let mut state = self.lock();
+        let (ending, marked) = {
+            let (mut gate, mut state) = self.lock_both();
             let memory = state.intents.get_mut(&intent.client_order_id)?;
             if memory.row.intent_id != intent.intent_id {
                 return None;
             }
             memory.sealed = true;
             self.close_for_failure(memory);
+            // 8l-7b: a balance entry's authorization still in progress never
+            // reached transport; classified here, atomically with closing.
+            let in_progress = memory.outcome.is_none() && memory.authorization.in_progress();
+            if in_progress {
+                memory.authorization = Authorization::None;
+                memory.grant = None;
+            }
+            let marked = if in_progress {
+                Self::mark_proven_unsent(&mut gate, &mut state, &intent.client_order_id)
+            } else {
+                None
+            };
+            let memory = state.intents.get_mut(&intent.client_order_id)?;
             // Settled already (a refused retry's original): only its write,
             // and none once it has landed.
-            match &memory.outcome {
+            let ending = match &memory.outcome {
                 Some(_) if !memory.has_unlanded() => return None,
                 Some(_) => Err(memory.batch()),
                 None => Ok(Self::failed_outcome(memory)),
-            }
+            };
+            (ending, marked)
         };
+        if let Some(occurrence) = marked {
+            occurrence.log();
+        }
         #[cfg(test)]
         self.run_failure_snapshot_hook();
         match ending {
@@ -2716,6 +3279,10 @@ impl OrderJournal {
     /// not pass through the attempt ledger, so it has no ticket either way:
     /// once its attempt exists it may have reached the venue.
     fn failed_outcome(memory: &IntentMemory) -> Option<OutcomeRow> {
+        // 8l-7b: known never to have reached transport, whatever its ticket.
+        if memory.proven_unsent {
+            return Some(OutcomeRow { not_sent: true, ..OutcomeRow::default() });
+        }
         if !memory.ticket_issued && !memory.commit_uncertain {
             if memory.attempts.is_empty() {
                 return None;
@@ -2950,6 +3517,11 @@ impl OrderJournal {
     }
 
     fn landed(state: &mut JournalState, client_order_id: &str, batch: &JournalBatch) {
+        // 8l-7b: a durable `not_sent` retires the intent from the proven-unsent
+        // set, from the acknowledged batch, even when its memory is gone.
+        if batch.outcome.as_ref().is_some_and(|outcome| outcome.not_sent) {
+            state.proven_unsent.remove(&batch.intent.intent_id);
+        }
         let Some(memory) = state.intents.get_mut(client_order_id) else {
             return;
         };
@@ -3380,6 +3952,22 @@ impl Drop for Operation {
             .map(|(id, _)| id.clone())
             .collect();
         for client_order_id in abandoned {
+            // 8l-7b: an authorization still in progress never reached
+            // transport, classified before the failed outcome reads it.
+            let in_progress = state.intents.get_mut(&client_order_id).is_some_and(|memory| {
+                let in_progress = memory.authorization.in_progress();
+                if in_progress {
+                    memory.authorization = Authorization::None;
+                }
+                in_progress
+            });
+            if in_progress {
+                if let Some(occurrence) =
+                    OrderJournal::mark_proven_unsent(&mut gate, &mut state, &client_order_id)
+                {
+                    occurrences.push(occurrence);
+                }
+            }
             let Some(memory) = state.intents.get_mut(&client_order_id) else {
                 continue;
             };
@@ -3504,6 +4092,9 @@ impl Drop for Permit {
 #[cfg(test)]
 #[path = "balance_journal_tests.rs"]
 mod balance_journal_tests;
+#[cfg(test)]
+#[path = "entry_authorization_tests.rs"]
+mod entry_authorization_tests;
 #[cfg(test)]
 #[path = "one_attempt_tests.rs"]
 mod one_attempt_tests;

@@ -21,6 +21,17 @@ const BOUNDS: &str = "SELECT set_config('lock_timeout', $1, true), set_config('s
 /// given, else unconditional.
 pub(super) const ACCOUNTING_BUMP: &str = "UPDATE accounting_state SET version = version + 1 WHERE tenant_id = $1 AND venue_id = $2 AND ($3::BIGINT IS NULL OR version = $3) RETURNING version";
 
+/// The authorization transaction's server bounds (8l PLAN-r4 §6.8 step 2):
+/// a lost client's row is released by the 1 s idle bound.
+const AUTHORIZATION_BOUNDS: &str = "SELECT set_config('lock_timeout', '200ms', true), set_config('statement_timeout', '500ms', true), set_config('idle_in_transaction_session_timeout', '1s', true)";
+
+/// The venue's accounting row, held for the authorization (8l-7b).
+const AUTHORIZATION_ROW: &str =
+    "SELECT version FROM accounting_state WHERE (tenant_id, venue_id) = ($1, $2) FOR UPDATE";
+
+/// The authorization's client deadline, from acquire to the end of ROLLBACK.
+const AUTHORIZATION_DEADLINE: Duration = Duration::from_secs(1);
+
 fn known(error: sqlx::Error) -> CommitFailure {
     CommitFailure::Known(error.to_string())
 }
@@ -130,6 +141,78 @@ impl PgJournalBackend {
             .await
             .map(drop)
             .map_err(|error| error.to_string())
+    }
+
+    /// A balance entry's authorization (ADR-0056 step 8l-7b; 8l PLAN-r4
+    /// §6.8): `BEGIN`, the bounds, the certificate's shared key, the venue's
+    /// accounting row `FOR UPDATE`, `decide()` with the row held only if its
+    /// version is `expected`, then `ROLLBACK`; five statements (§7.2's four
+    /// plus 8m's key) under one 1 s deadline on the journal's pool. On any
+    /// error or expiry the connection is retired (dropped raw,
+    /// never returned to the pool) before this returns, so no open
+    /// transaction or row lock reaches a retry; the server releases the row of
+    /// a lost client by its idle bound.
+    pub(super) async fn authorize_balance_entry(
+        &self,
+        venue_id: &str,
+        expected: i64,
+        decide: &mut (dyn FnMut() -> bool + Send),
+    ) -> Result<(), String> {
+        if !self.balance_account {
+            return Err("not a balance-account journal".to_string());
+        }
+        let work = self.authorization_transaction(venue_id, expected, decide);
+        match tokio::time::timeout(AUTHORIZATION_DEADLINE, work).await {
+            Ok(result) => result,
+            Err(_) => Err("no answer within the authorization's 1 s deadline".to_string()),
+        }
+    }
+
+    /// The authorization's transaction, under its caller's deadline: the
+    /// bounds, the certificate's shared key before the row lock (8m PLAN-r4
+    /// §6.7, as every accounting row lock), the row, `decide`, ROLLBACK.
+    async fn authorization_transaction(
+        &self,
+        venue_id: &str,
+        expected: i64,
+        decide: &mut (dyn FnMut() -> bool + Send),
+    ) -> Result<(), String> {
+        let connection = self.pool.acquire().await.map_err(|e| e.to_string())?;
+        let mut held = LedgerConnection::new(connection);
+        let span = |io_kind: u64| tracing::info_span!(target: "robson_operation", "operation_io", io_kind = io_kind);
+        let mut tx =
+            held.connection().begin().instrument(span(2)).await.map_err(|e| e.to_string())?;
+        sqlx::query(AUTHORIZATION_BOUNDS)
+            .execute(&mut *tx)
+            .instrument(span(1))
+            .await
+            .map_err(|e| e.to_string())?;
+        let _key = participate(&mut tx).await.map_err(|e| e.to_string())?;
+        let version: Option<i64> = sqlx::query_scalar(AUTHORIZATION_ROW)
+            .bind(self.tenant_id)
+            .bind(venue_id)
+            .fetch_optional(&mut *tx)
+            .instrument(span(1))
+            .await
+            .map_err(|e| e.to_string())?;
+        match version {
+            None => return Err("no accounting row".to_string()),
+            Some(version) if version != expected => {
+                return Err(format!(
+                    "the accounting version is {version}, not the expected {expected}"
+                ));
+            },
+            Some(_) => {},
+        }
+        if !decide() {
+            return Err("refused at its ticket".to_string());
+        }
+        tx.rollback()
+            .instrument(span(3))
+            .await
+            .map_err(|e| format!("ending the transaction: {e}"))?;
+        held.finished = true;
+        Ok(())
     }
 
     pub(super) async fn commit_balance(
@@ -265,6 +348,10 @@ impl PgJournalBackend {
         Ok(receipts)
     }
 }
+
+#[cfg(test)]
+#[path = "order_journal_authorization_pg_tests.rs"]
+mod authorization_pg_tests;
 
 #[cfg(test)]
 mod tests {

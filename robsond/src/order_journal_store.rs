@@ -877,6 +877,15 @@ impl JournalBackend for PgJournalBackend {
         self.probe_balance_schema(venue, one_attempt).await
     }
 
+    async fn authorize_entry(
+        &self,
+        venue_id: &str,
+        expected: i64,
+        decide: &mut (dyn FnMut() -> bool + Send),
+    ) -> Result<(), String> {
+        self.authorize_balance_entry(venue_id, expected, decide).await
+    }
+
     async fn attempt_states(
         &self,
         venue_id: &str,

@@ -50,7 +50,7 @@ async fn the_cohort_follows_explicit_handoff_only(pool: PgPool) {
             .unwrap();
         proxy.set_mode(ProxyMode::DropCommitAckOf("balance_leg_admit"));
         assert!(matches!(
-            journal.authorize_send(&lost, WriteClass::Strict).await,
+            journal.authorize_entry_send(&lost).await,
             Err(SendRefusal::UncertainCommit(_))
         ));
         journal.finish_failed(&lost).await;
@@ -65,9 +65,32 @@ async fn the_cohort_follows_explicit_handoff_only(pool: PgPool) {
         .is_some());
     })
     .await;
+}
+
+/// The handoff half (8l-7b): an entry is authorized only with the
+/// pending-evidence owner bound, which only the crash-points test feature can
+/// do until 8j-2 binds it in production.
+#[cfg(feature = "crash-points")]
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn the_cohort_follows_an_authorized_handoff(pool: PgPool) {
+    use chrono::Datelike as _;
+    let tenant = Uuid::now_v7();
+    seed_account(&pool, tenant, SPOT).await;
     // A fresh in-memory gate isolates actual ticket evidence from the lost-ack
     // case.
     let journal = journal_on(&pool, tenant, true, true, SPOT);
+    // 8l-7b: an entry is authorized only with the pending-evidence owner
+    // bound, in its decided month.
+    journal.gate().begin_epoch(
+        robson_exec::gate::EpochView { epoch_seq: 7, unclean_reason: None },
+        None,
+        Vec::new(),
+    );
+    let _owner = journal
+        .gate()
+        .bind_pending_execution(Uuid::from_u128(0xe9))
+        .expect("binds once");
     let ledger = SubmitAttemptLedger::one_attempt(32);
     ledger.attach_journal(journal.clone());
     let op = journal.begin_operation();
@@ -75,7 +98,8 @@ async fn the_cohort_follows_explicit_handoff_only(pool: PgPool) {
         for sent in [false, true] {
             let position = Uuid::now_v7();
             seed_route(&pool, tenant, position).await;
-            let admission = terms(position);
+            let mut admission = terms(position);
+            admission.decided_month = Utc::now().date_naive().with_day(1).unwrap();
             let month = admission.decided_month;
             let id = if sent { "sent" } else { "not-sent" };
             let intent = journal
@@ -88,7 +112,7 @@ async fn the_cohort_follows_explicit_handoff_only(pool: PgPool) {
                     decision(&pool, tenant).await,
                 )
                 .unwrap();
-            let guard = journal.authorize_send(&intent, WriteClass::Strict).await.unwrap();
+            let guard = journal.authorize_entry_send(&intent).await.unwrap();
             assert_eq!(cohort(&pool, position).await, None);
             if sent {
                 ledger

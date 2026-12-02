@@ -127,7 +127,7 @@ async fn a_non_trading_commit_sends_no_statement() {
 async fn a_non_trading_journal_authorizes_no_send() {
     use robson_exec::{
         gate::ReadOnlyReason,
-        order_journal::{IntentSpec, OrderJournal, SendRefusal, WriteClass},
+        order_journal::{EntryDecision, IntentSpec, OrderJournal, SendRefusal, WriteClass},
     };
     let backend = PgJournalBackend::new(&closed_pool(), Uuid::now_v7())
         .with_balance_account(true)
@@ -146,13 +146,23 @@ async fn a_non_trading_journal_authorizes_no_send() {
         let operation = journal.begin_operation();
         let authorized = operation
             .scope(async {
-                let intent = journal.open_intent(IntentSpec {
-                    position_id: Some(Uuid::now_v7()),
+                let position = Uuid::now_v7();
+                let spec = IntentSpec {
+                    position_id: Some(position),
                     kind,
                     client_order_id: format!("ps1-{}", Uuid::now_v7().simple()),
                     cancels_order_id: None,
                     params: serde_json::json!({}),
-                });
+                };
+                // 8l-7b: a balance entry is authorized only through its
+                // linearized authorization, which starts with the strict commit.
+                if kind == IntentKind::Entry {
+                    let decision = EntryDecision { version: 0, generation: 0 };
+                    let intent =
+                        journal.open_balance_entry(spec, admission(position), decision).unwrap();
+                    return journal.authorize_entry_send(&intent).await.map(drop);
+                }
+                let intent = journal.open_intent(spec);
                 journal.authorize_send(&intent, class).await.map(drop)
             })
             .await;

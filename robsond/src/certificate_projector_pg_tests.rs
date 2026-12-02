@@ -5204,8 +5204,9 @@ fn every_production_input_writer_participates() {
     // Both transactional append entry points delegate to the same body;
     // those two delegation sites retain the caller's participation proof.
     // 8p adds the keyed completion context's row lock and the
-    // guarded first reset's append and monthly-state projection.
-    assert_eq!(sites, 74, "the reviewed inventory of input write sites changed");
+    // guarded first reset's append and monthly-state projection. 8l-7b adds
+    // the entry authorization's row lock, after the key.
+    assert_eq!(sites, 75, "the reviewed inventory of input write sites changed");
     // Every SQL file in the four crates that writes an input is one of those
     // sites: reached from production by a literal include.
     let roots = [

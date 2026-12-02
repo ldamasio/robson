@@ -162,7 +162,7 @@ async fn handed_off_needs_a_ticket_and_an_outcome_that_is_not_not_sent() {
             .unwrap();
         backend.push_fault(JournalFault::AckLost);
         assert!(matches!(
-            journal.authorize_send(&lost, WriteClass::Strict).await,
+            journal.authorize_entry_send(&lost).await,
             Err(SendRefusal::UncertainCommit(_))
         ));
         assert!(!journal.lock().intents["lost"].ticket_issued);

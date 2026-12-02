@@ -744,8 +744,13 @@ fn every_mention_of_a_session_bound_is_a_known_one() {
     let mut expected: BTreeMap<String, Vec<String>> = [
         // The three Startup options, the self-check's read and its message.
         ("db_session.rs", [each("name"), each("read"), each("other")].concat()),
-        // The existing transaction-local bounds.
-        ("order_journal_balance.rs", each("set_config local")),
+        // The existing transaction-local bounds, and 8l-7b's authorization
+        // transaction's own (lock 200 ms, statement 500 ms, idle 1 s).
+        ("order_journal_balance.rs", {
+            let mut both = [each("set_config local"), each("set_config local")].concat();
+            both.sort();
+            both
+        }),
         ("order_journal_readiness.rs", each("set_config local")),
         ("venue_ledger_store.rs", each("set_config local")),
         // ADR-0056 step 8l-4: the ledger's bounds, first in the balance
