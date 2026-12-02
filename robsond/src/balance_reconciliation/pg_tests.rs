@@ -1195,29 +1195,15 @@ async fn replica(pool: &PgPool, sql: &str) -> Result<()> {
     Ok(())
 }
 
-fn holding(btc: Decimal) -> robson_connectors::binance::spot::SpotAccount {
-    robson_connectors::binance::spot::SpotAccount {
-        uid: 4242,
-        can_trade: true,
-        account_type: "SPOT".into(),
-        permissions: vec!["SPOT".into()],
-        balances: vec![robson_connectors::binance::spot::SpotAccountBalance {
-            asset: "BTC".into(),
-            free: btc,
-            locked: Decimal::ZERO,
-        }],
-    }
-}
-
 /// The ACCOUNT-only classification of the scope's pre read at `btc` held.
 async fn judged(pool: &PgPool, scope: DetectorScope<'_>, btc: Decimal) -> Result<Classification> {
     let pre = read_pre(&pool.connect_options(), scope, deadline())
         .await
         .map_err(|refusal| anyhow::anyhow!("{refusal:?}"))?;
-    Ok(classify_account(
+    Ok(super::tests::classify_btc_held(
         &ScanScope { detector: scope, quote_asset: "USDT" },
         &pre,
-        &holding(btc),
+        btc,
     ))
 }
 

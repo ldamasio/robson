@@ -1252,6 +1252,17 @@ fn a_receipt_of_another_epoch_never_qualifies() {
     assert_eq!(read(&reversed), Err(UnqualifiedReason::Clock));
 }
 
+/// The ACCOUNT-only classification of `pre` with `btc` BTC held free, for
+/// the PG proofs: they name no spot type of their own (the connectors'
+/// inertness fence admits this file's lines only).
+pub(super) fn classify_btc_held(
+    scope: &ScanScope<'_>,
+    pre: &PreSnapshot,
+    btc: Decimal,
+) -> Classification {
+    classify_account(scope, pre, &account(&[("BTC", btc, Decimal::ZERO)]))
+}
+
 fn account_only(built: &Built, balances: &[(&str, Decimal, Decimal)]) -> Classification {
     let venue = venue();
     classify_account(&scan_scope(&venue), &built.pre, &account(balances))
