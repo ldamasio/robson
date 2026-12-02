@@ -19,6 +19,11 @@
 //! Shutdown → CancellationToken.cancel() → all detectors exit
 //! ```
 
+// The producers' consumers are 8o's composition (BasisInput) and 8l-7b's
+// journal (EntryDecision); until they land only tests call them.
+#[cfg(feature = "postgres")]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod admission_snapshot;
 #[cfg(feature = "postgres")]
 pub(crate) mod balance_budget;
 #[cfg(test)]
@@ -274,15 +279,18 @@ pub struct PositionManager<E: ExchangePort + 'static, S: Store + 'static> {
     /// Test seam (8l-8c1): a delay, then an action, between the snapshot's
     /// symbol lookup and its statements.
     #[cfg(all(test, feature = "postgres"))]
-    snapshot_symbols_seam:
-        std::sync::Mutex<Option<(std::time::Duration, Box<dyn FnOnce() + Send>)>>,
+    snapshot_symbols_seam: std::sync::Mutex<Option<capital_owner::SymbolsSeam>>,
 }
 
 /// The balance snapshot an admission's risk context came from (ADR-0056 step
 /// 8l-8b1): its month binds the MonthlyHalt confirmation and, in 8l-8c, the
 /// producers. Never present on a position account.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BalanceAdmission {
+    /// The producers' value (8l-8c2): present when the snapshot is valid and
+    /// of a bound account.
+    #[cfg(feature = "postgres")]
+    pub(crate) producer: Option<admission_snapshot::AdmissionSnapshot>,
     pub(crate) month: chrono::NaiveDate,
     pub(crate) version: i64,
     pub(crate) generation: u64,

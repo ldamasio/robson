@@ -54,6 +54,16 @@ fn router(
     exchange: Arc<StubExchange>,
     pool: Option<PgPool>,
 ) -> (Router, Arc<State>) {
+    router_on(manager, exchange, pool, Uuid::now_v7())
+}
+
+/// `router` for the projection rows of `tenant`.
+fn router_on(
+    manager: Manager,
+    exchange: Arc<StubExchange>,
+    pool: Option<PgPool>,
+    tenant: Uuid,
+) -> (Router, Arc<State>) {
     exchange.set_futures_balance(FUTURES_BALANCE);
     let (circuit_breaker, order_journal) = (manager.circuit_breaker(), manager.order_journal());
     let state = Arc::new(ApiState {
@@ -63,7 +73,7 @@ fn router(
         circuit_breaker,
         wallet_balance_cache: Mutex::new(None),
         pg_pool: pool.map(Arc::new),
-        tenant_id: Some(Uuid::now_v7()),
+        tenant_id: Some(tenant),
         google_auth: None,
         legacy_api_token: None,
         funding: FundingConfig::default(),
@@ -460,6 +470,117 @@ async fn the_capital_refresh_reads_the_snapshot(pool: PgPool) -> Result<()> {
     Ok(())
 }
 
+/// ADR-0056 step 8l-8c2 over HTTP: a balance account's month before its
+/// certified activation says `uncertified: true` with no capacity; its
+/// current month carries no such key.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn the_month_view_marks_an_uncertified_month(pool: PgPool) -> Result<()> {
+    let rig = Rig::new(pool).await?;
+    let (manager, exchange) = balance_manager(&rig, in_december(), Some(rig.pool.clone())).await?;
+    let (app, _) = router(manager, exchange, Some(rig.pool.clone()));
+    let month = |month: &'static str| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/positions?month={month}"))
+                        .body(Body::empty())?,
+                )
+                .await?;
+            ensure!(response.status() == StatusCode::OK, "{}", response.status());
+            let body = response.into_body().collect().await?.to_bytes();
+            Ok::<_, anyhow::Error>(serde_json::from_slice::<serde_json::Value>(&body)?)
+        }
+    };
+    let november = month("2026-11").await?;
+    ensure!(
+        november["uncertified"] == true && november["capacity_invalid"] == true,
+        "{november}"
+    );
+    let december = month("2026-12").await?;
+    ensure!(
+        december.get("uncertified").is_none() && december["capacity_invalid"] == false,
+        "{december}"
+    );
+    Ok(())
+}
+
+/// A projection row of `tenant`, armed, created at `created`.
+async fn projected(pool: &PgPool, tenant: Uuid, created: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO positions_current (position_id, tenant_id, account_id, symbol, side, state, \
+         current_quantity, last_event_id, last_seq, created_at, updated_at) \
+         VALUES ($1, $2, $3, 'ETHUSDT', 'long', 'armed', 1, $4, 1, $5::timestamptz, $5::timestamptz)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(tenant)
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .bind(created)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// ADR-0056 step 8l-8c2, the whole month-view request (DESIGN-r6 §7,
+/// guardrails §1.1): every presented position occupies a cell and the empty
+/// cells are the snapshot's new slots; the statements are the same at 2 and
+/// at 64 positions whose audits are not cached (the certified lookup, the
+/// snapshot's ten, the projection, one batched audit read), and an
+/// uncertified month reads no snapshot.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn the_month_view_request_is_bounded(pool: PgPool) -> Result<()> {
+    let rig = Rig::new(pool.clone()).await?;
+    let (proxy, proxied) = crate::balance_snapshot::pg_tests::through_proxy(&pool).await?;
+    let (manager, exchange) = balance_manager(&rig, in_december(), Some(proxied.clone())).await?;
+    let (app, _) = router_on(manager, exchange, Some(proxied), rig.tenant);
+    let request = |month: &'static str| {
+        let (app, proxy) = (app.clone(), &proxy);
+        async move {
+            proxy.enable_exact_query_trace(256);
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/positions?month={month}"))
+                        .body(Body::empty())?,
+                )
+                .await?;
+            let statements = proxy.query_trace().len();
+            proxy.disable_query_trace();
+            ensure!(response.status() == StatusCode::OK, "{}", response.status());
+            let body = response.into_body().collect().await?.to_bytes();
+            Ok::<_, anyhow::Error>((
+                serde_json::from_slice::<serde_json::Value>(&body)?,
+                statements,
+            ))
+        }
+    };
+    projected(&pool, rig.tenant, "2026-12-10T00:00:00Z").await?;
+    projected(&pool, rig.tenant, "2026-11-20T00:00:00Z").await?;
+    let slots = TradingPolicy::default().slots_available(dec!(1805), Decimal::ZERO, Decimal::ZERO);
+    let (view, statements) = request("2026-12").await?;
+    ensure!(
+        view["occupied_slots"] == 2 && view["slot_cells_total"] == 2 + slots as u64,
+        "{view}"
+    );
+    ensure!(view["capacity_invalid"] == false && statements == 13, "{statements} {view}");
+    for _ in 0..62 {
+        projected(&pool, rig.tenant, "2026-12-11T00:00:00Z").await?;
+    }
+    let (view, statements) = request("2026-12").await?;
+    ensure!(view["occupied_slots"] == 64 && statements == 13, "{statements}");
+    let (view, statements) = request("2026-11").await?;
+    ensure!(view["uncertified"] == true && view["slot_cells_total"] == 1, "{view}");
+    ensure!(
+        statements == 3,
+        "the certified lookup, the projection, the audits: {statements}"
+    );
+    Ok(())
+}
+
 /// A position-account daemon's `/status` keeps today's response: the same
 /// keys in the same order, no `balance_account`, its futures balance read.
 #[tokio::test]
@@ -487,6 +608,38 @@ async fn a_position_account_status_is_unchanged() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(std::str::from_utf8(&body).unwrap(), POSITION_ACCOUNT_STATUS);
+}
+
+/// A position account's month view carries no `uncertified` key (8l-8c2).
+#[tokio::test]
+async fn a_position_account_month_view_has_no_uncertified_key() {
+    let exchange = Arc::new(StubExchange::new(dec!(95000)));
+    let store = Arc::new(MemoryStore::new());
+    let executor = Arc::new(Executor::new(
+        Arc::clone(&exchange),
+        Arc::new(IntentJournal::new()),
+        store.clone(),
+    ));
+    let manager = PositionManager::new(
+        Engine::new(RiskConfig::new(dec!(10000)).unwrap()),
+        executor,
+        store,
+        Arc::new(EventBus::new(8)),
+        Arc::new(TracingQueryRecorder),
+        TradingPolicy::default(),
+    );
+    let (app, _) = router(manager, exchange, None);
+    let response = app
+        .oneshot(Request::builder().uri("/positions?month=2026-12").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        json.get("uncertified").is_none() && json.get("capacity_invalid").is_some(),
+        "{json}"
+    );
 }
 
 /// The position account's summaries keep their technical-stop audit, read
@@ -566,7 +719,7 @@ fn the_balance_status_reads_no_futures_or_legacy_source() {
     let handler = include_str!("balance_status.rs");
     let handler = &handler[..handler.find("#[cfg(test)]").unwrap()];
     let budget = include_str!("../position_manager/balance_budget.rs");
-    let start = budget.find("async fn balance_status_figures").unwrap();
+    let start = budget.find("async fn balance_status_figures_at").unwrap();
     let figures = &budget[start..start + budget[start..].find("\n    }\n").unwrap()];
     for code in [handler, figures] {
         for forbidden in [

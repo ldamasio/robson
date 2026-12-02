@@ -18,6 +18,11 @@ use tracing::{info, warn};
 use super::PositionManager;
 use crate::balance_snapshot::BalanceSnapshot;
 
+/// Test seam: a delay, then an action, between a snapshot's symbol lookup and
+/// its statements.
+#[cfg(test)]
+pub(crate) type SymbolsSeam = (std::time::Duration, Box<dyn FnOnce() + Send>);
+
 /// What one balance snapshot says about the engine's capital.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CapitalObservation {

@@ -751,7 +751,10 @@ async fn released_risk_is_not_a_correction_closure(pool: PgPool) -> Result<()> {
     let (context, admission) =
         manager.build_admission_context().await.map_err(|e| anyhow!("{e}"))?;
     ensure!(context.latent_risk_sum() == dec!(80), "{context:?}");
-    ensure!(admission.is_some_and(|a| a.halt_exhausted && a.corrected), "{admission:?}");
+    ensure!(
+        admission.as_ref().is_some_and(|a| a.halt_exhausted && a.corrected),
+        "{admission:?}"
+    );
     release(&rig, big).await?;
     match manager.latch_monthly_drawdown(admission, "both exhausted".into()).await {
         LatchOutcome::NotConfirmed { check, .. } if check == "halt_not_confirmed" => {},

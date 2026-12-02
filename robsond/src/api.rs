@@ -66,6 +66,8 @@ use crate::{
 };
 
 #[cfg(feature = "postgres")]
+mod balance_month;
+#[cfg(feature = "postgres")]
 mod balance_status;
 #[cfg(feature = "postgres")]
 mod cash_reanchor;
@@ -293,6 +295,11 @@ pub struct MonthlyPositionsResponse {
     /// stream is suspended (ADR-0056 step 7), whatever a release did.
     #[serde(default)]
     pub capacity_invalid: bool,
+    /// A balance account's month before its certified activation, or with
+    /// none (ADR-0056 step 8l-8c2): no capacity is metered there. Absent
+    /// when false, so a position account's response is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncertified: bool,
 }
 
 /// Durable audit events for one UTC calendar day, newest first.
@@ -2611,6 +2618,16 @@ where
 {
     let requested = parse_month_query(query.month.as_deref())?;
     let manager = state.position_manager.read().await;
+    // ADR-0056 step 8l-8c2: a balance account's month view; its capacity is
+    // its snapshot's (the current month only), its audits one batched read;
+    // no legacy loss or monthly row is read.
+    #[cfg(feature = "postgres")]
+    if let Some(accounting) = manager.balance_accounting() {
+        return balance_month::month_view(&state, &manager, &accounting, requested)
+            .await
+            .map(Json)
+            .map_err(to_error_response);
+    }
     let positions = load_positions_for_month(&manager, requested, &state)
         .await
         .map_err(|e| to_error_response(e))?;
@@ -2643,6 +2660,7 @@ where
         occupied_slots,
         slot_cells_total,
         capacity_invalid,
+        uncertified: false,
     }))
 }
 

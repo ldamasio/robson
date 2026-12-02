@@ -37,6 +37,10 @@ const TECH_STOP_AUDITS: &str =
      WHERE tenant_id = $1 AND event_type = 'technical_stop_analyzed' AND stream_key = ANY($2) \
      ORDER BY stream_key, occurred_at DESC, seq DESC";
 
+/// The venue's certified activation month (8l-8c2's month view).
+const CERTIFIED_MONTH: &str = "SELECT month FROM public.activation_bases \
+     WHERE (tenant_id, venue_id, state) = ($1, $2, 'certified')";
+
 /// Why a balance MonthlyHalt did not latch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HaltNotConfirmed {
@@ -466,6 +470,7 @@ impl<E: robson_exec::ExchangePort + 'static, S: robson_store::Store + 'static>
         Ok((
             context,
             Some(BalanceAdmission {
+                producer: super::admission_snapshot::AdmissionSnapshot::of(&snapshot),
                 month: snapshot.month,
                 version: snapshot.version,
                 generation: snapshot.generation,
@@ -484,8 +489,19 @@ impl<E: robson_exec::ExchangePort + 'static, S: robson_store::Store + 'static>
         &self,
         accounting: &BalanceAccounting,
     ) -> BalanceStatusFigures {
-        let snapshot = match self.read_balance_snapshot(accounting, self.balance_now(), None).await
-        {
+        self.balance_status_figures_at(accounting, self.balance_now()).await
+    }
+
+    /// `balance_status_figures` for the month of `now`: a snapshot read for
+    /// that month, so a clock already in the next month makes it invalid
+    /// (`MonthChanged`) instead of answering for another month (8l-8c2's
+    /// month view checks its month first, then reads at that instant).
+    pub(crate) async fn balance_status_figures_at(
+        &self,
+        accounting: &BalanceAccounting,
+        now: DateTime<Utc>,
+    ) -> BalanceStatusFigures {
+        let snapshot = match self.read_balance_snapshot(accounting, now, None).await {
             Ok(snapshot) => snapshot,
             Err(failure) => {
                 return BalanceStatusFigures::invalid(vec![format!("unanswered: {failure}")])
@@ -552,6 +568,31 @@ impl<E: robson_exec::ExchangePort + 'static, S: robson_store::Store + 'static>
             correction_closed: snapshot.correction_closed,
             expected_now: snapshot.expected_now,
         }
+    }
+
+    /// The venue's certified activation month, `None` when it has none
+    /// (8l-8c2, DESIGN-r6 §4.5): one statement under the snapshot's client
+    /// deadline, on a connection retired unless it answered.
+    pub(crate) async fn certified_activation_month(
+        &self,
+        accounting: &BalanceAccounting,
+    ) -> Result<Option<NaiveDate>, String> {
+        let pool = self.event_log_pool.as_ref().ok_or("no ledger pool")?;
+        let lookup = async {
+            let mut held = crate::ledger_connection::LedgerConnection::new(pool.acquire().await?);
+            let month: Option<NaiveDate> = sqlx::query_scalar(CERTIFIED_MONTH)
+                .bind(accounting.tenant_id)
+                .bind(accounting.venue.as_str())
+                .fetch_optional(held.connection())
+                .instrument(crate::boundary::io(1))
+                .await?;
+            held.finished = true;
+            Ok::<_, sqlx::Error>(month)
+        };
+        tokio::time::timeout(crate::balance_snapshot::CLIENT_DEADLINE, lookup)
+            .await
+            .map_err(|_| "the certified activation passed the client deadline".to_string())?
+            .map_err(|e| format!("the certified activation: {e}"))
     }
 
     /// The technical-stop audits of `positions` for `/status` on a balance
@@ -845,6 +886,7 @@ mod tests {
                 scope: "operated".into(),
                 uid: None,
             },
+            operated: Vec::new(),
         }
     }
 
@@ -879,6 +921,7 @@ mod tests {
     #[test]
     fn an_unconfirmed_drawdown_is_classified_by_its_decision() {
         let admission = |halt_exhausted, corrected| BalanceAdmission {
+            producer: None,
             month: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
             version: 1,
             generation: 0,

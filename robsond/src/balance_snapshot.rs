@@ -116,6 +116,9 @@ pub(crate) struct BalanceSnapshot {
     pub(crate) legs: Vec<LegValue>,
     pub(crate) expected_now: Option<Decimal>,
     pub(crate) source: SourceIdentity,
+    /// The symbols the read valued and settled (its commission-asset
+    /// inputs), for 8l-8c2's producers.
+    pub(crate) operated: Vec<String>,
 }
 
 impl BalanceSnapshot {
@@ -461,6 +464,7 @@ fn conclude(
             scope: accounting.account_scope.clone(),
             uid: extra.account_uid,
         },
+        operated: inputs.assets.iter().map(|assets| assets.symbol.to_string()).collect(),
     }
 }
 

@@ -1244,6 +1244,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
             reset_view
         ])
     );
+    // 8l-8c2: the balance month view reads the certified activation's month.
     assert_eq!(
         naming("activation_bases"),
         names(&[
@@ -1252,7 +1253,8 @@ fn package5a_owners_stay_dormant_or_bounded() {
             validity,
             tx2_rs,
             completion,
-            completion_writes
+            completion_writes,
+            "position_manager/balance_budget.rs"
         ])
     );
     assert_eq!(
