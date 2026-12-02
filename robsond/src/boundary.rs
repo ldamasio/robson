@@ -267,7 +267,7 @@ pub(crate) async fn zero_reset(
     let applied = job(Job::BoundaryApply, bounded(apply)).await;
     if let Err(error) = applied {
         let message = format!("applying the month's reset {event_id}: {error}");
-        if let Some(suspension) = streams.suspend(&key, failed_seq, &message) {
+        if let Some(suspension) = streams.suspend(journal.gate(), &key, failed_seq, &message) {
             // The journal's retry loop writes it, uncounted: what the
             // enclosing operation caused is not all observed.
             io(7).in_scope(|| {});

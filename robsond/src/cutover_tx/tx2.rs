@@ -980,7 +980,10 @@ async fn apply(
         Err(refusal) => refusal,
     };
     let message = format!("applying the cutover recalibration {event_id}: {error}");
-    if let Some(suspension) = ctx.streams.suspend(&rebuilt.stream_key, failed_seq, &message) {
+    if let Some(suspension) =
+        ctx.streams
+            .suspend(ctx.journal.gate(), &rebuilt.stream_key, failed_seq, &message)
+    {
         // The journal's retry loop writes it, uncounted, as the boundary's.
         io(7).in_scope(|| {});
         ctx.journal.record_suspension(suspension);

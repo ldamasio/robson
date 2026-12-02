@@ -601,7 +601,8 @@ pub(crate) async fn apply(
                 }
                 return Err(message.into());
             }
-            if let Some(suspension) = streams.suspend(stream, failed_seq, &message) {
+            if let Some(suspension) = streams.suspend(journal.gate(), stream, failed_seq, &message)
+            {
                 // The journal's retry loop writes it, uncounted, as 8p-2's.
                 io(7).in_scope(|| {});
                 journal.record_suspension(suspension);

@@ -1440,8 +1440,9 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
                 Ok(())
             },
             Err((failed_seq, message)) => {
+                let journal = self.executor.order_journal();
                 if let Some(suspension) =
-                    self.event_streams.suspend(&stream_key, failed_seq, &message)
+                    self.event_streams.suspend(journal.gate(), &stream_key, failed_seq, &message)
                 {
                     error!(
                         %stream_key,
@@ -1450,7 +1451,7 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
                         "Event stream suspended: it takes no more appends in this process, and \
                          admissions are closed until a restart (ADR-0056 step 7)"
                     );
-                    self.executor.order_journal().record_suspension(suspension);
+                    journal.record_suspension(suspension);
                 }
                 Err(DaemonError::EventLog(message))
             },

@@ -31,7 +31,10 @@ use std::{
 
 use chrono::{NaiveDate, Utc};
 use robson_domain::PositionId;
-use robson_exec::order_journal::StreamSuspensionRow;
+use robson_exec::{
+    gate::{GateLeaf, InvalidityMarks, OperationGate},
+    order_journal::StreamSuspensionRow,
+};
 use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
@@ -100,6 +103,31 @@ pub(crate) struct EventStreams {
     locks: Mutex<HashMap<String, StreamLock>>,
     suspended: Mutex<HashMap<String, Suspended>>,
     epoch: OnceLock<Uuid>,
+    /// Test seam (8l-8a1): runs inside a suspension's registration, after
+    /// the insert and before the generation moves, with the gate held.
+    #[cfg(test)]
+    registration_seam: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+/// The suspensions table, held: a leaf under the gate's mutex (8l-8a1), so
+/// in debug builds holding it forbids taking the gate.
+struct SuspendedTable<'a> {
+    table: MutexGuard<'a, HashMap<String, Suspended>>,
+    _leaf: GateLeaf,
+}
+
+impl std::ops::Deref for SuspendedTable<'_> {
+    type Target = HashMap<String, Suspended>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.table
+    }
+}
+
+impl std::ops::DerefMut for SuspendedTable<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.table
+    }
 }
 
 /// A stream's lock, held until this drops. Dropped while still waiting, it
@@ -128,8 +156,12 @@ impl EventStreams {
         self.locks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn suspended_table(&self) -> MutexGuard<'_, HashMap<String, Suspended>> {
-        self.suspended.lock().unwrap_or_else(|e| e.into_inner())
+    fn suspended_table(&self) -> SuspendedTable<'_> {
+        let leaf = GateLeaf::hold();
+        SuspendedTable {
+            table: self.suspended.lock().unwrap_or_else(|e| e.into_inner()),
+            _leaf: leaf,
+        }
     }
 
     /// Wait for `stream_key`'s lock.
@@ -185,27 +217,38 @@ impl EventStreams {
 
     /// Suspend `stream_key`, under its lock. The row to record durably, or
     /// `None` when it already was suspended or is no managed stream.
+    ///
+    /// The insert runs in `gate`'s critical section, which moves the
+    /// invalidity generation in that same section (ADR-0056 step 8l-8a1,
+    /// v16 §3.7.3: P marks a stream suspended in memory while holding the
+    /// gate's mutex). A reader holding the mutex sees both or neither.
     pub(crate) fn suspend(
         &self,
+        gate: &OperationGate,
         stream_key: &str,
         failed_seq: Option<i64>,
         error: &str,
     ) -> Option<StreamSuspensionRow> {
         let stream = ManagedStream::parse(stream_key)?;
         let suspension_id = Uuid::now_v7();
-        {
-            let mut suspended = self.suspended_table();
-            if suspended.contains_key(stream_key) {
-                return None;
+        let registered = gate.register_in(|| {
+            {
+                let mut suspended = self.suspended_table();
+                if suspended.contains_key(stream_key) {
+                    return false;
+                }
+                suspended.insert(stream_key.to_string(), Suspended {
+                    suspension_id,
+                    stream,
+                    repaired_through_seq: None,
+                });
+                Self::publish(&suspended);
             }
-            suspended.insert(stream_key.to_string(), Suspended {
-                suspension_id,
-                stream,
-                repaired_through_seq: None,
-            });
-            Self::publish(&suspended);
-        }
-        Some(StreamSuspensionRow {
+            #[cfg(test)]
+            self.run_registration_seam();
+            true
+        });
+        registered.then(|| StreamSuspensionRow {
             suspension_id,
             stream_key: stream_key.to_string(),
             stream_kind: stream.kind(),
@@ -215,6 +258,27 @@ impl EventStreams {
             epoch_id: self.epoch.get().copied(),
             suspended_at: Utc::now(),
         })
+    }
+
+    /// Whether any stream is suspended, read in `gate`'s critical section
+    /// with its marks (8l-8a2's snapshot capture and re-check): ordered
+    /// against every [`suspend`](Self::suspend).
+    #[cfg_attr(not(test), allow(dead_code, reason = "8l-8a2's snapshot reads it"))]
+    pub(crate) fn marks_and_suspended(&self, gate: &OperationGate) -> (InvalidityMarks, bool) {
+        gate.with_marks(|marks| (marks, !self.suspended_table().is_empty()))
+    }
+
+    #[cfg(test)]
+    fn run_registration_seam(&self) {
+        let seam = self.registration_seam.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(seam) = seam {
+            seam();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_registration_seam(&self, seam: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.registration_seam.lock().unwrap_or_else(|e| e.into_inner()) = seam;
     }
 
     /// The suspensions on record, loaded at start.
@@ -537,7 +601,124 @@ async fn repair_under_lock(
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use robson_exec::order_journal::OrderJournal;
+
     use super::*;
+
+    /// D6 (ADR-0056 step 8l-8a1): a suspension moves the generation exactly
+    /// once, in the critical section of its insert; a repeat, an unmanaged
+    /// key, a restore and a clear move nothing.
+    #[test]
+    fn a_suspension_and_its_generation_move_are_one_registration() {
+        let streams = EventStreams::default();
+        let journal = OrderJournal::unpersisted();
+        let gate = journal.gate();
+        let before = gate.invalidity_marks().generation;
+        let key = format!("position:{}", Uuid::now_v7());
+        assert!(streams.suspend(gate, &key, None, "append failed").is_some());
+        let (marks, suspended) = streams.marks_and_suspended(gate);
+        assert_eq!((marks.generation, suspended), (before + 1, true));
+        assert!(streams.suspend(gate, &key, None, "again").is_none());
+        assert!(streams.suspend(gate, "robson:daemon", None, "unmanaged").is_none());
+        streams.clear(&key);
+        streams.restore([(key.clone(), Suspended {
+            suspension_id: Uuid::now_v7(),
+            stream: ManagedStream::parse(&key).unwrap(),
+            repaired_through_seq: None,
+        })]);
+        assert_eq!(streams.marks_and_suspended(gate), (marks, true), "no move but the insert's");
+    }
+
+    /// D6's distinguishing proof (DESIGN-r6 test 4c′): while a registration
+    /// holds between its insert and its generation move, a reader of the
+    /// marks (the snapshot's capture and re-check, the entry authorization's
+    /// ticket check, all under the gate's mutex) cannot complete; once it
+    /// does, it sees the insert and the move together. A registration that
+    /// inserts outside the gate lets the reader through mid-way.
+    #[test]
+    fn no_reader_of_the_marks_completes_inside_a_registration() {
+        let streams = Arc::new(EventStreams::default());
+        let journal = Arc::new(OrderJournal::unpersisted());
+        let before = journal.gate().invalidity_marks().generation;
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Arc::new(Mutex::new(released));
+        streams.set_registration_seam(Some(Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            released.lock().unwrap().recv().unwrap();
+        })));
+        let key = format!("position:{}", Uuid::now_v7());
+        let registrar = {
+            let (streams, journal, key) = (Arc::clone(&streams), Arc::clone(&journal), key.clone());
+            thread::spawn(move || streams.suspend(journal.gate(), &key, None, "append failed"))
+        };
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the registration reached its seam");
+
+        let (seen_tx, seen) = mpsc::channel();
+        let reader = {
+            let (streams, journal) = (Arc::clone(&streams), Arc::clone(&journal));
+            thread::spawn(move || {
+                seen_tx.send(streams.marks_and_suspended(journal.gate())).unwrap()
+            })
+        };
+        let (ticket_tx, ticket) = mpsc::channel();
+        let authorizer = {
+            let journal = Arc::clone(&journal);
+            thread::spawn(move || ticket_tx.send(journal.gate().invalidity_marks()).unwrap())
+        };
+        assert!(
+            seen.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a snapshot's capture completed inside a registration"
+        );
+        assert!(
+            ticket.recv_timeout(Duration::from_millis(300)).is_err(),
+            "an authorization's marks read completed inside a registration"
+        );
+
+        release.send(()).unwrap();
+        assert!(registrar.join().unwrap().is_some());
+        let (marks, suspended) = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!((marks.generation, suspended), (before + 1, true), "both, after it");
+        assert_eq!(ticket.recv_timeout(Duration::from_secs(5)).unwrap().generation, before + 1);
+        reader.join().unwrap();
+        authorizer.join().unwrap();
+    }
+
+    /// Source fence (D6): the one insert into the suspensions table runs
+    /// inside `suspend`'s `register_in` closure; `restore` (start) is the
+    /// only other writer that adds.
+    #[test]
+    fn the_only_suspension_insert_is_inside_the_gate_registration() {
+        let source = include_str!("event_streams.rs");
+        let body = &source[..source.find("#[cfg(test)]\nmod tests").expect("the test module")];
+        assert_eq!(body.matches("suspended.insert(").count(), 1);
+        assert_eq!(body.matches("gate.register_in(").count(), 1);
+        assert_eq!(body.matches("suspended.extend(").count(), 1, "restore");
+        let register = body.find("gate.register_in(").unwrap();
+        let insert = body.find("suspended.insert(").unwrap();
+        let closure_end =
+            register + body[register..].find("\n        });").expect("the closure's end");
+        assert!(
+            register < insert && insert < closure_end,
+            "the insert is inside the registration"
+        );
+    }
+
+    /// The gate is never taken under the suspensions table: the debug
+    /// assertion turns an inversion into a panic.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "lock order: the gate's mutex taken while holding a leaf under it")]
+    fn the_gate_is_never_taken_under_the_suspensions_table() {
+        let streams = EventStreams::default();
+        let journal = OrderJournal::unpersisted();
+        let _table = streams.suspended_table();
+        let _ = journal.gate().invalidity_marks();
+    }
 
     #[test]
     fn a_managed_stream_key_names_its_position_or_its_month() {
@@ -563,18 +744,26 @@ mod tests {
     #[test]
     fn a_stream_is_suspended_once_and_its_row_says_what_it_is() {
         let streams = EventStreams::default();
+        let journal = OrderJournal::unpersisted();
+        let gate = journal.gate();
         let epoch = Uuid::now_v7();
         streams.set_epoch(epoch);
-        let row = streams.suspend("system:month_boundary:2026-11", None, "apply failed").unwrap();
+        let row = streams
+            .suspend(gate, "system:month_boundary:2026-11", None, "apply failed")
+            .unwrap();
         assert_eq!(row.stream_kind, "system");
         assert_eq!(row.month, NaiveDate::from_ymd_opt(2026, 11, 1));
         assert_eq!(row.epoch_id, Some(epoch));
-        assert!(streams.suspend("system:month_boundary:2026-11", Some(3), "again").is_none());
+        assert!(streams
+            .suspend(gate, "system:month_boundary:2026-11", Some(3), "again")
+            .is_none());
         assert!(streams.month_suspended(2026, 11));
         assert!(!streams.month_suspended(2026, 12));
 
         let id = Uuid::now_v7();
-        let row = streams.suspend(&format!("position:{id}"), Some(7), "append failed").unwrap();
+        let row = streams
+            .suspend(gate, &format!("position:{id}"), Some(7), "append failed")
+            .unwrap();
         assert_eq!((row.stream_kind, row.failed_seq, row.month), ("position", Some(7), None));
         assert!(streams.position_suspended(id));
         assert!(!streams.position_suspended(Uuid::now_v7()));
