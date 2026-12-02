@@ -94,7 +94,9 @@ async fn a_balance_journal_carries_its_rows_on_every_batch() {
             let id = format!("intent-{index}");
             let terms = admission();
             let intent = if kind == IntentKind::Entry {
-                journal.open_balance_entry(entry_spec(&id, &terms), terms.clone()).unwrap()
+                journal
+                    .open_balance_entry(entry_spec(&id, &terms), terms.clone(), decided())
+                    .unwrap()
             } else {
                 journal.open_intent(spec(&id, kind))
             };
@@ -128,7 +130,7 @@ proptest! {
         let (_, journal) = journal(balance);
         let terms = admission();
         let intent = if balance && admit {
-            journal.open_balance_entry(entry_spec("formula", &terms), terms).unwrap()
+            journal.open_balance_entry(entry_spec("formula", &terms), terms, decided()).unwrap()
         } else { journal.open_intent(spec("formula", IntentKind::Exit)) };
         let mut batch = journal.lock().intents[&intent.client_order_id].batch();
         batch.attempts = (0..attempts).map(|_| AttemptRow { attempt_id: Uuid::now_v7(), created_at: Utc::now(), rejected_at: None }).collect();
@@ -155,7 +157,9 @@ async fn handed_off_needs_a_ticket_and_an_outcome_that_is_not_not_sent() {
     ledger.attach_journal(journal.clone());
     op.scope(async {
         let terms = admission();
-        let lost = journal.open_balance_entry(entry_spec("lost", &terms), terms).unwrap();
+        let lost = journal
+            .open_balance_entry(entry_spec("lost", &terms), terms, decided())
+            .unwrap();
         backend.push_fault(JournalFault::AckLost);
         assert!(matches!(
             journal.authorize_send(&lost, WriteClass::Strict).await,
@@ -204,7 +208,9 @@ async fn handed_off_needs_a_ticket_and_an_outcome_that_is_not_not_sent() {
 async fn an_admission_rides_only_its_entry() {
     let (_, off) = journal(false);
     let terms = admission();
-    assert!(off.open_balance_entry(entry_spec("off", &terms), terms.clone()).is_err());
+    assert!(off
+        .open_balance_entry(entry_spec("off", &terms), terms.clone(), decided())
+        .is_err());
     assert!(off.lock().intents.is_empty());
     let (backend, journal) = journal(true);
     let op = journal.begin_operation();
@@ -217,19 +223,27 @@ async fn an_admission_rides_only_its_entry() {
         ] {
             let mut wrong = entry_spec("wrong", &terms);
             wrong.kind = kind;
-            assert!(journal.open_balance_entry(wrong, terms.clone()).is_err());
+            assert!(journal.open_balance_entry(wrong, terms.clone(), decided()).is_err());
         }
         assert!(journal
-            .open_balance_entry(spec("missing-position", IntentKind::Entry), terms.clone())
+            .open_balance_entry(
+                spec("missing-position", IntentKind::Entry),
+                terms.clone(),
+                decided()
+            )
             .is_err());
         let mut wrong_position = entry_spec("wrong-position", &terms);
         wrong_position.position_id = Some(Uuid::now_v7());
-        assert!(journal.open_balance_entry(wrong_position, terms.clone()).is_err());
+        assert!(journal.open_balance_entry(wrong_position, terms.clone(), decided()).is_err());
         assert!(journal.lock().intents.is_empty());
-        let entry = journal.open_balance_entry(entry_spec("entry", &terms), terms.clone()).unwrap();
+        let entry = journal
+            .open_balance_entry(entry_spec("entry", &terms), terms.clone(), decided())
+            .unwrap();
         let mut changed = terms.clone();
         changed.admission_charge += Decimal::ONE;
-        let duplicate = journal.open_balance_entry(entry_spec("entry", &changed), changed).unwrap();
+        let duplicate = journal
+            .open_balance_entry(entry_spec("entry", &changed), changed, decided())
+            .unwrap();
         assert!(journal.before_send(&duplicate, WriteClass::Strict).await.is_err());
         assert!(backend.commits().is_empty());
         journal.before_send(&entry, WriteClass::Strict).await.unwrap();
@@ -405,7 +419,9 @@ async fn a_spent_cancel_stays_withheld_when_its_history_disappears_during_commit
 async fn admission_replays_are_immutable_and_handoff_is_monotone() {
     let (backend, journal) = journal(true);
     let terms = admission();
-    let intent = journal.open_balance_entry(entry_spec("entry", &terms), terms).unwrap();
+    let intent = journal
+        .open_balance_entry(entry_spec("entry", &terms), terms, decided())
+        .unwrap();
     let original = journal.lock().intents[&intent.client_order_id].batch();
     backend.commit(&original).await.unwrap();
     let mut handed_off = original.clone();
@@ -433,12 +449,12 @@ proptest! {
             let a = scope.spawn(|| {
                 barrier.wait();
                 for _ in 0..left_yields { std::thread::yield_now(); }
-                journal.open_balance_entry(entry_spec("same-id", &left), left.clone()).unwrap()
+                journal.open_balance_entry(entry_spec("same-id", &left), left.clone(), decided()).unwrap()
             });
             let b = scope.spawn(|| {
                 barrier.wait();
                 for _ in 0..right_yields { std::thread::yield_now(); }
-                journal.open_balance_entry(entry_spec("same-id", &right), right.clone()).unwrap()
+                journal.open_balance_entry(entry_spec("same-id", &right), right.clone(), decided()).unwrap()
             });
             (a.join().unwrap(), b.join().unwrap())
         });
@@ -451,4 +467,66 @@ proptest! {
         };
         prop_assert_eq!(memory.balance.as_ref().unwrap().admission.as_deref(), Some(expected));
     }
+}
+
+/// A budget decision for the stub backend, which keeps no accounting row.
+fn decided() -> EntryDecision {
+    EntryDecision { version: 0, generation: 0 }
+}
+
+/// 8l-7a: only a balance entry's strict pre-send batch carries its decision's
+/// version; its outcome, a non-entry and a plain journal's batches bump
+/// unconditionally.
+#[tokio::test]
+async fn only_the_entry_strict_presend_batch_expects_the_decided_version() {
+    let (backend, journal) = journal(true);
+    let op = journal.begin_operation();
+    op.scope(async {
+        let terms = admission();
+        let decision = EntryDecision { version: 7, generation: 3 };
+        let entry = journal
+            .open_balance_entry(entry_spec("entry", &terms), terms, decision)
+            .unwrap();
+        assert_eq!(
+            journal.lock().intents["entry"].batch().balance.unwrap().expected_version,
+            None,
+            "no attempt yet"
+        );
+        journal.before_send(&entry, WriteClass::Strict).await.unwrap();
+        assert_eq!(backend.row("entry").unwrap().balance.unwrap().expected_version, Some(7));
+        assert_eq!(
+            journal.lock().intents["entry"].batch().balance.unwrap().expected_version,
+            None,
+            "landed: a later batch is not the pre-send one"
+        );
+        journal.finish_failed(&entry).await;
+        assert_eq!(backend.row("entry").unwrap().balance.unwrap().expected_version, None);
+
+        // A strict commit whose acknowledgement was lost: its attempt never
+        // counts as landed, and the outcome batch still bumps unconditionally.
+        let terms = admission();
+        let lost = journal.open_balance_entry(entry_spec("lost", &terms), terms, decision).unwrap();
+        backend.push_fault(JournalFault::AckLost);
+        assert!(journal.before_send(&lost, WriteClass::Strict).await.is_err());
+        journal.finish_failed(&lost).await;
+        assert!(backend.row("lost").unwrap().outcome.is_some());
+        assert_eq!(backend.row("lost").unwrap().balance.unwrap().expected_version, None);
+
+        let exit = journal.open_intent(spec("exit", IntentKind::Exit));
+        journal.before_send(&exit, WriteClass::Strict).await.unwrap();
+        assert_eq!(backend.row("exit").unwrap().balance.unwrap().expected_version, None);
+    })
+    .await;
+}
+
+/// 8l-7a: the gate's mutex is never taken under a journal's memory (debug
+/// builds); the journal's own order, gate then memory, passes.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "lock order")]
+fn no_gate_acquisition_under_journal_memory() {
+    let (_, journal) = journal(true);
+    drop(journal.lock_both());
+    let _memory = journal.lock();
+    let _gate = journal.gate.lock();
 }

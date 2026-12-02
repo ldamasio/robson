@@ -10,15 +10,15 @@ async fn supersession_through_j_needs_a_durable_not_sent(pool: PgPool) {
     let journal = journal_on(&pool, tenant, true, true, SPOT);
     let op = journal.begin_operation();
     op.scope(async {
-        let a_terms=terms(position);let a=journal.open_balance_entry(IntentSpec {position_id:Some(position),..spec("a",IntentKind::Entry)},a_terms.clone()).unwrap();
+        let a_terms=terms(position);let a=journal.open_balance_entry(IntentSpec {position_id:Some(position),..spec("a",IntentKind::Entry)},a_terms.clone(), decision(&pool, tenant).await).unwrap();
         journal.before_send(&a,WriteClass::Strict).await.unwrap();
         let mut b_terms=a_terms.clone();b_terms.decided_month=NaiveDate::from_ymd_opt(2026,12,1).unwrap();
-        let blocked=journal.open_balance_entry(IntentSpec {position_id:Some(position),..spec("blocked",IntentKind::Entry)},b_terms.clone()).unwrap();
+        let blocked=journal.open_balance_entry(IntentSpec {position_id:Some(position),..spec("blocked",IntentKind::Entry)},b_terms.clone(), decision(&pool, tenant).await).unwrap();
         assert!(matches!(journal.before_send(&blocked,WriteClass::Strict).await,Err(SendRefusal::NotSent(_))));
         assert_eq!(sqlx::query_scalar::<_,Uuid>("SELECT admission_intent_id FROM balance_legs WHERE position_id=$1").bind(position).fetch_one(&pool).await.unwrap(),a.intent_id());
         journal.finish_failed(&a).await;
         assert!(sqlx::query_scalar::<_,bool>("SELECT not_sent FROM order_intents WHERE intent_id=$1").bind(a.intent_id()).fetch_one(&pool).await.unwrap());
-        let b=journal.open_balance_entry(IntentSpec {position_id:Some(position),..spec("b",IntentKind::Entry)},b_terms.clone()).unwrap();
+        let b=journal.open_balance_entry(IntentSpec {position_id:Some(position),..spec("b",IntentKind::Entry)},b_terms.clone(), decision(&pool, tenant).await).unwrap();
         journal.before_send(&b,WriteClass::Strict).await.unwrap();
         let row=sqlx::query("SELECT admission_intent_id,decided_month,cohort_month FROM balance_legs WHERE position_id=$1").bind(position).fetch_one(&pool).await.unwrap();
         assert_eq!(row.get::<Uuid,_>("admission_intent_id"),b.intent_id());assert_eq!(row.get::<NaiveDate,_>("decided_month"),b_terms.decided_month);assert!(row.get::<Option<NaiveDate>,_>("cohort_month").is_none());
@@ -45,6 +45,7 @@ async fn the_cohort_follows_explicit_handoff_only(pool: PgPool) {
                     ..spec("lost", IntentKind::Entry)
                 },
                 terms(lost_position),
+                decision(&pool, tenant).await,
             )
             .unwrap();
         proxy.set_mode(ProxyMode::DropCommitAckOf("balance_leg_admit"));
@@ -84,6 +85,7 @@ async fn the_cohort_follows_explicit_handoff_only(pool: PgPool) {
                         ..spec(id, IntentKind::Entry)
                     },
                     admission,
+                    decision(&pool, tenant).await,
                 )
                 .unwrap();
             let guard = journal.authorize_send(&intent, WriteClass::Strict).await.unwrap();

@@ -46,6 +46,7 @@ fn batch(kind: IntentKind) -> JournalBatch {
             admission: None,
             handed_off: false,
             commit_bound: Duration::from_millis(300),
+            expected_version: None,
         }),
     }
 }

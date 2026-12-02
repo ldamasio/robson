@@ -1369,6 +1369,7 @@ async fn r2_replay_inactive_cancel(
             admission: None,
             handed_off: false,
             commit_bound: Duration::from_millis(500),
+            expected_version: None,
         }),
     };
     let store = crate::order_journal_store::PgJournalBackend::new(pool, g.tenant_id)
@@ -1738,6 +1739,7 @@ async fn r2_local_entry(
             })),
             handed_off: false,
             commit_bound: Duration::from_millis(500),
+            expected_version: None,
         }),
     })
 }

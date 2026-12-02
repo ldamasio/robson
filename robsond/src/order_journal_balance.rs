@@ -17,6 +17,10 @@ use crate::{
 /// journal transaction: lock and statement timeouts from one statement budget.
 const BOUNDS: &str = "SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true), set_config('idle_in_transaction_session_timeout', '1s', true)";
 
+/// The journal's accounting bump (v16 §3.7.3): conditional on `$3` when
+/// given, else unconditional.
+pub(super) const ACCOUNTING_BUMP: &str = "UPDATE accounting_state SET version = version + 1 WHERE tenant_id = $1 AND venue_id = $2 AND ($3::BIGINT IS NULL OR version = $3) RETURNING version";
+
 fn known(error: sqlx::Error) -> CommitFailure {
     CommitFailure::Known(error.to_string())
 }
@@ -149,6 +153,7 @@ impl PgJournalBackend {
             .map_err(known)?;
         let version = Box::pin(self.prepare_accounting_write(
             &batch.intent.venue_id,
+            batch.balance.as_ref().and_then(|balance| balance.expected_version),
             bound,
             &mut tx,
             started,
@@ -172,9 +177,14 @@ impl PgJournalBackend {
         Ok(())
     }
 
+    /// The bounds, the certificate's shared key, then the version bump: from
+    /// `expected` only when given (a balance entry's strict pre-send commit,
+    /// ADR-0056 step 8l-7, v16 §3.7.3 step 1), else unconditional. A moved
+    /// version is `Known`: nothing of the batch was written yet.
     pub(super) async fn prepare_accounting_write(
         &self,
         venue_id: &str,
+        expected: Option<i64>,
         commit_bound: Duration,
         tx: &mut Transaction<'_, Postgres>,
         started: Instant,
@@ -192,13 +202,21 @@ impl PgJournalBackend {
         // The certificate's shared key before the row lock (8m PLAN-r4 §6.7),
         // its wait bounded by the bounds above.
         let _key = participate(tx).await.map_err(known)?;
-        let version = sqlx::query_scalar::<_, i64>(
-            "UPDATE accounting_state SET version = version + 1 WHERE tenant_id = $1 AND venue_id = $2 RETURNING version",
-        ).bind(self.tenant_id).bind(venue_id).fetch_optional(&mut **tx)
-            .instrument(tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 1_u64))
-            .await.map_err(known)?;
+        let version = sqlx::query_scalar::<_, i64>(ACCOUNTING_BUMP)
+            .bind(self.tenant_id)
+            .bind(venue_id)
+            .bind(expected)
+            .fetch_optional(&mut **tx)
+            .instrument(
+                tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 1_u64),
+            )
+            .await
+            .map_err(known)?;
         version.ok_or_else(|| {
-            CommitFailure::Known("balance journal has no accounting row".to_string())
+            CommitFailure::Known(match expected {
+                Some(_) => "the accounting version moved since the budget decision".to_string(),
+                None => "balance journal has no accounting row".to_string(),
+            })
         })
     }
 

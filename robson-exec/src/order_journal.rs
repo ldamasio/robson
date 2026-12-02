@@ -325,6 +325,16 @@ pub struct AdmissionRow {
     pub initial_trigger: Decimal,
 }
 
+/// What a balance entry's budget decision read (ADR-0056 step 8l-7; v16
+/// §3.7.3): the venue's accounting version `v` and the gate's invalidity
+/// generation `g₀`. The strict commit bumps only from `v`; the authorization
+/// admits only at `v + 1` and `g₀`. 8l-8's snapshot produces it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryDecision {
+    pub version: i64,
+    pub generation: u64,
+}
+
 /// Extra writes for a balance-account journal, carried on every batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BalanceBatch {
@@ -334,6 +344,10 @@ pub struct BalanceBatch {
     pub handed_off: bool,
     /// The whole journal commit's bound, including connection acquisition.
     pub commit_bound: Duration,
+    /// The version the accounting row must hold for this batch's bump (8l-7):
+    /// a balance entry's strict pre-send batch carries its decision's `v`;
+    /// every other batch `None`, an unconditional bump.
+    pub expected_version: Option<i64>,
 }
 
 /// Everything one commit writes about one intent, in one transaction.
@@ -1078,6 +1092,60 @@ impl AttemptMemory {
     }
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    /// Journal memory guards this thread holds (ADR-0056 step 8l-7): the
+    /// gate's mutex is never taken under one. The mutex is a sync leaf never
+    /// held across an await, so a thread-local count is exact.
+    static MEMORY_HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread holds a journal's memory (debug builds; `false` in
+/// release, where nothing is counted).
+pub(crate) fn journal_memory_held() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        MEMORY_HELD.with(|held| held.get() > 0)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+/// The journal's memory, held (8l-7): a `MutexGuard` that, in debug builds,
+/// counts itself so the gate can assert the lock order gate → journal memory.
+struct MemoryGuard<'a>(MutexGuard<'a, JournalState>);
+
+impl<'a> MemoryGuard<'a> {
+    fn new(guard: MutexGuard<'a, JournalState>) -> Self {
+        #[cfg(debug_assertions)]
+        MEMORY_HELD.with(|held| held.set(held.get() + 1));
+        Self(guard)
+    }
+}
+
+impl Drop for MemoryGuard<'_> {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        MEMORY_HELD.with(|held| held.set(held.get() - 1));
+    }
+}
+
+impl std::ops::Deref for MemoryGuard<'_> {
+    type Target = JournalState;
+
+    fn deref(&self) -> &JournalState {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for MemoryGuard<'_> {
+    fn deref_mut(&mut self) -> &mut JournalState {
+        &mut self.0
+    }
+}
+
 #[derive(Debug)]
 struct IntentMemory {
     row: IntentRow,
@@ -1106,6 +1174,8 @@ struct IntentMemory {
     /// revoked by its guard's drop, cleared by an outcome or the operation's
     /// end. Never set again once taken.
     grant: Option<Grant>,
+    /// A balance entry's budget decision (8l-7), `None` elsewhere.
+    decision: Option<EntryDecision>,
     /// Failure finalization has begun, on a one-attempt journal (ADR-0056
     /// step 8): set in the critical section that computes the failed outcome,
     /// so no grant is given or taken after that snapshot. Distinct from
@@ -1122,6 +1192,15 @@ struct Grant {
 }
 
 impl IntentMemory {
+    /// A balance entry's strict pre-send batch (8l-7): its attempt, no
+    /// outcome, and no attempt row landed yet.
+    fn strict_presend(&self) -> bool {
+        self.row.kind == IntentKind::Entry
+            && self.outcome.is_none()
+            && !self.attempts.is_empty()
+            && self.attempts.iter().all(|attempt| attempt.landed == Landed::Nothing)
+    }
+
     fn has_unlanded(&self) -> bool {
         self.attempts.iter().any(AttemptMemory::is_unlanded)
             || (self.outcome.is_some() && !self.outcome_landed)
@@ -1135,6 +1214,10 @@ impl IntentMemory {
             balance: self.balance.as_ref().map(|balance| BalanceBatch {
                 handed_off: self.ticket_issued
                     && self.outcome.as_ref().is_some_and(|outcome| !outcome.not_sent),
+                expected_version: self
+                    .decision
+                    .filter(|_| self.strict_presend())
+                    .map(|d| d.version),
                 ..balance.clone()
             }),
         }
@@ -1449,8 +1532,8 @@ impl OrderJournal {
         self
     }
 
-    fn lock(&self) -> MutexGuard<'_, JournalState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> MemoryGuard<'_> {
+        MemoryGuard::new(self.state.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Whether a bounded send went out without its row, history was discarded,
@@ -1467,7 +1550,7 @@ impl OrderJournal {
 
     /// The gate's mutex, then this journal's memory: the lock order of every
     /// critical section that can record an occurrence.
-    fn lock_both(&self) -> (MutexGuard<'_, GateState>, MutexGuard<'_, JournalState>) {
+    fn lock_both(&self) -> (MutexGuard<'_, GateState>, MemoryGuard<'_>) {
         let gate = self.gate.lock();
         (gate, self.lock())
     }
@@ -1834,7 +1917,7 @@ impl OrderJournal {
     /// Register an intent in memory. Nothing is written until
     /// [`Self::before_send`].
     pub fn open_intent(&self, spec: IntentSpec) -> JournaledIntent {
-        self.open_intent_with_admission(spec, None)
+        self.open_intent_with_admission(spec, None, None)
     }
 
     /// Open one balance entry with its immutable admitted terms. Identity
@@ -1844,6 +1927,7 @@ impl OrderJournal {
         &self,
         spec: IntentSpec,
         admission: AdmissionRow,
+        decision: EntryDecision,
     ) -> Result<JournaledIntent, SendRefusal> {
         if !self.balance_account
             || spec.kind != IntentKind::Entry
@@ -1853,13 +1937,14 @@ impl OrderJournal {
                 "admission does not match a balance entry".to_string(),
             ));
         }
-        Ok(self.open_intent_with_admission(spec, Some(Arc::new(admission))))
+        Ok(self.open_intent_with_admission(spec, Some(Arc::new(admission)), Some(decision)))
     }
 
     fn open_intent_with_admission(
         &self,
         spec: IntentSpec,
         admission: Option<Arc<AdmissionRow>>,
+        decision: Option<EntryDecision>,
     ) -> JournaledIntent {
         let operation = CURRENT_OPERATION.try_with(|current| current.id).unwrap_or(0);
         let intent_id = Uuid::now_v7();
@@ -1899,6 +1984,7 @@ impl OrderJournal {
                 admission,
                 handed_off: false,
                 commit_bound: self.commit_bound,
+                expected_version: None,
             }),
             operation,
             attempts: Vec::new(),
@@ -1913,6 +1999,7 @@ impl OrderJournal {
             in_retry_set: false,
             ownership: None,
             grant: None,
+            decision,
             closing: false,
         });
         handle

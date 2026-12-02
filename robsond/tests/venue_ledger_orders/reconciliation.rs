@@ -11,9 +11,9 @@ use robson_exec::{
     clock_records::RawClockCapture,
     gate::{Incident, IncidentReason, PendingExecutionOwner, PendingExecutionRegistration},
     order_journal::{
-        AdmissionRow, BalanceBatch, CommitFailure, IntentKind, IntentRow, IntentSpec,
-        JournalBackend, JournalBatch, OrderJournal, OutcomeRow, ReleaseRecord, ReleaseRefusal,
-        SendRefusal, VenueOutcome, WriteClass, DEFAULT_ACCOUNT_SCOPE,
+        AdmissionRow, BalanceBatch, CommitFailure, EntryDecision, IntentKind, IntentRow,
+        IntentSpec, JournalBackend, JournalBatch, OrderJournal, OutcomeRow, ReleaseRecord,
+        ReleaseRefusal, SendRefusal, VenueOutcome, WriteClass, DEFAULT_ACCOUNT_SCOPE,
     },
     ports::TradeFill,
     venue::{ProtectionKind, TradePage, VenueId},
@@ -83,6 +83,7 @@ async fn commit(
             admission: None,
             handed_off: false,
             commit_bound: Duration::from_millis(500),
+            expected_version: None,
         }),
     };
     PgJournalBackend::new(pool, f.tenant)
@@ -1408,11 +1409,21 @@ async fn foreign_lock_cases(
         cancels_order_id: cancels.map(str::to_owned),
         params: serde_json::json!({ "symbol": SYMBOL }),
     };
+    let decided = EntryDecision {
+        version: sqlx::query_scalar(
+            "SELECT version FROM accounting_state WHERE tenant_id = $1 AND venue_id = $2",
+        )
+        .bind(tenant)
+        .bind(VenueId::BINANCE_SPOT)
+        .fetch_one(pool)
+        .await?,
+        generation: 0,
+    };
     let operation = journal.begin_operation();
     let (entry, cancel) = operation
         .scope(async {
             let entry = journal
-                .open_balance_entry(spec(IntentKind::Entry, None), terms)
+                .open_balance_entry(spec(IntentKind::Entry, None), terms, decided)
                 .map_err(|e| anyhow!("entry: {e:?}"))?;
             journal
                 .before_send(&entry, WriteClass::Strict)

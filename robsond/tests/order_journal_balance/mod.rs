@@ -2,7 +2,7 @@
 use chrono::{DateTime, NaiveDate};
 use robson_domain::MonthlyBudgetModel;
 use robson_exec::{
-    order_journal::{AdmissionRow, BalanceBatch},
+    order_journal::{AdmissionRow, BalanceBatch, EntryDecision},
     venue_ledger::LedgerError,
 };
 use robsond::venue_ledger_store::PgVenueLedger;
@@ -64,8 +64,23 @@ pub(super) fn balance_batch(id: &str, kind: IntentKind) -> JournalBatch {
         admission: None,
         handed_off: false,
         commit_bound: BOUND,
+        expected_version: None,
     });
     batch
+}
+
+/// The budget decision an entry opened now would carry (8l-7): the spot
+/// accounting row's current version.
+pub(super) async fn decision(pool: &PgPool, tenant: Uuid) -> EntryDecision {
+    let version = sqlx::query_scalar(
+        "SELECT version FROM accounting_state WHERE tenant_id = $1 AND venue_id = $2",
+    )
+    .bind(tenant)
+    .bind(SPOT)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    EntryDecision { version, generation: 0 }
 }
 
 pub(super) async fn seed_account(pool: &PgPool, tenant: Uuid, venue: &str) {
@@ -503,6 +518,8 @@ mod admission;
 mod auxiliary_bounds;
 #[path = "budget.rs"]
 mod budget;
+#[path = "decision.rs"]
+mod decision;
 #[path = "readiness.rs"]
 mod readiness;
 #[path = "store.rs"]

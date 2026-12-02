@@ -78,6 +78,7 @@ async fn prepared(
             admission: None,
             handed_off: false,
             commit_bound: std::time::Duration::from_millis(500),
+            expected_version: None,
         }),
     };
     Ok((transition, b, batch, before + 1))

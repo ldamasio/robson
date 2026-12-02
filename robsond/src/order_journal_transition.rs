@@ -140,7 +140,7 @@ impl PgJournalBackend {
                 .instrument(tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 2_u64))
                 .await.map_err(known)?;
             let version = self
-                .prepare_accounting_write(&intent.venue_id, COMMIT_BOUND, &mut tx, started)
+                .prepare_accounting_write(&intent.venue_id, None, COMMIT_BOUND, &mut tx, started)
                 .await?;
             if version != next_version {
                 return Err(CommitFailure::Known("stale first-cancel accounting version".into()));

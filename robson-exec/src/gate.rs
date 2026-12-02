@@ -764,6 +764,12 @@ impl OperationGate {
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, GateState> {
+        // Lock order (v16 §3.16): accounting row, gate, journal memory. A
+        // gate taken under journal memory could invert it (8l-7).
+        debug_assert!(
+            !crate::order_journal::journal_memory_held(),
+            "lock order: the gate's mutex taken while holding a journal's memory"
+        );
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 

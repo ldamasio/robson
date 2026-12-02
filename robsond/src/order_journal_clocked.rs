@@ -435,6 +435,7 @@ impl PgJournalBackend {
             .map_err(known)?;
         let version = Box::pin(self.prepare_accounting_write(
             &batch.intent.venue_id,
+            batch.balance.as_ref().and_then(|balance| balance.expected_version),
             bound,
             &mut tx,
             started,
