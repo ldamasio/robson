@@ -25,10 +25,7 @@ use sqlx::PgPool;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use super::{
-    super::PositionManager, BalanceAdmission, HaltNotConfirmed, HaltPoint, LatchOutcome,
-    PendingTerm,
-};
+use super::{super::PositionManager, HaltNotConfirmed, HaltPoint, LatchOutcome, PendingTerm};
 use crate::{
     balance_snapshot::pg_tests::Rig,
     error::DaemonError,
@@ -73,7 +70,7 @@ fn december() -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()
 }
 
-fn in_december() -> DateTime<Utc> {
+pub(crate) fn in_december() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap()
 }
 
@@ -81,13 +78,23 @@ fn in_january() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2027, 1, 1, 0, 5, 0).unwrap()
 }
 
-fn btc() -> Symbol {
+pub(crate) fn btc() -> Symbol {
     Symbol::from_pair("BTCUSDT").unwrap()
 }
 
 /// A balance-account manager on `rig`'s tenant (through `pool` when given,
 /// else no ledger), its clock at `at`, a fresh BTCUSDT mark of 80,000.
 async fn manager_on(rig: &Rig, at: DateTime<Utc>, pool: Option<PgPool>) -> Result<Arc<Manager>> {
+    Ok(Arc::new(balance_manager(rig, at, pool).await?.0))
+}
+
+/// `manager_on`'s manager, unshared, with its venue (8l-8b2's `/status`
+/// router owns it).
+pub(crate) async fn balance_manager(
+    rig: &Rig,
+    at: DateTime<Utc>,
+    pool: Option<PgPool>,
+) -> Result<(Manager, Arc<StubExchange>)> {
     // The venue's price at the signal's entry (as the manager's other
     // signal tests); the valuation's mark is the cached 80,000 tick below.
     let exchange = Arc::new(StubExchange::new(dec!(95000)));
@@ -108,7 +115,11 @@ async fn manager_on(rig: &Rig, at: DateTime<Utc>, pool: Option<PgPool>) -> Resul
         .map_err(|e| anyhow!("{e:?}"))?,
     );
     let store = Arc::new(MemoryStore::new());
-    let executor = Arc::new(Executor::new(exchange, Arc::new(IntentJournal::new()), store.clone()));
+    let executor = Arc::new(Executor::new(
+        Arc::clone(&exchange),
+        Arc::new(IntentJournal::new()),
+        store.clone(),
+    ));
     let engine = Engine::new(RiskConfig::new(dec!(1805)).map_err(|e| anyhow!("{e:?}"))?);
     let transitions = Arc::new(Transitions::default());
     RECORDER.with(|r| *r.borrow_mut() = Some(Arc::clone(&transitions)));
@@ -127,13 +138,12 @@ async fn manager_on(rig: &Rig, at: DateTime<Utc>, pool: Option<PgPool>) -> Resul
     if let Some(pool) = pool {
         manager = manager.with_event_log(pool, rig.tenant);
     }
-    let manager = Arc::new(manager);
     manager.set_balance_clock(Some(at));
     manager.last_market_price.write().await.insert(
         FeedKey::new(VenueId::new(VenueId::BINANCE_SPOT), btc()),
         (Price::new(dec!(80000)).map_err(|e| anyhow!("{e:?}"))?, Instant::now()),
     );
-    Ok(manager)
+    Ok((manager, exchange))
 }
 
 async fn manager(rig: &Rig, at: DateTime<Utc>) -> Result<Arc<Manager>> {
@@ -143,7 +153,7 @@ async fn manager(rig: &Rig, at: DateTime<Utc>) -> Result<Arc<Manager>> {
 /// An open in-flight ETHUSDT leg (the signals admit BTCUSDT, so no leg is
 /// a duplicate) whose admission charge, its latent, is `charge`; its
 /// admission intent's id.
-async fn leg(rig: &Rig, charge: Decimal) -> Result<Uuid> {
+pub(crate) async fn leg(rig: &Rig, charge: Decimal) -> Result<Uuid> {
     let (position, intent) = (Uuid::now_v7(), Uuid::now_v7());
     rig.unsent_leg(position, intent).await?;
     for statement in [
@@ -159,7 +169,7 @@ async fn leg(rig: &Rig, charge: Decimal) -> Result<Uuid> {
 }
 
 /// The leg of `intent` proven never sent, durably: it then holds nothing.
-async fn release(rig: &Rig, intent: Uuid) -> Result<()> {
+pub(crate) async fn release(rig: &Rig, intent: Uuid) -> Result<()> {
     rig.script(
         &format!(
             "INSERT INTO order_intents (intent_id, tenant_id, venue_id, account_scope, client_order_id, \
@@ -172,13 +182,16 @@ async fn release(rig: &Rig, intent: Uuid) -> Result<()> {
     .await
 }
 
-fn budget(capital: Decimal) -> Decimal {
+pub(crate) fn budget(capital: Decimal) -> Decimal {
     TradingPolicy::default().monthly_budget(capital)
 }
 
 /// Arm a BTCUSDT long at the fixture's basis under `approval` and send its
 /// entry signal through `handle_signal`.
-async fn arm_and_signal(manager: &Manager, approval: DomainApprovalPolicy) -> Result<Uuid> {
+pub(crate) async fn arm_and_signal(
+    manager: &Manager,
+    approval: DomainApprovalPolicy,
+) -> Result<Uuid> {
     let tech_stop = TechnicalStopDistance::from_entry_and_stop(
         Price::new(dec!(95000)).unwrap(),
         Price::new(dec!(85500)).unwrap(),
@@ -219,7 +232,7 @@ async fn arm_and_signal(manager: &Manager, approval: DomainApprovalPolicy) -> Re
 }
 
 /// The one pending approval's query id.
-async fn pending_query(manager: &Manager) -> Result<Uuid> {
+pub(crate) async fn pending_query(manager: &Manager) -> Result<Uuid> {
     let pending = manager.pending_approvals.read().await;
     ensure!(
         pending.len() == 1,
@@ -228,6 +241,52 @@ async fn pending_query(manager: &Manager) -> Result<Uuid> {
         transitions()
     );
     Ok(*pending.keys().next().unwrap())
+}
+
+/// The pending approval `query`'s exact reservation term.
+pub(crate) async fn pending_term(manager: &Manager, query: Uuid) -> Result<PendingTerm> {
+    let pending = manager.pending_approvals.read().await;
+    let record = pending.get(&query).ok_or_else(|| anyhow!("no pending {query}"))?;
+    Ok(Manager::balance_pending_reservation(&record.position, &record.proposed)
+        .map_err(|e| anyhow!("{e}"))?
+        .1)
+}
+
+/// The pending approval `query` loses its stop (its reservation unknown).
+pub(crate) async fn strip_pending_stop(manager: &Manager, query: Uuid) -> Result<()> {
+    let mut pending = manager.pending_approvals.write().await;
+    let record = pending.get_mut(&query).ok_or_else(|| anyhow!("no pending {query}"))?;
+    record.position.tech_stop_distance = None;
+    Ok(())
+}
+
+/// The position-account budget readers' own December sources poisoned:
+/// closed positions with losses this month, and the monthly row's loss and
+/// peak (9999).
+pub(crate) async fn poison_legacy_budget(rig: &Rig, manager: &Manager) -> Result<()> {
+    for loss in [dec!(-400), dec!(-1000)] {
+        super::super::tests::save_closed_position_with_pnl(manager, loss).await;
+    }
+    rig.script(
+        "UPDATE monthly_state SET realized_loss = 5000, month_peak_net = 9999 \
+         WHERE (year, month) = (2026, 12)",
+        rig.tenant,
+    )
+    .await
+}
+
+/// `n` armed ETHUSDT positions in the manager's store (presentation only:
+/// no leg, no audit cached); their ids.
+pub(crate) async fn store_armed_positions(manager: &Manager, n: usize) -> Result<Vec<Uuid>> {
+    use robson_store::Store as _;
+    let mut ids = Vec::with_capacity(n);
+    for _ in 0..n {
+        let position =
+            Position::new(Uuid::now_v7(), Symbol::from_pair("ETHUSDT").unwrap(), Side::Long);
+        manager.store.positions().save(&position).await.map_err(|e| anyhow!("{e}"))?;
+        ids.push(position.id);
+    }
+    Ok(ids)
 }
 
 /// DESIGN-r6 §6 8l-8b test 5: the context is the snapshot's: capital at the
@@ -304,13 +363,7 @@ async fn a_pending_approval_joins_the_exact_reservation(pool: PgPool) -> Result<
     let manager = manager(&rig, in_december()).await?;
     arm_and_signal(&manager, DomainApprovalPolicy::HumanConfirmation).await?;
     let query = pending_query(&manager).await?;
-    let term = {
-        let pending = manager.pending_approvals.read().await;
-        let record = &pending[&query];
-        Manager::balance_pending_reservation(&record.position, &record.proposed)
-            .map_err(|e| anyhow!("{e}"))?
-            .1
-    };
+    let term = pending_term(&manager, query).await?;
     let (context, _) = manager.build_admission_context().await.map_err(|e| anyhow!("{e}"))?;
     let mut expected = ExactSum::new();
     expected.add(latent);
@@ -498,7 +551,7 @@ async fn corrected_january(rig: &Rig, charge: Decimal) -> Result<Arc<Manager>> {
     Ok(manager)
 }
 
-async fn january_reset(rig: &Rig, manager: &Manager) -> Result<()> {
+pub(crate) async fn january_reset(rig: &Rig, manager: &Manager) -> Result<()> {
     let journal = manager.executor.order_journal();
     let reset = crate::boundary::first_reset::first_reset(
         &rig.pool,
@@ -746,17 +799,7 @@ async fn poisoned_legacy_rows_are_never_read(pool: PgPool) -> Result<()> {
     leg(&rig, dec!(10)).await?;
     let manager = manager(&rig, in_december()).await?;
     let clean = manager.build_admission_context().await.map_err(|e| anyhow!("{e}"))?.0;
-    // The position-account readers' own sources: closed positions with
-    // losses this month, and the monthly row's loss and peak.
-    for loss in [dec!(-400), dec!(-1000)] {
-        super::super::tests::save_closed_position_with_pnl(&manager, loss).await;
-    }
-    rig.script(
-        "UPDATE monthly_state SET realized_loss = 5000, month_peak_net = 9999 \
-         WHERE (year, month) = (2026, 12)",
-        rig.tenant,
-    )
-    .await?;
+    poison_legacy_budget(&rig, &manager).await?;
     let poisoned = manager.build_admission_context().await.map_err(|e| anyhow!("{e}"))?.0;
     ensure!(poisoned == clean, "{poisoned:?} vs {clean:?}");
     ensure!(!manager.evaluate_monthly_halt().await);

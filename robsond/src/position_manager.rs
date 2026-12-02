@@ -20,7 +20,7 @@
 //! ```
 
 #[cfg(feature = "postgres")]
-mod balance_budget;
+pub(crate) mod balance_budget;
 #[cfg(test)]
 mod capability_tests;
 
@@ -13955,7 +13955,7 @@ mod tests {
 
     /// Helper: save a closed position with realized PnL in the current month.
     pub(super) async fn save_closed_position_with_pnl(
-        manager: &Arc<PositionManager<StubExchange, MemoryStore>>,
+        manager: &PositionManager<StubExchange, MemoryStore>,
         realized_pnl: Decimal,
     ) -> Position {
         save_closed_position_with_pnl_and_reason(
@@ -13967,7 +13967,7 @@ mod tests {
     }
 
     async fn save_closed_position_with_pnl_and_reason(
-        manager: &Arc<PositionManager<StubExchange, MemoryStore>>,
+        manager: &PositionManager<StubExchange, MemoryStore>,
         realized_pnl: Decimal,
         exit_reason: robson_domain::ExitReason,
     ) -> Position {

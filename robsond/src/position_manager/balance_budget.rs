@@ -30,6 +30,13 @@ const MARK_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
 const LEG_SYMBOLS: &str =
     "SELECT DISTINCT symbol FROM public.balance_legs WHERE (tenant_id, venue_id) = ($1, $2) ORDER BY symbol";
 
+/// The latest `technical_stop_analyzed` payload of each position stream
+/// asked for, in one statement (8l-8b2's `/status`; `query_events`' order).
+const TECH_STOP_AUDITS: &str =
+    "SELECT DISTINCT ON (stream_key) stream_key, payload::text FROM public.event_log \
+     WHERE tenant_id = $1 AND event_type = 'technical_stop_analyzed' AND stream_key = ANY($2) \
+     ORDER BY stream_key, occurred_at DESC, seq DESC";
+
 /// Why a balance MonthlyHalt did not latch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HaltNotConfirmed {
@@ -102,6 +109,63 @@ pub(crate) fn halt_figures(
     }
     let reserved = latents.round_up()?;
     Some((consumed, reserved, budget(halt_basis) - consumed - reserved))
+}
+
+/// `/status`'s budget figures on a balance account (8l-8b2); every figure is
+/// zero when `valid` is false.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BalanceStatusFigures {
+    pub(crate) valid: bool,
+    pub(crate) reasons: Vec<String>,
+    pub(crate) effective_basis: Decimal,
+    pub(crate) halt_basis: Option<Decimal>,
+    pub(crate) realized_net: Decimal,
+    pub(crate) unrealized: Decimal,
+    pub(crate) consumed: Decimal,
+    pub(crate) reserved: Decimal,
+    pub(crate) budget: Decimal,
+    pub(crate) remaining: Decimal,
+    pub(crate) new_slots: u32,
+    pub(crate) withdrawal_fence: bool,
+    pub(crate) correction_closed: bool,
+    pub(crate) expected_now: Option<Decimal>,
+}
+
+impl BalanceStatusFigures {
+    fn invalid(reasons: Vec<String>) -> Self {
+        Self {
+            valid: false,
+            reasons,
+            effective_basis: Decimal::ZERO,
+            halt_basis: None,
+            realized_net: Decimal::ZERO,
+            unrealized: Decimal::ZERO,
+            consumed: Decimal::ZERO,
+            reserved: Decimal::ZERO,
+            budget: Decimal::ZERO,
+            remaining: Decimal::ZERO,
+            new_slots: 0,
+            withdrawal_fence: false,
+            correction_closed: false,
+            expected_now: None,
+        }
+    }
+
+    /// Invalid figures that still carry what `snapshot` itself knows (the
+    /// fence, the correction closure, the halt basis, `E(now)`): only the
+    /// budget figures are unknown.
+    fn invalid_on(
+        snapshot: &crate::balance_snapshot::BalanceSnapshot,
+        reasons: Vec<String>,
+    ) -> Self {
+        Self {
+            withdrawal_fence: snapshot.withdrawal_fence,
+            correction_closed: snapshot.correction_closed,
+            halt_basis: snapshot.halt_basis,
+            expected_now: snapshot.expected_now,
+            ..Self::invalid(reasons)
+        }
+    }
 }
 
 /// A pending approval's reservation term, kept exact until the aggregate's
@@ -378,6 +442,156 @@ impl<E: robson_exec::ExchangePort + 'static, S: robson_store::Store + 'static>
         ))
     }
 
+    /// `/status`'s budget figures on a balance account (ADR-0056 step 8l-8b2,
+    /// DESIGN-r6 §4.2): from one balance snapshot only. A failed or invalid
+    /// snapshot, or a pending approval without a stop (its reservation
+    /// unknown), shows every budget figure zero, no slots and the basis
+    /// invalid, with the reasons.
+    pub(crate) async fn balance_status_figures(
+        &self,
+        accounting: &BalanceAccounting,
+    ) -> BalanceStatusFigures {
+        let snapshot = match self.read_balance_snapshot(accounting, self.balance_now(), None).await
+        {
+            Ok(snapshot) => snapshot,
+            Err(failure) => {
+                return BalanceStatusFigures::invalid(vec![format!("unanswered: {failure}")])
+            },
+        };
+        if !snapshot.valid() {
+            return BalanceStatusFigures::invalid_on(
+                &snapshot,
+                snapshot.invalid.iter().map(|reason| format!("{reason:?}")).collect(),
+            );
+        }
+        let (Some(basis), Some(realized), Some(unrealized)) =
+            (snapshot.effective_basis, snapshot.realized_net, snapshot.unrealized)
+        else {
+            return BalanceStatusFigures::invalid_on(&snapshot, vec!["no figures".to_string()]);
+        };
+        let mut reservation = ExactSum::new();
+        for leg in snapshot.legs.iter().filter(|leg| !leg.holds_nothing) {
+            match leg.latent {
+                Some(latent) => reservation.add(latent),
+                None => {
+                    return BalanceStatusFigures::invalid_on(&snapshot, vec![
+                        "a leg without latent".to_string(),
+                    ])
+                },
+            }
+        }
+        for record in self.pending_approvals.read().await.values() {
+            match Self::balance_pending_reservation(&record.position, &record.proposed) {
+                Ok((_, term)) => term.add_to(&mut reservation),
+                Err(reason) => return BalanceStatusFigures::invalid_on(&snapshot, vec![reason]),
+            }
+        }
+        let Some(reserved) = reservation.round_up() else {
+            return BalanceStatusFigures::invalid_on(&snapshot, vec![
+                "the reservation is not representable".to_string(),
+            ]);
+        };
+        let loss = -realized;
+        let consumed = if loss > Decimal::ZERO {
+            loss
+        } else {
+            Decimal::ZERO
+        };
+        let budget = self.trading_policy.monthly_budget(basis);
+        let closed = snapshot.withdrawal_fence || snapshot.correction_closed;
+        BalanceStatusFigures {
+            valid: true,
+            reasons: Vec::new(),
+            effective_basis: basis,
+            halt_basis: snapshot.halt_basis,
+            realized_net: realized,
+            unrealized,
+            consumed,
+            reserved,
+            budget,
+            remaining: budget - consumed - reserved,
+            new_slots: if closed {
+                0
+            } else {
+                self.trading_policy.slots_available(basis, consumed, reserved)
+            },
+            withdrawal_fence: snapshot.withdrawal_fence,
+            correction_closed: snapshot.correction_closed,
+            expected_now: snapshot.expected_now,
+        }
+    }
+
+    /// The technical-stop audits of `positions` for `/status` on a balance
+    /// account (8l-8b2): the cached ones, and every miss in one statement
+    /// under the snapshot's client deadline on a connection retired unless
+    /// it answered (cached when found). Presentation only: a failed read
+    /// shows no audit for the misses.
+    pub(crate) async fn tech_stop_audits_for(
+        &self,
+        positions: &[robson_domain::PositionId],
+    ) -> std::collections::HashMap<
+        robson_domain::PositionId,
+        crate::position_manager::TechStopAuditSummary,
+    > {
+        let mut audits = std::collections::HashMap::new();
+        let mut missing = Vec::new();
+        {
+            let cached = self.tech_stop_audits.read().await;
+            for id in positions {
+                match cached.get(id) {
+                    Some(audit) => {
+                        audits.insert(*id, audit.clone());
+                    },
+                    None => missing.push(format!("position:{id}")),
+                }
+            }
+        }
+        let (Some(pool), Some(tenant), false) =
+            (&self.event_log_pool, self.event_log_tenant_id, missing.is_empty())
+        else {
+            return audits;
+        };
+        let lookup = async {
+            let mut held = crate::ledger_connection::LedgerConnection::new(pool.acquire().await?);
+            let rows: Vec<(String, String)> = sqlx::query_as(TECH_STOP_AUDITS)
+                .bind(tenant)
+                .bind(&missing)
+                .fetch_all(held.connection())
+                .await?;
+            held.finished = true;
+            Ok::<_, sqlx::Error>(rows)
+        };
+        let rows =
+            match tokio::time::timeout(crate::balance_snapshot::CLIENT_DEADLINE, lookup).await {
+                Ok(Ok(rows)) => rows,
+                Ok(Err(error)) => {
+                    warn!(%error, "failed to read technical stop audits for /status");
+                    return audits;
+                },
+                Err(_) => {
+                    warn!("technical stop audits for /status passed the client deadline");
+                    return audits;
+                },
+            };
+        let mut cache = self.tech_stop_audits.write().await;
+        for (stream, payload) in rows {
+            let Some(id) = stream
+                .strip_prefix("position:")
+                .and_then(|id| id.parse::<robson_domain::PositionId>().ok())
+            else {
+                continue;
+            };
+            let Some(audit) = serde_json::from_str(&payload).ok().and_then(|payload| {
+                crate::position_manager::TechStopAuditSummary::from_event_payload(&payload)
+            }) else {
+                continue;
+            };
+            cache.insert(id, audit.clone());
+            audits.insert(id, audit);
+        }
+        audits
+    }
+
     /// A pending approval's summary and reservation term on a balance
     /// account: its cost-priced planned risk, else its stop distance times
     /// its quantity, kept exact; one without a stop refuses (its reservation
@@ -545,7 +759,7 @@ impl<E: robson_exec::ExchangePort + 'static, S: robson_store::Store + 'static>
 
 #[cfg(test)]
 #[path = "balance_budget_pg_tests.rs"]
-mod pg_tests;
+pub(crate) mod pg_tests;
 
 #[cfg(test)]
 mod tests {

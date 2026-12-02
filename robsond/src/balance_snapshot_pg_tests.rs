@@ -357,7 +357,7 @@ impl Rig {
     /// sold at 120 (fee 1), 7 held; with the version bump its writers make,
     /// in one transaction. It moves the realized net, unrealized value,
     /// marked inventory, latent and legs at once.
-    async fn add_traded_leg(&self) -> Result<()> {
+    pub(crate) async fn add_traded_leg(&self) -> Result<()> {
         let (position, admission) = (Uuid::now_v7(), Uuid::now_v7());
         let at = |day: u32| Utc.with_ymd_and_hms(2026, 12, day, 12, 0, 0).unwrap();
         let scope = &self.accounting.account_scope;
