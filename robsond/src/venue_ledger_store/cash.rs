@@ -24,7 +24,7 @@ use super::{
 };
 
 #[cfg(test)]
-pub(super) mod pg_tests;
+pub(crate) mod pg_tests;
 // 8l-5's re-anchor: composed at 5a with PS-5b's ACCOUNT reads.
 #[cfg_attr(not(test), allow(dead_code, reason = "8l-5: composed at 5a"))]
 pub(crate) mod reanchor;
@@ -86,6 +86,9 @@ pub struct CashState {
     /// The current expected cash has an observed anchor and a ledger-sized
     /// value.
     pub defined_now: bool,
+    /// `E(now)` itself when defined (8l-8a2's `/status` figure, DESIGN-r6
+    /// §4.2); the same statement, read by no validity rule.
+    pub expected_now: Option<Decimal>,
     /// V5's clause: an open missing discrepancy with a clean sighting below
     /// −0.01.
     pub open_missing: bool,
@@ -125,6 +128,7 @@ pub async fn read_cash_state(
         },
         impaired_now: flag(&row, "impaired_now")?,
         defined_now: flag(&row, "defined_now")?,
+        expected_now: row.try_get("expected_now").map_err(backend)?,
         open_missing: flag(&row, "open_missing")?,
         missing_before_t: flag(&row, "missing_before")?,
         withdrawal_fence: flag(&row, "withdrawal_fence")?,

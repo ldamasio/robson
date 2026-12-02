@@ -51,6 +51,8 @@ WITH legs AS MATERIALIZED (
     FROM public.order_intents i
     WHERE (i.tenant_id, i.venue_id) = ($1, $2) AND i.kind <> 'cancel'
       AND NOT i.not_sent AND i.venue_outcome IS DISTINCT FROM 'rejected'
+      -- 8l-8a2 (DESIGN-r6 D3'): this process's proven-unsent set, empty here; only the snapshot's own copy binds it.
+      AND NOT (i.intent_id = ANY(ARRAY[]::uuid[] /*proven_unsent*/))
       AND NOT EXISTS (SELECT 1 FROM public.venue_orders o
                       WHERE o.intent_id = i.intent_id AND o.owner = 'leg'
                         AND (o.tenant_id, o.venue_id, o.account_scope, o.position_id)

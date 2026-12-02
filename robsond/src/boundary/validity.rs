@@ -18,6 +18,12 @@ use crate::{
     },
 };
 
+/// FACTS's parts, which the balance snapshot (8l-8a2) composes into its own
+/// FACTS′ around the same final select.
+pub(crate) const FACTS_HEAD: &str = include_str!("validity_head.sql");
+pub(crate) const FACTS_DIGEST: &str = include_str!("digest.sql");
+pub(crate) const FACTS_TAIL: &str = include_str!("validity_tail.sql");
+
 const FACTS: &str = concat!(
     include_str!("validity_head.sql"),
     include_str!("digest.sql"),
@@ -46,7 +52,7 @@ pub(crate) struct Validity {
 }
 
 #[derive(sqlx::FromRow)]
-struct Facts {
+pub(crate) struct Facts {
     activation_month: Option<chrono::NaiveDate>,
     activation_basis: Option<Decimal>,
     snapshot_state: Option<String>,
@@ -62,7 +68,7 @@ struct Facts {
     suspended: bool,
 }
 
-fn qualify(
+pub(crate) fn qualify(
     facts: Facts,
     query: &SettlementQuery<'_>,
     settlement: SettlementBarrier,

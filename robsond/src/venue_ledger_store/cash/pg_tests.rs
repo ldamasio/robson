@@ -74,16 +74,16 @@ impl Fill<'static> {
 
 /// One tenant's balance-account venue: its version row, a process epoch, a
 /// clock sample, and one leg for leg-owned orders.
-pub(in crate::venue_ledger_store) struct Book {
-    pub(in crate::venue_ledger_store) tenant: Uuid,
-    pub(in crate::venue_ledger_store) scope: String,
+pub(crate) struct Book {
+    pub(crate) tenant: Uuid,
+    pub(crate) scope: String,
     pub(in crate::venue_ledger_store) sample: Uuid,
     pub(in crate::venue_ledger_store) epoch: Uuid,
     pub(super) leg: Uuid,
 }
 
 impl Book {
-    pub(in crate::venue_ledger_store) async fn new(pool: &PgPool) -> Result<Self> {
+    pub(crate) async fn new(pool: &PgPool) -> Result<Self> {
         let (tenant, epoch, sample) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         let (leg, admission, scope) = (Uuid::now_v7(), Uuid::now_v7(), format!("cash-{tenant}"));
         sqlx::query("INSERT INTO accounting_state (tenant_id,venue_id,budget_model) VALUES ($1,'binance:spot','net_from_start_non_expanding_v1')")
@@ -938,10 +938,7 @@ async fn impairment_spans_match_an_independent_oracle(pool: PgPool) -> Result<()
 /// discrepancy of 10 sightings, and an open missing discrepancy of 500
 /// sightings (-100). Shared with 8l-3b's writer bound. Returns the counts of
 /// fills, sightings, re-anchors, legs and intents.
-pub(in crate::venue_ledger_store) async fn bound_fixture(
-    pool: &PgPool,
-    book: &Book,
-) -> Result<(i64, i64, i64, i64, i64)> {
+pub(crate) async fn bound_fixture(pool: &PgPool, book: &Book) -> Result<(i64, i64, i64, i64, i64)> {
     let (tenant, scope, sample, epoch) = (book.tenant, &book.scope, book.sample, book.epoch);
     sqlx::raw_sql(&format!("
         CREATE TEMP TABLE g AS SELECT n, ('10000000-0000-0000-0000-'||lpad(n::text,12,'0'))::uuid AS p,

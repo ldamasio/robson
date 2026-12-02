@@ -21,7 +21,7 @@
 -- symbol). The venue's own order times are never selected.
 WITH legs AS MATERIALIZED (
     SELECT l.position_id, l.tenant_id, l.venue_id, l.account_scope, l.symbol, l.admission_intent_id,
-        l.gross_qty, l.consumed_cum, l.closed_at IS NOT NULL AS closed,
+        l.gross_qty, l.consumed_cum, l.cohort_month, l.closed_at IS NOT NULL AS closed,
         EXISTS (SELECT 1 FROM public.dust_ledger d
             WHERE (d.position_id, d.tenant_id, d.venue_id, d.account_scope, d.symbol)
                 = (l.position_id, l.tenant_id, l.venue_id, l.account_scope, l.symbol)) AS has_dust
@@ -29,7 +29,16 @@ WITH legs AS MATERIALIZED (
     WHERE (l.tenant_id, l.venue_id) = ($1, $2)
 ), proven AS MATERIALIZED (
     SELECT l.position_id,
-        l.gross_qty IS NULL AND l.consumed_cum = 0
+        -- 8l-8a2 (DESIGN-r6 §2.4): the durable proven-unsent admission, the exact precondition balance_leg_admit
+        -- (migration 36) requires to supersede it: never handed off, nothing acquired or consumed, no order of the
+        -- position, its own admission intent not_sent with no outcome, uncertainty or disposition.
+        (l.gross_qty IS NULL AND l.consumed_cum = 0 AND l.cohort_month IS NULL
+            AND NOT EXISTS (SELECT 1 FROM public.venue_orders o WHERE o.position_id = l.position_id)
+            AND EXISTS (SELECT 1 FROM public.order_intents i
+                WHERE i.intent_id = l.admission_intent_id AND i.kind = 'entry' AND i.position_id = l.position_id
+                    AND i.not_sent AND i.venue_outcome IS NULL AND i.uncertain_at IS NULL
+                    AND i.disposition_kind IS NULL))
+        OR (l.gross_qty IS NULL AND l.consumed_cum = 0
         AND EXISTS (SELECT 1 FROM public.venue_orders o
             WHERE (o.position_id, o.tenant_id, o.venue_id, o.account_scope, o.symbol, o.owner)
                     = (l.position_id, l.tenant_id, l.venue_id, l.account_scope, l.symbol, 'leg')
@@ -40,7 +49,7 @@ WITH legs AS MATERIALIZED (
                 AND (o.phase <> 'terminal' OR o.executed_cum <> 0
                     OR EXISTS (SELECT 1 FROM public.order_fills t
                         WHERE (t.venue_id, t.account_scope, t.symbol, t.exchange_order_id, t.tenant_id)
-                            = (o.venue_id, o.account_scope, o.symbol, o.exchange_order_id, o.tenant_id))))
+                            = (o.venue_id, o.account_scope, o.symbol, o.exchange_order_id, o.tenant_id)))))
             AS never_executed
     FROM legs l
     WHERE NOT l.closed OR NOT l.has_dust

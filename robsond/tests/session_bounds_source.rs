@@ -1179,7 +1179,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
     let cohort: Vec<&str> =
         tables.into_iter().filter(|table| naming(table).contains(cohort_sql)).collect();
     assert_eq!(cohort, ["dust_ledger"]);
-    assert_eq!(outside("read_cohort_net", "venue_ledger_store/trade_accounting"), none);
+    // 8l-8a2: the balance snapshot composes the cohort net, the valuation,
+    // the cash state and the barrier in its one REPEATABLE READ read.
+    let snapshot = only("balance_snapshot.rs");
+    assert_eq!(outside("read_cohort_net", "venue_ledger_store/trade_accounting"), snapshot);
     let dust_tables = |file: &str| {
         tables
             .into_iter()
@@ -1189,7 +1192,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(dust_tables(dust[0]), ["dust_ledger"]);
     assert_eq!(dust_tables(partition_sql), ["dust_ledger"]);
     assert_eq!(dust_tables(valuation_sql), ["dust_ledger"]);
-    assert_eq!(outside("read_valuation", "venue_ledger_store/valuation"), none);
+    assert_eq!(outside("read_valuation", "venue_ledger_store/valuation"), snapshot);
     assert_eq!(dust_tables(dust[1]), ["dust_ledger"]);
     assert_eq!(outside("DustWriter", "venue_ledger_store/dust"), none);
     assert_eq!(naming("INSERT INTO accounting_invalidations"), only(trades));
@@ -1199,6 +1202,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
         "boundary/context.rs",
         "boundary/validity.rs",
         "boundary/first_reset.rs",
+        "balance_snapshot.rs",
     ]
     .map(String::from)
     .into();
@@ -1255,7 +1259,8 @@ fn package5a_owners_stay_dormant_or_bounded() {
         naming("boundary_snapshot_revisions"),
         names(&[context, writes, validity, reset_guard, reset_view])
     );
-    assert_eq!(naming("boundary_carried_legs"), only(writes));
+    // 8l-8a2 (D2′): the balance snapshot only counts the month's carried legs.
+    assert_eq!(naming("boundary_carried_legs"), names(&[writes, "balance_snapshot.rs"]));
     assert_eq!(naming("boundary_reopenings"), none);
     assert_eq!(naming("write_completion("), names(&[completion, completion_writes]));
     assert_eq!(naming("write_snapshot_completion("), names(&[writes, boundary_completion]));
@@ -1338,7 +1343,11 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // 8l-8, 8n).
     assert_eq!(
         outside("read_settlement", "venue_ledger_store/settlement.rs"),
-        names(&["boundary/context.rs", "boundary/validity.rs"])
+        names(&[
+            "boundary/context.rs",
+            "boundary/validity.rs",
+            "balance_snapshot.rs"
+        ])
     );
     // 8l-3b's context read embeds the barrier (one statement, PLAN-r4 §6.4)
     // and its final qualification reads the marks; the writer is dormant.
@@ -1436,8 +1445,15 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // 5a: PS-5b's read owner implements 8p-4's mark venue (its boundary::
     // names are the seam's trait and failure type); nothing calls the mark
     // until 8p-5, and no other production text names the seam.
-    let users: BTreeSet<String> =
-        ["daemon.rs", "venue_clock_owner/reads.rs"].map(String::from).into();
+    // 8l-8a2: the balance snapshot composes 8p-8's validity facts and its
+    // qualification, and reuses the boundary's span and reset id.
+    let users: BTreeSet<String> = [
+        "daemon.rs",
+        "venue_clock_owner/reads.rs",
+        "balance_snapshot.rs",
+    ]
+    .map(String::from)
+    .into();
     assert_eq!(outside("boundary::", "boundary.rs"), users);
     assert_eq!(outside("MarkVenue", "boundary/"), only("venue_clock_owner/reads.rs"));
     assert_eq!(naming("mark::kline_at"), none);

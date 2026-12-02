@@ -234,6 +234,7 @@ fn cash(
     CashState {
         expected: ExpectedQuote { anchor, impaired, value },
         defined_now: !impaired && value.is_some(),
+        expected_now: None,
         impaired_now: false,
         open_missing: false,
         missing_before_t: false,

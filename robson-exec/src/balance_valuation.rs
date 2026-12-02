@@ -103,6 +103,10 @@ pub struct LegValue {
     pub latent: Option<Decimal>,
     pub in_flight: bool,
     pub unresolved: bool,
+    /// Proven never executed, not in flight and not unresolved: the leg
+    /// holds nothing and owes nothing, so the admission path neither
+    /// reserves for it nor counts it a duplicate (8l-8a2, DESIGN-r6 §2.4).
+    pub holds_nothing: bool,
     pub unrealized: Decimal,
     pub marked: Decimal,
 }
@@ -270,9 +274,20 @@ fn value_leg(
         latent,
         in_flight,
         unresolved,
+        holds_nothing: leg.never_executed && !in_flight && !unresolved,
         unrealized: unrealized.round(Round::Down).ok_or(LegRefusal::Unrepresentable)?,
         marked: marked.round(Round::Down).ok_or(LegRefusal::Unrepresentable)?,
     })
+}
+
+/// The exact sum of `values` rounded up once (8l-8b's reservation, DESIGN-r6
+/// §4.1): never below any sum of the same values rounded part by part.
+/// `None` when the sum is not representable.
+pub fn sum_rounded_up(values: &[Decimal]) -> Option<Decimal> {
+    values
+        .iter()
+        .fold(Ratio::zero(), |sum, v| sum.plus(&Ratio::of(*v)))
+        .round(Round::Up)
 }
 
 /// λ(t) for a held remainder `g` bought at `vwap`.
