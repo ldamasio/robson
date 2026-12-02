@@ -34,10 +34,12 @@
 //! transport is). Outside this module only the transport's signer, defined
 //! in `binance_rest.rs`, may name it; PS-5 names its owner here.
 //!
-//! `robsond`'s venue tests check the other half: the factory still refuses
+//! `robsond`'s venue tests check the other half: the generic factory refuses
 //! `binance_spot`, builds no spot venue, and builds no feed on the spot stream
-//! base. The bounded clock owner and receiver have a separate, exact
-//! allowance for one unsigned TIME request.
+//! base. 8m-6's sealed `VenueFactory::spot_selection` is the one production
+//! construction of a Spot venue, a non-trading one, and names the module's
+//! items in exactly its allowed lines here. The bounded clock owner and
+//! receiver have a separate, exact allowance for one unsigned TIME request.
 
 use std::{
     fs,
@@ -667,11 +669,29 @@ fn read_reference_lines(path: &Path) -> &'static [&'static str] {
     }
 }
 
+/// 8m-6's sealed constructor of the non-trading Spot daemon: exactly its
+/// import, its type and its three constructions, in the factory only. Its
+/// client closing and the daemon's construction are `robsond`'s PS-6 guards'.
+fn selection_reference_lines(path: &Path) -> &'static [&'static str] {
+    match path.to_str() {
+        Some("robsond/src/venue.rs") => &[
+            "use robson_connectors::binance::spot::{",
+            "BinanceSpotAdapter, BinanceSpotOhlcv, BinanceSpotTradeFeed,",
+            "pub type SpotDaemon = crate::Daemon<BinanceSpotAdapter, robson_store::MemoryStore>;",
+            "let venue = Arc::new(BinanceSpotAdapter::non_trading(Arc::clone(&client))?);",
+            "let ohlcv = Arc::new(BinanceSpotOhlcv::new(Arc::clone(&client))?);",
+            "let feed = Arc::new(BinanceSpotTradeFeed::new());",
+        ],
+        _ => &[],
+    }
+}
+
 fn strip_n5_references(path: &Path, text: &str) -> String {
     let mut allowed = [
         n5_reference_lines(path),
         detector_reference_lines(path),
         read_reference_lines(path),
+        selection_reference_lines(path),
     ]
     .concat();
     text.lines()
@@ -785,6 +805,22 @@ fn outside_spot_violations(path: &Path, text: &str, names: &[String]) -> Vec<Str
         found.push(format!("names {name}"));
     }
     found
+}
+
+/// The selection allowance clears exactly its lines in exactly the factory:
+/// the same lines elsewhere, or one more construction there, still violate.
+#[test]
+fn selection_allowance_admits_only_the_factory_s_lines() {
+    let names = spot_type_names();
+    let factory = Path::new("robsond/src/venue.rs");
+    let exact = selection_reference_lines(factory).join("\n");
+    assert!(outside_spot_violations(factory, &exact, &names).is_empty(), "{exact}");
+    let main = Path::new("robsond/src/main.rs");
+    assert!(!outside_spot_violations(main, &exact, &names).is_empty());
+    let more = format!("{exact}\nlet other = BinanceSpotAdapter::non_trading(client);");
+    assert!(!outside_spot_violations(factory, &more, &names).is_empty());
+    let legacy = format!("{exact}\nlet open = BinanceSpotAdapter::new(client);");
+    assert!(!outside_spot_violations(factory, &legacy, &names).is_empty());
 }
 
 #[test]

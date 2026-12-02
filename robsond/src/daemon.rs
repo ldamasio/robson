@@ -1050,6 +1050,13 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
         self.spot_reads.borrow().clone()
     }
 
+    /// The daemon's order journal, for tests outside this module (its gate's
+    /// refusal, its fence).
+    #[cfg(test)]
+    pub(crate) fn order_journal_for_test(&self) -> &Arc<OrderJournal> {
+        &self.order_journal
+    }
+
     /// Where a test sees [`Self::spot_reads`] published and withdrawn: an
     /// event, never a poll.
     #[cfg(all(test, feature = "postgres"))]
@@ -1252,6 +1259,9 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
             prepared = Box::pin(self.prepare_start(&journal, &stop)) => prepared?,
         };
 
+        // A non-trading start's API asks the stop itself when it cannot serve.
+        #[cfg(feature = "postgres")]
+        let stop_asker = stop.clone();
         // The stop runs beside everything below from here on. It cancels the
         // detectors through their token, never through the manager lock.
         let mut stopping = {
@@ -1287,33 +1297,37 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
         // refuses every mutation and its client every unbudgeted request. Its
         // reads are published until the stop, which owns its TIME owner and
         // joins the reads' slots, has its result.
-        // 8m-7: a cutover-mode start given fixture evidence also serves its
-        // certificate on the API until the stop's Closing. The stop joins
-        // that worker before the final journal flush.
+        // 8m-6: it serves the API in every mode, so the health probes, the
+        // GETs and F's recovery answer; the route policy refuses the rest by
+        // the gate's read-only reason. 8m-7: a cutover-mode start given its
+        // evidence also serves its certificate until the stop's Closing (the
+        // stop joins that worker before the final journal flush); without it
+        // the certificate routes answer 503.
         #[cfg(feature = "postgres")]
         if let Some(reads) = prepared_start.reads {
             self.spot_reads.send_replace(Some(reads));
-            if let Some(certificate) = prepared_start.certificate {
-                let asked = certificate.stop.clone();
-                let serving = self.start_api_server_until(shutdown.clone(), move |router| {
-                    router.layer(axum::Extension(certificate))
+            let asked = stop_asker.clone();
+            let certificate = prepared_start.certificate;
+            let serving =
+                self.start_api_server_until(shutdown.clone(), move |router| match certificate {
+                    Some(certificate) => router.layer(axum::Extension(certificate)),
+                    None => router,
                 });
-                match unless_stopped(serving, &mut stopping).await {
-                    Ok(Ok(addr)) => info!(%addr, "Cutover API listening"),
-                    // Nothing serves: the stop alone ends the start.
-                    Ok(Err(error)) => {
-                        error!(%error, "Cutover API not served; stopping");
-                        asked.ask_by(tokio::time::Instant::now(), "cutover_api_unavailable");
-                    },
-                    Err(stopped) => {
-                        self.spot_reads.send_replace(None);
-                        let report = stopped.map_err(|error| {
-                            DaemonError::Config(format!("The stop task ended abnormally: {error}"))
-                        })?;
-                        let _ = tokio::time::timeout_at(report.deadline, self.shutdown()).await;
-                        return Ok(());
-                    },
-                }
+            match unless_stopped(serving, &mut stopping).await {
+                Ok(Ok(addr)) => info!(%addr, "Non-trading API listening"),
+                // Nothing serves: the stop alone ends the start.
+                Ok(Err(error)) => {
+                    error!(%error, "Non-trading API not served; stopping");
+                    asked.ask_by(tokio::time::Instant::now(), "api_unavailable");
+                },
+                Err(stopped) => {
+                    self.spot_reads.send_replace(None);
+                    let report = stopped.map_err(|error| {
+                        DaemonError::Config(format!("The stop task ended abnormally: {error}"))
+                    })?;
+                    let _ = tokio::time::timeout_at(report.deadline, self.shutdown()).await;
+                    return Ok(());
+                },
             }
             let stopped = stopping.await;
             self.spot_reads.send_replace(None);

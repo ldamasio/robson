@@ -20,6 +20,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+#[cfg(feature = "postgres")]
+use robson_connectors::binance::spot::{
+    BinanceSpotAdapter, BinanceSpotOhlcv, BinanceSpotTradeFeed,
+};
 use robson_connectors::{
     binance::usdm::{BinanceExchangeAdapter, BinanceOhlcvAdapter, BinanceUsdmTradeFeed},
     BinanceRestClient,
@@ -300,6 +304,13 @@ impl VenueFactory {
                     ));
                 },
             },
+            VenueSelection::BinanceSpot => {
+                return Err(DaemonError::Config(
+                    "ROBSON_VENUE=binance_spot starts only through VenueFactory::spot_selection, \
+                     as a non-trading daemon. Refusing to start on any other venue."
+                        .to_string(),
+                ));
+            },
             VenueSelection::Stub => {
                 if config.environment == Environment::Production {
                     return Err(DaemonError::Config(
@@ -385,6 +396,69 @@ fn build_stub(market_data: Arc<dyn TradeFeedPort>) -> VenueParts {
         credential: None,
         funding_recovery: None,
     }
+}
+
+/// The daemon of `ROBSON_VENUE=binance_spot` (ADR-0056 step 8m-6): Binance
+/// Spot on a balance account, a non-trading start whose gate refuses every
+/// venue mutation. Trading Spot is 8o's.
+#[cfg(feature = "postgres")]
+pub type SpotDaemon = crate::Daemon<BinanceSpotAdapter, robson_store::MemoryStore>;
+
+#[cfg(feature = "postgres")]
+impl VenueFactory {
+    /// Build the non-trading Spot daemon of `ROBSON_VENUE=binance_spot` on
+    /// `pool` (8m-6; PS PLAN-r4 §11). The one place a production Spot venue
+    /// is built, in one body: the client is closed by the adapter's
+    /// non-trading constructor before anything else wraps it, the chart
+    /// history and the daemon take that same client, and nothing returns it.
+    /// An identity that is not Binance mainnet production is refused.
+    pub fn spot_selection(config: Config, pool: Arc<sqlx::PgPool>) -> DaemonResult<SpotDaemon> {
+        if config.venue != VenueSelection::BinanceSpot {
+            return Err(DaemonError::Config(
+                "VenueFactory::spot_selection needs ROBSON_VENUE=binance_spot".to_string(),
+            ));
+        }
+        let client = spot_client(&config)?;
+        let venue = Arc::new(BinanceSpotAdapter::non_trading(Arc::clone(&client))?);
+        let ohlcv = Arc::new(BinanceSpotOhlcv::new(Arc::clone(&client))?);
+        let feed = Arc::new(BinanceSpotTradeFeed::new());
+        info!("Exchange: Binance Spot (non-trading)");
+        crate::Daemon::non_trading_spot(config, venue, feed, ohlcv, None, pool, client)
+    }
+}
+
+/// The Spot client of [`VenueFactory::spot_selection`]: Binance mainnet in
+/// production only (the Spot adapter refuses a testnet client; step 8 has no
+/// Spot testnet). A `crash-points` build, which never runs in production,
+/// may instead name a loopback harness venue.
+#[cfg(feature = "postgres")]
+fn spot_client(config: &Config) -> DaemonResult<Arc<BinanceRestClient>> {
+    let refused = |rule: &str| {
+        DaemonError::Config(format!(
+            "ROBSON_VENUE=binance_spot requires {rule}. Refusing to start on any other venue."
+        ))
+    };
+    let (Some(api_key), Some(api_secret)) =
+        (config.binance.api_key.clone(), config.binance.api_secret.clone())
+    else {
+        return Err(refused("Binance credentials"));
+    };
+    #[cfg(feature = "crash-points")]
+    if let Ok(base_url) = std::env::var(robson_exec::crash_points::VENUE_URL_ENV) {
+        if config.environment == Environment::Production {
+            return Err(refused("no harness venue in production"));
+        }
+        return Ok(Arc::new(BinanceRestClient::with_harness_base_url(
+            base_url, api_key, api_secret,
+        )));
+    }
+    if config.binance.use_testnet {
+        return Err(refused("mainnet: the Spot testnet is not supported"));
+    }
+    if config.environment != Environment::Production {
+        return Err(refused("ROBSON_ENV=production"));
+    }
+    Ok(Arc::new(BinanceRestClient::new(api_key, api_secret)))
 }
 
 /// Where an older unfinished funding saga is recovered when `venue` has no
@@ -535,28 +609,29 @@ mod tests {
         assert!(error.contains("ROBSON_VENUE=stub"), "{error}");
     }
 
-    /// ADR-0056 step 8 stays unselectable until its activation (8o):
-    /// `binance_spot` is refused before the factory, and no selection the
-    /// factory takes, with any credentials in any environment, builds a spot
-    /// venue or route, a one-attempt venue, or a feed on any base but USD-M's
-    /// and the stub's. Every case is built or refused exactly as the factory's
-    /// rules say, so no regression hides as a skipped case. The connector side
-    /// checks that nothing outside it names the spot module
-    /// (`inertness_tests.rs`).
+    /// ADR-0056 step 8m-6: `binance_spot` is built only by the sealed
+    /// [`VenueFactory::spot_selection`], as a non-trading daemon. The generic
+    /// factory refuses it, and no selection it takes, with any credentials in
+    /// any environment, builds a spot venue or route, a one-attempt venue, or a
+    /// feed on any base but USD-M's and the stub's. Every case is built or
+    /// refused exactly as the factory's rules say, so no regression hides as a
+    /// skipped case. The connector side checks that nothing else outside it
+    /// names the spot module (`inertness_tests.rs`).
     #[test]
-    fn no_selection_builds_a_spot_venue() {
-        let refused = VenueSelection::parse(Some("binance_spot")).unwrap_err().to_string();
-        assert!(refused.contains("ROBSON_VENUE=binance_spot"), "{refused}");
-
+    fn only_the_sealed_constructor_builds_a_spot_venue() {
         use Environment::{Development, Production, Test};
         for selection in [
             VenueSelection::Unset,
             VenueSelection::BinanceUsdm,
             VenueSelection::Stub,
+            VenueSelection::BinanceSpot,
         ] {
             // A new selection fails to compile here, so this test is revisited.
             match selection {
-                VenueSelection::Unset | VenueSelection::BinanceUsdm | VenueSelection::Stub => {},
+                VenueSelection::Unset
+                | VenueSelection::BinanceUsdm
+                | VenueSelection::Stub
+                | VenueSelection::BinanceSpot => {},
             }
             let mut built = 0;
             for credentials in [false, true] {
@@ -575,6 +650,7 @@ mod tests {
                                 credentials && (use_testnet || environment == Production)
                             },
                             VenueSelection::Stub => environment != Production,
+                            VenueSelection::BinanceSpot => false,
                         };
                         let parts = match (VenueFactory::build(&config), expected) {
                             (Ok(parts), true) => parts,
@@ -611,8 +687,89 @@ mod tests {
                     }
                 }
             }
-            // Not vacuous: every selection builds a venue somewhere.
-            assert!(built > 0, "{selection:?} built nothing");
+            // Not vacuous: every generic selection builds a venue somewhere;
+            // Spot never does here.
+            if selection == VenueSelection::BinanceSpot {
+                assert_eq!(built, 0);
+                let error = refused(&config(selection, true, false, Production));
+                assert!(error.contains("VenueFactory::spot_selection"), "{error}");
+            } else {
+                assert!(built > 0, "{selection:?} built nothing");
+            }
+        }
+    }
+
+    /// A pool that is never connected: construction must not need one.
+    #[cfg(feature = "postgres")]
+    fn unconnected() -> Arc<sqlx::PgPool> {
+        Arc::new(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://robson@127.0.0.1:9/none")
+                .unwrap(),
+        )
+    }
+
+    #[cfg(feature = "postgres")]
+    fn spot_config(credentials: bool, use_testnet: bool, environment: Environment) -> Config {
+        let mut config = config(VenueSelection::BinanceSpot, credentials, use_testnet, environment);
+        config.projection.tenant_id = Some(uuid::Uuid::from_u128(0x5b07));
+        config
+    }
+
+    /// ADR-0056 step 8m-6: only Binance mainnet in production builds the
+    /// Spot daemon, and what it builds is the non-trading one: `binance:spot`
+    /// on a balance account with every venue mutation refused.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn the_production_identity_is_mainnet_production_only() {
+        use Environment::{Development, Production, Test};
+        for (credentials, use_testnet, environment) in [
+            (false, false, Production),
+            (true, true, Production),
+            (true, false, Development),
+            (true, false, Test),
+        ] {
+            let case = format!("{credentials} {use_testnet} {environment:?}");
+            let built = VenueFactory::spot_selection(
+                spot_config(credentials, use_testnet, environment),
+                unconnected(),
+            );
+            match built {
+                Err(DaemonError::Config(reason)) => {
+                    assert!(
+                        reason.contains("ROBSON_VENUE=binance_spot requires"),
+                        "{case}: {reason}"
+                    )
+                },
+                Err(other) => panic!("{case}: {other}"),
+                Ok(_) => panic!("{case}: built a Spot daemon"),
+            }
+        }
+        let daemon =
+            VenueFactory::spot_selection(spot_config(true, false, Production), unconnected())
+                .expect("mainnet production builds the non-trading daemon");
+        assert_eq!(
+            daemon.order_journal_for_test().gate().read_only(),
+            Some(robson_exec::gate::ReadOnlyReason::NonTrading)
+        );
+    }
+
+    /// Only `ROBSON_VENUE=binance_spot` reaches the sealed constructor.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn the_sealed_constructor_refuses_any_other_selection() {
+        for selection in [
+            VenueSelection::Unset,
+            VenueSelection::BinanceUsdm,
+            VenueSelection::Stub,
+        ] {
+            let mut config = spot_config(true, false, Environment::Production);
+            config.venue = selection;
+            let refused = VenueFactory::spot_selection(config, unconnected());
+            assert!(
+                matches!(&refused, Err(DaemonError::Config(r)) if r.contains("needs ROBSON_VENUE=binance_spot")),
+                "{selection:?}"
+            );
         }
     }
 

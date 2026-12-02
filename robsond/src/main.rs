@@ -42,6 +42,7 @@ use robson_exec::venue::{AccountKind, AccountPort as _};
 use robsond::db_session::{self, SessionBounds};
 use robsond::{
     exit_code_for_daemon_error, stop::StopRequest, Config, Daemon, DaemonResult, VenueFactory,
+    VenueSelection,
 };
 use tracing::info;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
@@ -133,6 +134,12 @@ async fn async_main(stop: StopRequest) -> anyhow::Result<()> {
         "Robson v2 Daemon"
     );
 
+    // ADR-0056 step 8m-6: `binance_spot` starts only as a non-trading daemon
+    // on a balance account's database, through its one sealed constructor.
+    if config.venue == VenueSelection::BinanceSpot {
+        return spot_selection(config, stop).await;
+    }
+
     // Build the venue selected by ROBSON_VENUE; a selection that cannot be
     // honoured is a startup error (ADR-0056 §3).
     let parts = VenueFactory::build(&config)?;
@@ -192,6 +199,47 @@ async fn async_main(stop: StopRequest) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// `ROBSON_VENUE=binance_spot` (ADR-0056 step 8m-6): the tenant and the
+/// database first, with nothing connected when either is missing; then the
+/// balance account's bounded pool, under the same stop as every start; then
+/// the sealed constructor, which refuses any identity but Binance mainnet in
+/// production before an epoch, a write or a venue request.
+#[cfg(feature = "postgres")]
+async fn spot_selection(config: Config, stop: StopRequest) -> anyhow::Result<()> {
+    let (Some(database_url), Some(tenant_id)) =
+        (config.projection.database_url.clone(), config.projection.tenant_id)
+    else {
+        return Err(robsond::DaemonError::Config(
+            "ROBSON_VENUE=binance_spot requires DATABASE_URL and the tenant".to_string(),
+        )
+        .into());
+    };
+    info!(%tenant_id, "Binance Spot selected: non-trading start on a balance account");
+    let pool = tokio::select! {
+        biased;
+        _ = stop.asked() => {
+            tracing::warn!(
+                cause = stop.cause(),
+                "Stop requested before the start completed: nothing started, no marker written"
+            );
+            return Ok(());
+        },
+        connected = connect_database(&database_url, AccountKind::BalanceAccount) => connected?,
+    };
+    let daemon = VenueFactory::spot_selection(config, Arc::new(pool))?;
+    map_daemon_result(daemon.run_until(stop).await)
+}
+
+/// A build without PostgreSQL has no balance account: `binance_spot` is
+/// refused before anything starts.
+#[cfg(not(feature = "postgres"))]
+async fn spot_selection(_config: Config, _stop: StopRequest) -> anyhow::Result<()> {
+    Err(robsond::DaemonError::Config(
+        "ROBSON_VENUE=binance_spot requires a build with PostgreSQL".to_string(),
+    )
+    .into())
 }
 
 /// Connect to PostgreSQL and check the schema is ready. The first connection

@@ -4,8 +4,9 @@ use super::*;
 
 /// PS-2a's non-trading budget bootstrap (its connection owner is allowed
 /// above), the budget it builds, PS-3's TIME owner on it and PS-5b's reads
-/// are composed only by the daemon's non-trading start (PS-6), which `main`
-/// does not build.
+/// are composed only by the daemon's non-trading start (PS-6). Since 8m-6
+/// `main` builds that daemon only through the factory's sealed
+/// `VenueFactory::spot_selection`, the one caller of its constructor.
 #[test]
 fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
     let sources = production_sources();
@@ -21,7 +22,7 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
         (".time_owner()", &[clock]),
         ("ClockOwner::non_trading(", &[daemon]),
         ("SpotReads::new(", &[daemon]),
-        ("non_trading_spot(", &[daemon]),
+        ("non_trading_spot(", &[daemon, "venue.rs"]),
     ] {
         let outside: BTreeSet<&str> = sources
             .iter()
@@ -31,6 +32,24 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
             .collect();
         assert!(outside.is_empty(), "{needle} reached from {outside:?}");
     }
+    // 8m-6, exact tokens checked apart: the constructor is defined only in
+    // the daemon and called once, by the sealed factory in `venue.rs`; the
+    // factory is called once, by `main`. No other file calls either.
+    let count = |needle: &str| -> Vec<(String, usize)> {
+        sources
+            .iter()
+            .map(|s| (s.file.clone(), s.text.matches(needle).count()))
+            .filter(|(_, n)| *n > 0)
+            .collect()
+    };
+    let once = |file: &str| vec![(file.to_string(), 1)];
+    assert_eq!(count("pub fn non_trading_spot("), once(daemon));
+    assert_eq!(count("Daemon::non_trading_spot("), once("venue.rs"));
+    assert_eq!(count("VenueFactory::spot_selection("), once("main.rs"));
+    assert_eq!(count("pub fn spot_selection("), once("venue.rs"));
+    let sealed = squeeze(&function(&source("venue.rs"), "pub fn spot_selection("));
+    assert!(sealed.contains("crate::Daemon::non_trading_spot("), "{sealed}");
+    assert_eq!(unclosed_spot_clients(&sealed), Vec::<String>::new(), "{sealed}");
     let owner = source("venue_clock_owner.rs");
     assert_eq!(owner.matches(".time_owner()").count(), 1, "{owner}");
     // PS-6's order, once each, in one function: the budget, the owner on it,
@@ -83,17 +102,19 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
     assert!(labelled < evidence && evidence < mode && mode < context);
     assert!(context < composed && composed < service);
 
-    // Non-trading starts publish their reads until the stop. The optional
-    // local certificate is the only reason for that branch to mount an API.
+    // Non-trading starts publish their reads until the stop and serve the
+    // API in every mode (8m-6); a certificate service, when built, is only an
+    // extension of that router.
     let run = squeeze(&function(&text, "pub async fn run_until("));
     let start = at(&run, "ifletSome(reads)=prepared_start.reads{");
     let trading = at(&run, "journal.acquire(OperationKind::Startup)");
     let non_trading = &run[start..trading];
     let sequence = [
         "self.spot_reads.send_replace(Some(reads));",
-        "ifletSome(certificate)=prepared_start.certificate{",
+        "letcertificate=prepared_start.certificate;",
         "self.start_api_server_until(shutdown.clone(),",
-        "router.layer(axum::Extension(certificate))",
+        "Some(certificate)=>router.layer(axum::Extension(certificate)),None=>router,",
+        "asked.ask_by(tokio::time::Instant::now(),\"api_unavailable\");",
         "letstopped=stopping.await;self.spot_reads.send_replace(None);",
     ];
     assert!(
@@ -213,6 +234,11 @@ fn ps6_a_non_trading_daemon_is_closed_owned_and_never_trading() {
          let ohlcv = BinanceSpotOhlcv::new(client.clone())?;\n\
          Daemon::non_trading_spot(config, venue, feed, ohlcv, None, pool, client,)";
     assert_eq!(unclosed_spot_clients(accepted), Vec::<String>::new());
+    // 8m-6's real shape, in the factory's sealed constructor.
+    let built = "let venue = Arc::new(BinanceSpotAdapter::non_trading(Arc::clone(&client))?);\n\
+         let ohlcv = Arc::new(BinanceSpotOhlcv::new(Arc::clone(&client))?);\n\
+         crate::Daemon::non_trading_spot(config, venue, feed, ohlcv, None, pool, client)";
+    assert_eq!(unclosed_spot_clients(built), Vec::<String>::new());
     for refused in [
         "BinanceSpotAdapter::new(client)",
         "SpotRestReader::new(Arc::clone(&client))",
@@ -220,6 +246,11 @@ fn ps6_a_non_trading_daemon_is_closed_owned_and_never_trading() {
          Daemon::non_trading_spot(c, v, f, o, None, p, other)",
         "BinanceSpotAdapter::non_trading(closed); BinanceSpotOhlcv::new(Arc::new(open))",
         "BinanceSpotAdapter::non_trading(closed); Daemon::non_trading_spot(c, v, f, o, None, p)",
+        // The different-client mutants of the factory's shape.
+        "BinanceSpotAdapter::non_trading(Arc::clone(&client));\n\
+         crate::Daemon::non_trading_spot(config, venue, feed, ohlcv, None, pool, other)",
+        "BinanceSpotAdapter::non_trading(Arc::clone(&client));\n\
+         BinanceSpotOhlcv::new(Arc::clone(&other))",
     ] {
         assert!(!unclosed_spot_clients(refused).is_empty(), "{refused}");
     }
