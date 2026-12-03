@@ -110,6 +110,13 @@ const VIEW: &str = "WITH m AS (SELECT EXISTS (SELECT 1 FROM public.monthly_state
 /// of tenant $1's stream $2. Sent after the accounting step, which a
 /// suspension's writer also takes, so one committed by any process before
 /// the step is seen and one committed after it waits.
+/// C-3 §1.7 with no accounting row (before the first cutover creates it):
+/// the accounting step serializes nothing, so the zero reset waits for any
+/// uncommitted suspension insert (its `ROW EXCLUSIVE`) and holds back new
+/// ones until it ends; its next statement then sees what committed.
+pub(crate) const SUSPENSIONS_SERIALIZED: &str =
+    "LOCK TABLE public.stream_suspensions IN SHARE MODE";
+
 const OPEN: &str = "SELECT NOT EXISTS (SELECT 1 FROM public.stream_suspensions \
     WHERE tenant_id = $1 AND stream_key = $2 AND cleared_at IS NULL)";
 
@@ -266,6 +273,7 @@ pub(crate) async fn zero_reset(
         let mut held = LedgerConnection::new(pool.acquire().await?);
         let (mut tx, token) = begin(&mut held).await?;
         accounting.advance_participating(&mut tx, &token).await?;
+        sqlx::query(SUSPENSIONS_SERIALIZED).execute(&mut *tx).instrument(io(1)).await?;
         let open: bool = sqlx::query_scalar(OPEN)
             .bind(accounting.tenant_id)
             .bind(key_name.as_str())

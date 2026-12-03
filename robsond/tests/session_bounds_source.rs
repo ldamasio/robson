@@ -1417,16 +1417,21 @@ fn package5a_owners_stay_dormant_or_bounded() {
     .into();
     assert_eq!(outside("projector_step(", "balance_accounting.rs"), steps);
     // C-3: the boundary recalibration's guarded apply is the second keyed
-    // caller, on its owned connection: the key and its accounting step
-    // first, then the guard, the write, the receipt, the COMMIT.
+    // caller, on the connection it acquires itself: the key and its
+    // accounting step (refused without the accounting row) first, then the
+    // guard, the write, the receipt, the COMMIT.
     let keyed: BTreeSet<String> =
         ["boundary/publication.rs", "cutover_tx/tx2.rs"].map(String::from).into();
     assert_eq!(naming("apply_capital_base_recalibration_participating("), keyed);
     let recal = squeeze(&function(&source("boundary/publication.rs"), "async fn guarded_apply("));
     let recal_at = |needle: &str| recal.find(needle).unwrap_or_else(|| panic!("{needle}: {recal}"));
     let order = [
-        recal_at("let(muttx,key)=begin(held).await?;"),
-        recal_at("accounting.advance_participating(&muttx,&key).await?;"),
+        recal_at("letmutheld=LedgerConnection::new(pool.acquire().await?);"),
+        recal_at("let(muttx,key)=begin(&mutheld).await?;"),
+        recal_at(
+            "accounting.advance_participating(&muttx,&key).await?\
+             .ok_or(AccountingRefusal::NoAccountingRow)?;",
+        ),
         recal_at("sqlx::query(APPLY_GUARD)"),
         recal_at("apply_capital_base_recalibration_participating(&muttx,&key,envelope).await?;"),
         recal_at("sqlx::query(RECEIPT)"),

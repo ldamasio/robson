@@ -1302,8 +1302,10 @@ fn every_projector_caller_on_a_balance_daemon_passes_its_context() {
             "apply_capital_base_recalibration_participating(&mut tx, &key, &envelope) .await",
         ],
         &[
-            "let (mut tx, key) = begin(held).await?;",
-            "accounting.advance_participating(&mut tx, &key).await?;",
+            "let mut held = LedgerConnection::new(pool.acquire().await?);",
+            "let (mut tx, key) = begin(&mut held).await?;",
+            "accounting .advance_participating(&mut tx, &key) .await? \
+             .ok_or(AccountingRefusal::NoAccountingRow)?;",
             "apply_capital_base_recalibration_participating(&mut tx, &key, envelope).await?;",
         ],
     ];

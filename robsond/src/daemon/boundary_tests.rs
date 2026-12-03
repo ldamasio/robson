@@ -591,6 +591,11 @@ async fn traced<T>(proxy: &DbProxy, work: impl Future<Output = T>) -> (T, Vec<&'
                 "suspended"
             },
             sql if sql.starts_with("WITH s AS (") => "monthly",
+            // C-3 §1.7 without accounting rows: the zero reset's append and
+            // apply wait for uncommitted suspensions before their clause.
+            sql if sql.starts_with("LOCK TABLE") && sql.contains("stream_suspensions") => {
+                "serialize"
+            },
             _ => "other",
         })
         .collect();
@@ -679,6 +684,7 @@ async fn each_boundary_transaction_sends_its_planned_statements(pool: PgPool) {
         "key",
         "bump",
         "cas",
+        "serialize",
         "suspended",
         "view",
         "seq",
@@ -692,6 +698,7 @@ async fn each_boundary_transaction_sends_its_planned_statements(pool: PgPool) {
         "key",
         "bump",
         "cas",
+        "serialize",
         "monthly",
         "commit"
     ]);
@@ -704,6 +711,7 @@ async fn each_boundary_transaction_sends_its_planned_statements(pool: PgPool) {
         "key",
         "bump",
         "cas",
+        "serialize",
         "suspended",
         "view",
         "rollback"
@@ -733,6 +741,7 @@ async fn a_balance_poll_creates_the_partitions_once_per_month(pool: PgPool) {
         "bounds",
         "key",
         "bump",
+        "serialize",
         "suspended",
         "view",
         "seq",
@@ -742,7 +751,14 @@ async fn a_balance_poll_creates_the_partitions_once_per_month(pool: PgPool) {
         "commit",
     ];
     let apply = [
-        "fetch", "begin", "bounds", "key", "bump", "monthly", "commit",
+        "fetch",
+        "begin",
+        "bounds",
+        "key",
+        "bump",
+        "serialize",
+        "monthly",
+        "commit",
     ];
     let partitions = ["event_partitions", "snapshot_partitions"];
     assert_eq!(shape, [&partitions[..], &pending[..], &reset[..], &apply[..]].concat());
@@ -1106,16 +1122,16 @@ async fn each_boundary_statement_counts_under_its_operation(pool: PgPool) {
     let streams = EventStreams::default();
     let journal = OrderJournal::unpersisted();
     let reset = zero_reset(&proxied, &uncertified, &streams, &journal, january);
-    let owners = [("boundary_zero_reset", 12), ("boundary_apply", 8)];
+    let owners = [("boundary_zero_reset", 13), ("boundary_apply", 9)];
     let (applied, jobs, shape) = observed(&proxy, &probe, &owners, reset).await;
     assert!(applied.unwrap());
-    assert_eq!(shape.len(), 20, "{shape:?}");
+    assert_eq!(shape.len(), 22, "{shape:?}");
     assert_eq!(jobs, [
-        ("boundary_zero_reset", kinds(&shape[..12]), 12, false, false, 1),
-        ("boundary_apply", kinds(&shape[12..]), 8, false, false, 1),
+        ("boundary_zero_reset", kinds(&shape[..13]), 13, false, false, 1),
+        ("boundary_apply", kinds(&shape[13..]), 9, false, false, 1),
     ]);
     let reset = zero_reset(&proxied, &uncertified, &streams, &journal, january);
-    let owners = [("boundary_zero_reset", 8)];
+    let owners = [("boundary_zero_reset", 9)];
     let (applied, jobs, shape) = observed(&proxy, &probe, &owners, reset).await;
     assert!(!applied.unwrap());
     assert_eq!(shape, [
@@ -1124,18 +1140,19 @@ async fn each_boundary_statement_counts_under_its_operation(pool: PgPool) {
         "key",
         "bump",
         "cas",
+        "serialize",
         "suspended",
         "view",
         "rollback"
     ]);
-    assert_eq!(jobs, [("boundary_zero_reset", [6, 1, 0, 1], 8, false, false, 1)]);
+    assert_eq!(jobs, [("boundary_zero_reset", [7, 1, 0, 1], 9, false, false, 1)]);
     probe.release();
 }
 
 /// 8p-O: a balance account's poll counts each statement the proxy relays
 /// once: the tick's partitions, pending rows (six without a generation) and
 /// view (nine at a new month, scored eleven with its two nested operations),
-/// then the zero reset's append (nine) and apply (seven) under their own
+/// then the zero reset's append (twelve) and apply (eight) under their own
 /// roots; the next poll's tick seven.
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
@@ -1150,18 +1167,18 @@ async fn a_balance_poll_counts_each_statement_under_its_operation(pool: PgPool) 
 
     let owners = [
         ("boundary_tick", 9),
-        ("boundary_zero_reset", 11),
-        ("boundary_apply", 7),
+        ("boundary_zero_reset", 12),
+        ("boundary_apply", 8),
     ];
     let poll = Box::pin(daemon.poll_month_boundary(january));
     let (polled, jobs, shape) = observed(&proxy, &probe, &owners, poll).await;
     assert!(polled.unwrap());
-    assert_eq!(shape.len(), 27, "{shape:?}");
+    assert_eq!(shape.len(), 29, "{shape:?}");
     assert_eq!(&shape[..2], ["event_partitions", "snapshot_partitions"]);
     assert_eq!(jobs, [
         ("boundary_tick", kinds(&shape[..9]), 11, false, false, 1),
-        ("boundary_zero_reset", kinds(&shape[9..20]), 11, false, false, 1),
-        ("boundary_apply", kinds(&shape[20..]), 7, false, false, 1),
+        ("boundary_zero_reset", kinds(&shape[9..21]), 12, false, false, 1),
+        ("boundary_apply", kinds(&shape[21..]), 8, false, false, 1),
     ]);
     let later = january + chrono::Duration::seconds(60);
     let poll = Box::pin(daemon.poll_month_boundary(later));
@@ -1243,12 +1260,13 @@ async fn a_stalled_apply_leaves_its_tick_incomplete(pool: PgPool) {
     assert!(streams.is_suspended(JANUARY_STREAM));
     assert_eq!(probe.take_jobs(), [
         ("boundary_tick", [0, 0, 0, 0], 2, false, true, 2),
-        ("boundary_zero_reset", [8, 1, 0, 1], 10, false, false, 1),
+        ("boundary_zero_reset", [9, 1, 0, 1], 11, false, false, 1),
         ("boundary_apply", [1, 0, 0, 0], 1, false, false, 2),
     ]);
     let append = |kind: u64| ("boundary_zero_reset", kind);
     assert_eq!(probe.take_events(), [
         append(2),
+        append(1),
         append(1),
         append(1),
         append(1),

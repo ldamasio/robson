@@ -25,7 +25,9 @@
 use std::sync::{Mutex, PoisonError};
 
 use chrono::{DateTime, Datelike as _, NaiveDate, SubsecRound as _, Utc};
-use robson_eventlog::{append::append_event_tx, ActorType, EventEnvelope, EventLogError};
+use robson_eventlog::{
+    append::append_event_tx, certificate::Participating, ActorType, EventEnvelope, EventLogError,
+};
 use robson_exec::order_journal::OrderJournal;
 use robson_projector::apply::apply_capital_base_recalibration_participating;
 use rust_decimal::Decimal;
@@ -39,7 +41,7 @@ use super::{
     io, recal_command_id, reset_command_id, Failure, ENVELOPE,
 };
 use crate::{
-    balance_accounting::BalanceAccounting,
+    balance_accounting::{AccountingRefusal, BalanceAccounting},
     circuit_breaker::CircuitBreaker,
     event_bus::DaemonEvent,
     event_streams::{EventStreams, MONTH_STREAM_PREFIX},
@@ -886,8 +888,13 @@ async fn append_recal_transaction(
 ) -> Result<Appended, Failure> {
     let mut held = LedgerConnection::new(pool.acquire().await?);
     let (mut tx, key) = begin(&mut held).await?;
-    accounting.advance_participating(&mut tx, &key).await?;
-    let decided = guarded_recal(&mut tx, accounting, scope, recal).await?;
+    // A certified month has its accounting row (the cutover wrote it):
+    // without it the step would serialize nothing.
+    accounting
+        .advance_participating(&mut tx, &key)
+        .await?
+        .ok_or(AccountingRefusal::NoAccountingRow)?;
+    let decided = guarded_recal(&mut tx, &key, accounting, scope, recal).await?;
     match decided {
         Ok(_) => tx.commit().instrument(io(3)).await?,
         Err(_) => tx.rollback().instrument(io(4)).await?,
@@ -903,6 +910,7 @@ async fn append_recal_transaction(
 /// back; a database error is `Err`, and the connection is retired.
 async fn guarded_recal(
     tx: &mut Transaction<'_, Postgres>,
+    _key: &Participating,
     accounting: &BalanceAccounting,
     scope: &Scope<'_>,
     recal: &Recal<'_>,
@@ -1083,22 +1091,7 @@ pub(crate) async fn apply_recal(
 ) -> Result<(), Failure> {
     let mut failed_seq = None;
     let receipt = scope.receipt(target.event_id);
-    let work = async {
-        let mut held = LedgerConnection::new(pool.acquire().await?);
-        let fetch = sqlx::query_as::<_, EventEnvelope>(ENVELOPE).bind(target.event_id);
-        let envelope = fetch.fetch_one(held.connection()).instrument(io(1)).await?;
-        if envelope.stream_key != target.stream
-            || envelope.command_id != Some(scope.recal(target.revision))
-        {
-            held.finished = true;
-            return Ok(Err(Refusal::NotTheEvent(target.event_id)));
-        }
-        failed_seq = Some(envelope.seq);
-        let decided =
-            guarded_apply(&mut held, accounting, scope, target, &receipt, &envelope).await?;
-        held.finished = true;
-        Ok::<_, Failure>(decided)
-    };
+    let work = guarded_apply(pool, accounting, scope, target, &receipt, &mut failed_seq);
     match job(Job::BoundaryRecalApply, bounded(work)).await {
         Ok(applied) => Ok(applied?),
         Err(error) => {
@@ -1133,15 +1126,31 @@ pub(crate) async fn apply_recal(
 }
 
 async fn guarded_apply(
-    held: &mut LedgerConnection,
+    pool: &PgPool,
     accounting: &BalanceAccounting,
     scope: &Scope<'_>,
     target: &Target<'_>,
     receipt: &str,
-    envelope: &EventEnvelope,
+    failed_seq: &mut Option<i64>,
 ) -> Result<Result<(), Refusal>, Failure> {
-    let (mut tx, key) = begin(held).await?;
-    accounting.advance_participating(&mut tx, &key).await?;
+    let mut held = LedgerConnection::new(pool.acquire().await?);
+    let fetch = sqlx::query_as::<_, EventEnvelope>(ENVELOPE).bind(target.event_id);
+    let envelope = fetch.fetch_one(held.connection()).instrument(io(1)).await?;
+    if envelope.stream_key != target.stream
+        || envelope.command_id != Some(scope.recal(target.revision))
+    {
+        held.finished = true;
+        return Ok(Err(Refusal::NotTheEvent(target.event_id)));
+    }
+    *failed_seq = Some(envelope.seq);
+    let envelope = &envelope;
+    let (mut tx, key) = begin(&mut held).await?;
+    // A certified month has its accounting row (the cutover wrote it):
+    // without it the step would serialize nothing.
+    accounting
+        .advance_participating(&mut tx, &key)
+        .await?
+        .ok_or(AccountingRefusal::NoAccountingRow)?;
     let row = sqlx::query(APPLY_GUARD)
         .bind(accounting.tenant_id)
         .bind(scope.venue)
@@ -1158,10 +1167,12 @@ async fn guarded_apply(
         Ok(Verdict::Apply) => {},
         Ok(Verdict::Applied) => {
             tx.rollback().instrument(io(4)).await?;
+            held.finished = true;
             return Ok(Ok(()));
         },
         Err(refusal) => {
             tx.rollback().instrument(io(4)).await?;
+            held.finished = true;
             return Ok(Err(refusal));
         },
     }
@@ -1177,9 +1188,11 @@ async fn guarded_apply(
         .len();
     if written != 1 {
         tx.rollback().instrument(io(4)).await?;
+        held.finished = true;
         return Ok(Err(Refusal::Receipt(receipt.to_string())));
     }
     tx.commit().instrument(io(3)).await.map_err(CommitAnswer)?;
+    held.finished = true;
     Ok(Ok(()))
 }
 

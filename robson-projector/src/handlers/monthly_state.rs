@@ -213,6 +213,17 @@ async fn guarded_reset(
         .await?;
     let mut rollback_observation = RollbackObservation::new();
     step(&mut tx, Some(accounting)).await?;
+    if !landed {
+        // 8p-2's zero reset may run before any accounting row exists, when
+        // the step serializes nothing: wait for any uncommitted suspension
+        // and hold back new ones, so the clause below sees what committed.
+        sqlx::query("LOCK TABLE stream_suspensions IN SHARE MODE")
+            .execute(&mut *tx)
+            .instrument(
+                tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 1_u64),
+            )
+            .await?;
+    }
     let (open, written): (bool, i64) = sqlx::query_as(&statement)
         .bind(year)
         .bind(month)

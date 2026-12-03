@@ -205,6 +205,7 @@ fn recal_id(n: i32) -> Option<Uuid> {
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn recalibration_lands_once_per_revision(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     ensure!(rig.version(&pool).await? == 2);
     revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
@@ -237,6 +238,7 @@ async fn recalibration_lands_once_per_revision(pool: PgPool) -> Result<()> {
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn no_recalibration_when_the_base_already_matches(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     revise(&rig, &pool, 2, dec!(1805), dec!(0)).await?;
     let settled = everything(&rig, &pool).await?;
@@ -251,6 +253,7 @@ async fn no_recalibration_when_the_base_already_matches(pool: PgPool) -> Result<
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn append_for_a_stale_revision_writes_nothing(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
     let Step::AppendRecal { chain, .. } = step_now(&rig, &pool).await? else {
@@ -276,6 +279,7 @@ async fn append_for_a_stale_revision_writes_nothing(pool: PgPool) -> Result<()> 
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn recal_appended_before_a_crash_is_applied_on_restart(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
     recal_alone(&rig, &pool).await.unwrap();
@@ -299,6 +303,7 @@ async fn recal_appended_before_a_crash_is_applied_on_restart(pool: PgPool) -> Re
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_lost_recal_append_ack_is_resolved_by_the_next_view(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
     for sql in SLOW_COMMIT {
@@ -339,6 +344,7 @@ async fn a_lost_recal_append_ack_is_resolved_by_the_next_view(pool: PgPool) -> R
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_lost_recal_apply_ack_is_retired_and_confirmed(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
     recal_alone(&rig, &pool).await.unwrap();
@@ -389,6 +395,7 @@ async fn a_lost_recal_apply_ack_is_retired_and_confirmed(pool: PgPool) -> Result
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_definite_apply_failure_suspends_the_system_stream(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
     recal_alone(&rig, &pool).await.unwrap();
@@ -464,6 +471,7 @@ async fn zero_everything(pool: &PgPool, tenant: Uuid) -> Result<String> {
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_durable_suspension_stops_the_first_reset_append(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = Rig::new(&pool).await?;
     rig.complete(&pool, (0, 0, 0)).await?;
     suspend_durably(&pool, rig.tenant, JANUARY_STREAM).await?;
@@ -481,6 +489,7 @@ async fn a_durable_suspension_stops_the_first_reset_append(pool: PgPool) -> Resu
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_suspended_reset_apply_is_not_reported_as_foreign(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = Rig::new(&pool).await?;
     rig.complete(&pool, (0, 0, 0)).await?;
     rig.append_alone(&pool).await.unwrap();
@@ -501,6 +510,7 @@ async fn a_suspended_reset_apply_is_not_reported_as_foreign(pool: PgPool) -> Res
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_durable_suspension_stops_the_recalibration_append(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
     suspend_durably(&pool, rig.tenant, JANUARY_STREAM).await?;
@@ -515,6 +525,7 @@ async fn a_durable_suspension_stops_the_recalibration_append(pool: PgPool) -> Re
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_persisted_suspension_blocks_every_publication_after_restart(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
     recal_alone(&rig, &pool).await.unwrap();
@@ -537,6 +548,7 @@ async fn a_persisted_suspension_blocks_every_publication_after_restart(pool: PgP
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_durable_suspension_stops_the_zero_reset_append_and_apply(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let (tenant, accounting) = zero_rig(&pool).await?;
     suspend_durably(&pool, tenant, JANUARY_STREAM).await?;
     let settled = zero_everything(&pool, tenant).await?;
@@ -582,6 +594,7 @@ async fn a_durable_suspension_stops_the_zero_reset_append_and_apply(pool: PgPool
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_stale_apply_after_a_newer_publication_writes_nothing(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
     let a = recal_alone(&rig, &pool).await.unwrap();
@@ -619,69 +632,200 @@ async fn a_stale_apply_after_a_newer_publication_writes_nothing(pool: PgPool) ->
     Ok(())
 }
 
-/// Several processes (their own stream registries and locks) publish each
-/// revision at once. Whatever each one's outcome, the month never carries a
-/// base older than the pointer's predecessor, and at quiescence it carries
-/// exactly the pointer's, with its receipt.
-#[sqlx::test(migrations = "../migrations")]
-#[ignore = "requires DATABASE_URL"]
-async fn concurrent_publishers_converge_on_the_latest_revision(pool: PgPool) -> Result<()> {
-    let rig = reset_published(&pool).await?;
-    let mut previous = dec!(1805);
-    let revisions = [
-        (2, dec!(1790), dec!(1)),
-        (3, dec!(1700), dec!(4)),
-        (4, dec!(1699.5), dec!(2)),
-        (5, dec!(1500), dec!(9)),
-    ];
-    for (n, basis, risk) in revisions {
-        revise(&rig, &pool, n, basis, risk).await?;
-        let stop = std::sync::atomic::AtomicBool::new(false);
+/// A reproducible generator (xorshift64*) for the publication histories.
+struct Seeded(u64);
+
+impl Seeded {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// C-3 §2's property over a generated history (`seed`): six revisions with
+/// falling bases; in each step the revision is installed while one to four
+/// processes (their own stream registries and locks) publish, and at random
+/// a laggard re-applies the previous recalibration it captured before the
+/// step. The month's base never rises (it never takes a value older than the
+/// pointer); every refusal is a lost race; at quiescence the month carries
+/// exactly the pointer's tuple, every recalibration with its receipt.
+async fn converge(pool: &PgPool, seed: u64) -> Result<()> {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+    let mut rng = Seeded(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let rig = reset_published(pool).await?;
+    let mut basis = dec!(1805);
+    // The month's tuple by published revision: the reset's, then each one's.
+    let mut tuples = vec![(dec!(1805), dec!(0)), (dec!(1805), dec!(0))];
+    let lost_race = |error: &Failure| {
+        matches!(
+            error.downcast_ref::<Refusal>(),
+            Some(Refusal::Stale { .. } | Refusal::Duplicate | Refusal::Superseded(..))
+        )
+    };
+    for n in 2..=7 {
+        basis -= Decimal::from(1 + rng.below(60));
+        let risk = Decimal::from(rng.below(10));
+        let laggard = match rig.pointers(pool).await?.2 {
+            Some(pointer) if pointer > 1 && rng.below(2) == 0 => {
+                let event_id: Uuid = sqlx::query_scalar(
+                    "SELECT event_id FROM event_log WHERE tenant_id = $1 AND command_id = $2",
+                )
+                .bind(rig.tenant)
+                .bind(recal_id(pointer))
+                .fetch_one(pool)
+                .await?;
+                Some((pointer, event_id))
+            },
+            _ => None,
+        };
+        let publishers_now = 1 + rng.below(4);
+        let delays: Vec<Option<u64>> =
+            (0..4).map(|i| (i < publishers_now).then(|| rng.below(25))).collect();
+        let (install_after, laggard_after) = (rng.below(20), rng.below(30));
+        let stop = AtomicBool::new(false);
         let sampler = async {
             let mut seen = vec![];
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Some((base, _, _)) = fr::month_row(&pool).await? {
+            while !stop.load(Ordering::Relaxed) {
+                if let Some((base, _, _)) = fr::month_row(pool).await? {
                     seen.push(base);
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+                tokio::time::sleep(Duration::from_millis(2)).await;
             }
             Ok::<_, anyhow::Error>(seen)
         };
-        let at = later(i64::from(n));
+        let install = async {
+            tokio::time::sleep(Duration::from_millis(install_after)).await;
+            revise(&rig, pool, n, basis, risk).await
+        };
+        let shared = &rig;
+        let publisher = |delay: Option<u64>| async move {
+            let Some(delay) = delay else {
+                return None;
+            };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            Some(publish_at(shared, pool, later(i64::from(n))).await)
+        };
         let publishers = async {
-            // Each publisher on the heap: four at once overflow a test stack.
-            let results = tokio::join!(
-                Box::pin(publish_at(&rig, &pool, at)),
-                Box::pin(publish_at(&rig, &pool, at)),
-                Box::pin(publish_at(&rig, &pool, at)),
-                Box::pin(publish_at(&rig, &pool, at)),
+            let (a, b, c, d) = tokio::join!(
+                Box::pin(publisher(delays[0])),
+                Box::pin(publisher(delays[1])),
+                Box::pin(publisher(delays[2])),
+                Box::pin(publisher(delays[3])),
             );
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            [a, b, c, d]
+        };
+        let late = async {
+            let Some((pointer, event_id)) = laggard else {
+                return Ok::<_, anyhow::Error>(());
+            };
+            tokio::time::sleep(Duration::from_millis(laggard_after)).await;
+            let target = Target {
+                month: fr::january(),
+                stream: JANUARY_STREAM,
+                event_id,
+                revision: pointer,
+                predecessor: Tuple {
+                    reset_at: fr::stamp(),
+                    base: tuples[pointer as usize - 1].0,
+                    risk: tuples[pointer as usize - 1].1,
+                },
+                current: Tuple {
+                    reset_at: fr::stamp(),
+                    base: tuples[pointer as usize].0,
+                    risk: tuples[pointer as usize].1,
+                },
+            };
+            let (streams, journal) = registry();
+            let scope = scope();
+            let applied = apply_recal(
+                pool,
+                &rig.accounting,
+                &streams,
+                &journal,
+                &scope,
+                fr::command(),
+                &target,
+            );
+            if let Err(error) = applied.await {
+                ensure!(
+                    lost_race(&error)
+                        || matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Foreign)),
+                    "seed {seed}, revision {n}: the laggard: {error}"
+                );
+            }
+            ensure!(!streams.is_suspended(JANUARY_STREAM), "seed {seed}: a laggard suspended");
+            Ok(())
+        };
+        let work = async {
+            let results = tokio::join!(Box::pin(install), Box::pin(publishers), Box::pin(late));
+            stop.store(true, Ordering::Relaxed);
             results
         };
-        let (seen, results) = tokio::join!(sampler, publishers);
-        for result in [results.0, results.1, results.2, results.3] {
+        let (seen, (installed, published, laggard)) = tokio::join!(sampler, work);
+        installed?;
+        laggard?;
+        for result in published.into_iter().flatten() {
             if let Err(error) = result {
-                let lost_race = matches!(
-                    error.downcast_ref::<Refusal>(),
-                    Some(Refusal::Stale { .. } | Refusal::Duplicate | Refusal::Superseded(..))
-                );
-                ensure!(lost_race, "only a lost race refuses: {error}");
+                ensure!(lost_race(&error), "seed {seed}, revision {n}: {error}");
             }
         }
-        for base in seen? {
-            ensure!(base == previous || base == basis, "revision {n}: {base} is older");
+        let seen = seen?;
+        for pair in seen.windows(2) {
+            ensure!(pair[1] <= pair[0], "seed {seed}, revision {n}: the base rose {pair:?}");
         }
-        let settled = publish_at(&rig, &pool, later(i64::from(n) + 1)).await.unwrap();
-        let quiet = matches!(settled.outcome, Outcome::Reflected | Outcome::RecalHealed(_));
-        ensure!(quiet, "{settled:?}");
-        ensure!(fr::month_row(&pool).await? == month(basis, risk));
-        ensure!(rig.pointers(&pool).await?.2 == Some(n));
-        ensure!(receipt_count(&rig, &pool).await? == i64::from(n - 1));
-        previous = basis;
+        let mut quiet = None;
+        for at in 0..3 {
+            let settled = publish_at(&rig, pool, later(i64::from(n) + 1 + at)).await.unwrap();
+            if settled.outcome == Outcome::Reflected {
+                quiet = Some(settled);
+                break;
+            }
+        }
+        ensure!(quiet.is_some(), "seed {seed}, revision {n}: no quiescence");
+        ensure!(fr::month_row(pool).await? == month(basis, risk), "seed {seed}, revision {n}");
+        ensure!(rig.pointers(pool).await?.2 == Some(n), "seed {seed}, revision {n}");
+        let recalibrations = recals(&rig, pool).await?;
+        ensure!(receipt_count(&rig, pool).await? == recalibrations.len() as i64, "seed {seed}");
+        tuples.push((basis, risk));
     }
-    ensure!(recals(&rig, &pool).await?.len() == revisions.len(), "one per revision");
     Ok(())
+}
+
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn concurrent_publishers_converge_on_the_latest_revision(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
+    converge(&pool, 1).await
+}
+
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn concurrent_publishers_converge_seed_2(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
+    converge(&pool, 2).await
+}
+
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn concurrent_publishers_converge_seed_3(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
+    converge(&pool, 3).await
+}
+
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn concurrent_publishers_converge_seed_4(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
+    converge(&pool, 4).await
 }
 
 /// After a recalibration applied, another writer overwrites the base, or
@@ -690,6 +834,7 @@ async fn concurrent_publishers_converge_on_the_latest_revision(pool: PgPool) -> 
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_foreign_overwrite_after_a_recalibration_is_never_healed(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
     publish_at(&rig, &pool, later(1)).await.unwrap();
@@ -714,6 +859,7 @@ async fn a_foreign_overwrite_after_a_recalibration_is_never_healed(pool: PgPool)
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_foreign_writer_between_view_and_append_appends_nothing(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
     let Step::AppendRecal { revision, chain, .. } = step_now(&rig, &pool).await? else {
@@ -737,6 +883,7 @@ async fn a_foreign_writer_between_view_and_append_appends_nothing(pool: PgPool) 
 async fn repeated_polls_after_a_correction_never_restore_the_reset_basis(
     pool: PgPool,
 ) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
     publish_at(&rig, &pool, later(1)).await.unwrap();
@@ -753,6 +900,7 @@ async fn repeated_polls_after_a_correction_never_restore_the_reset_basis(
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn publication_past_a_foreign_reset_is_refused(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
     publish_at(&rig, &pool, later(1)).await.unwrap();
@@ -914,6 +1062,7 @@ async fn restore(pool: &PgPool, base: Decimal, risk: Decimal) -> Result<()> {
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_foreign_reset_at_the_reset_pointer_is_refused(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     for owed in [false, true] {
         if owed {
@@ -940,6 +1089,7 @@ async fn a_foreign_reset_at_the_reset_pointer_is_refused(pool: PgPool) -> Result
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_foreign_state_past_the_reset_pointer_is_refused(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
     publish_at(&rig, &pool, later(1)).await.unwrap();
@@ -968,6 +1118,7 @@ async fn a_foreign_state_past_the_reset_pointer_is_refused(pool: PgPool) -> Resu
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_broken_publication_chain_is_unbound(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
     publish_at(&rig, &pool, later(1)).await.unwrap();
@@ -1004,6 +1155,7 @@ async fn a_broken_publication_chain_is_unbound(pool: PgPool) -> Result<()> {
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_receipt_without_its_projection_never_lands(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
     recal_alone(&rig, &pool).await.unwrap();
@@ -1036,6 +1188,7 @@ async fn a_receipt_without_its_projection_never_lands(pool: PgPool) -> Result<()
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn heal_never_applies_a_suspended_system_stream(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let clear = "UPDATE stream_suspensions SET cleared_at = now() WHERE tenant_id = $1";
     let rig = Rig::new(&pool).await?;
     rig.complete(&pool, (0, 0, 0)).await?;
@@ -1071,6 +1224,7 @@ async fn heal_never_applies_a_suspended_system_stream(pool: PgPool) -> Result<()
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn replaying_the_boundary_events_changes_nothing(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = reset_published(&pool).await?;
     revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
     publish_at(&rig, &pool, later(1)).await.unwrap();
@@ -1123,5 +1277,227 @@ async fn replaying_the_boundary_events_changes_nothing(pool: PgPool) -> Result<(
         ensure!(!streams.is_suspended(JANUARY_STREAM));
         ensure!(everything(&rig, &pool).await? == settled);
     }
+    Ok(())
+}
+
+/// C-3 §1.7 with no accounting row (8p-2's zero reset before the first
+/// cutover writes one): the real suspension writer's insert is held open
+/// (a trigger sleeps 150 ms after it, under the reset's 300 ms lock
+/// timeout) while the zero reset runs. The reset waits
+/// for it on `SUSPENSIONS_SERIALIZED`, then its clause sees the committed
+/// suspension: nothing is appended. Without the lock the clause reads before
+/// the suspension commits and the reset lands beside it.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_suspension_committing_during_a_zero_reset_without_accounting_rows_stops_it(
+    pool: PgPool,
+) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
+    sqlx::query("SELECT create_event_log_partitions(3)").execute(&pool).await?;
+    let tenant = Uuid::now_v7();
+    let accounting = rowless(tenant);
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM accounting_state WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&pool)
+            .await?;
+    ensure!(rows == 0, "no accounting row");
+    let writer = slow_suspension(&pool, tenant).await?;
+    let (streams, journal) = registry();
+    let zero = super::super::super::zero_reset(&pool, &accounting, &streams, &journal, fr::now());
+    let refusal = reset_refused(zero.await);
+    ensure!(matches!(refusal, first_reset::Refusal::Suspended(_)), "{refusal}");
+    writer.await?.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM event_log WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(&pool)
+        .await?;
+    ensure!(events == 0, "the zero reset appended beside the suspension");
+    ensure!(fr::month_row(&pool).await?.is_none());
+    Ok(())
+}
+
+/// The real suspension writer (the journal backend's `record_suspension`)
+/// suspending January's system stream, its insert held open 150 ms by a
+/// trigger (under the boundary's 300 ms lock timeout); returned once the
+/// insert is running.
+async fn slow_suspension(
+    pool: &PgPool,
+    tenant: Uuid,
+) -> Result<tokio::task::JoinHandle<Result<(), robson_exec::order_journal::CommitFailure>>> {
+    use robson_exec::order_journal::{JournalBackend as _, StreamSuspensionRow};
+    for sql in [
+        "CREATE OR REPLACE FUNCTION slow_suspension() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_sleep(0.15); RETURN NULL; END $$",
+        "CREATE OR REPLACE TRIGGER slow_suspension AFTER INSERT ON stream_suspensions \
+         FOR EACH ROW EXECUTE FUNCTION slow_suspension()",
+    ] {
+        sqlx::query(sql).execute(pool).await?;
+    }
+    let backend = crate::order_journal_store::PgJournalBackend::new(pool, tenant);
+    let row = StreamSuspensionRow {
+        suspension_id: Uuid::now_v7(),
+        stream_key: JANUARY_STREAM.to_string(),
+        stream_kind: "system",
+        failed_seq: None,
+        month: Some(fr::january()),
+        error: "another process".to_string(),
+        epoch_id: None,
+        suspended_at: Utc::now(),
+    };
+    let writer = tokio::spawn(async move { backend.record_suspension(&row).await });
+    let inserting = "SELECT count(*) FROM pg_stat_activity \
+                     WHERE state = 'active' AND query LIKE '%INSERT INTO stream_suspensions%'";
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while sqlx::query_scalar::<_, i64>(inserting).fetch_one(pool).await? == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Ok::<_, sqlx::Error>(())
+    })
+    .await??;
+    Ok(writer)
+}
+
+/// A balance account with no accounting row (before the first cutover).
+fn rowless(tenant: Uuid) -> BalanceAccounting {
+    BalanceAccounting::for_daemon(
+        robson_exec::venue::AccountKind::BalanceAccount,
+        tenant,
+        &robson_exec::venue::VenueId::new(fr::SPOT),
+        &crate::balance_accounting::GenerationCell::default(),
+    )
+    .expect("a balance account")
+}
+
+/// The zero reset's apply in the same race: its event stored (as a lost
+/// apply leaves it), the real writer's suspension held open, then the
+/// projector's owned write waits for it and reports `Suspended`.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_suspension_committing_during_a_zero_reset_apply_without_accounting_rows_stops_it(
+    pool: PgPool,
+) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
+    sqlx::query("SELECT create_event_log_partitions(3)").execute(&pool).await?;
+    let tenant = Uuid::now_v7();
+    let accounting = rowless(tenant);
+    let event = robson_domain::Event::MonthBoundaryReset {
+        capital_base: Decimal::ZERO,
+        carried_positions_risk: Decimal::ZERO,
+        month: 1,
+        year: 2027,
+        timestamp: fr::now(),
+    };
+    let payload = serde_json::to_value(&event)?;
+    let stored = robson_eventlog::Event::new(tenant, JANUARY_STREAM, event.event_type(), payload)
+        .with_command_id(fr::command());
+    let event_id = robson_eventlog::append_event(&pool, JANUARY_STREAM, None, stored).await?;
+    let mut connection = pool.acquire().await?;
+    let envelope = sqlx::query_as(super::super::super::ENVELOPE)
+        .bind(event_id)
+        .fetch_one(&mut *connection)
+        .await?;
+    let writer = slow_suspension(&pool, tenant).await?;
+    let written = robson_projector::apply::apply_month_boundary_reset_on(
+        &mut connection,
+        &envelope,
+        &accounting,
+    )
+    .await?;
+    ensure!(written == robson_projector::apply::GuardedWrite::Suspended, "{written:?}");
+    drop(connection);
+    writer.await?.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    ensure!(fr::month_row(&pool).await?.is_none(), "the reset is not applied");
+    Ok(())
+}
+
+/// Whether a publication failed at the accounting step for want of the row.
+fn no_accounting_row(error: &Failure) -> bool {
+    error
+        .downcast_ref::<crate::balance_accounting::AccountingRefusal>()
+        .is_some_and(|refusal| {
+            matches!(refusal, crate::balance_accounting::AccountingRefusal::NoAccountingRow)
+        })
+}
+
+/// The tenant's accounting row removed, a state the ledger forbids (its
+/// invariant trigger refuses the `DELETE`): built under the replica role,
+/// as 8l-8's rig builds its fixtures, to prove the refusal does not rest on
+/// that trigger alone.
+async fn drop_accounting_row(rig: &Rig, pool: &PgPool) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM accounting_state WHERE tenant_id = $1")
+        .bind(rig.tenant)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The month, the pointers and the tenant's events (no accounting version:
+/// the row is gone).
+async fn rowless_state(rig: &Rig, pool: &PgPool) -> Result<String> {
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM event_log WHERE tenant_id = $1")
+        .bind(rig.tenant)
+        .fetch_one(pool)
+        .await?;
+    Ok(format!(
+        "e{events} {:?} {:?}",
+        rig.pointers(pool).await?,
+        fr::month_row(pool).await?
+    ))
+}
+
+/// A certified month whose tenant has no accounting row (the cutover writes
+/// it; without it the step serializes nothing): the first reset appends
+/// nothing.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_first_reset_without_the_accounting_row_appends_nothing(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
+    let rig = Rig::new(&pool).await?;
+    rig.complete(&pool, (0, 0, 0)).await?;
+    drop_accounting_row(&rig, &pool).await?;
+    let settled = rowless_state(&rig, &pool).await?;
+    let error = publish_at(&rig, &pool, fr::now()).await.unwrap_err();
+    ensure!(no_accounting_row(&error), "{error}");
+    ensure!(rowless_state(&rig, &pool).await? == settled);
+    Ok(())
+}
+
+/// The recalibration's append, likewise.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_recalibration_without_the_accounting_row_appends_nothing(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
+    let rig = reset_published(&pool).await?;
+    revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
+    drop_accounting_row(&rig, &pool).await?;
+    let settled = rowless_state(&rig, &pool).await?;
+    let error = publish_at(&rig, &pool, later(1)).await.unwrap_err();
+    ensure!(no_accounting_row(&error), "{error}");
+    ensure!(rowless_state(&rig, &pool).await? == settled);
+    Ok(())
+}
+
+/// The recalibration's apply (a heal), likewise: nothing applied, no receipt.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_recalibration_apply_without_the_accounting_row_applies_nothing(
+    pool: PgPool,
+) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
+    let rig = reset_published(&pool).await?;
+    revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
+    recal_alone(&rig, &pool).await.unwrap();
+    drop_accounting_row(&rig, &pool).await?;
+    let settled = rowless_state(&rig, &pool).await?;
+    let failed = publish_at(&rig, &pool, later(2)).await.unwrap_err().to_string();
+    ensure!(failed.to_lowercase().contains("accounting"), "{failed}");
+    ensure!(rowless_state(&rig, &pool).await? == settled);
+    ensure!(receipt_count(&rig, &pool).await? == 0);
     Ok(())
 }

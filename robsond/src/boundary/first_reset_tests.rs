@@ -492,6 +492,7 @@ pub(in crate::boundary) fn theirs() -> Option<(Decimal, Decimal, Option<DateTime
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn the_first_reset_lands_once_and_repeats_as_carried(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = Rig::new(&pool).await?;
     rig.complete(&pool, (0, 0, 0)).await?;
     let (streams, journal) = (EventStreams::default(), OrderJournal::unpersisted());
@@ -522,6 +523,7 @@ async fn the_first_reset_lands_once_and_repeats_as_carried(pool: PgPool) -> Resu
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_reset_appended_before_a_crash_is_applied_once_on_restart(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = Rig::new(&pool).await?;
     rig.complete(&pool, (0, 0, 0)).await?;
     rig.append_alone(&pool).await.unwrap();
@@ -573,6 +575,7 @@ pub(in crate::boundary) const SLOW_COMMIT: [&str; 2] = [
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_lost_append_commit_answer_is_healed_by_the_next_poll(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = Rig::new(&pool).await?;
     rig.complete(&pool, (0, 0, 0)).await?;
     for sql in SLOW_COMMIT {
@@ -620,6 +623,7 @@ async fn a_lost_append_commit_answer_is_healed_by_the_next_poll(pool: PgPool) ->
 async fn a_lost_apply_commit_answer_never_suspends_the_exact_landed_reset(
     pool: PgPool,
 ) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = Rig::new(&pool).await?;
     rig.complete(&pool, (0, 0, 0)).await?;
     rig.append_alone(&pool).await.map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -657,6 +661,7 @@ async fn a_lost_apply_commit_answer_never_suspends_the_exact_landed_reset(
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_foreign_reset_refuses_the_append(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = Rig::new(&pool).await?;
     rig.complete(&pool, (0, 0, 0)).await?;
     foreign_reset(&pool).await?;
@@ -679,6 +684,7 @@ async fn a_foreign_reset_refuses_the_append(pool: PgPool) -> Result<()> {
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_foreign_reset_after_the_append_is_never_replayed_over(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = Rig::new(&pool).await?;
     rig.complete(&pool, (0, 0, 0)).await?;
     let event_id = rig.append_alone(&pool).await.unwrap();
@@ -712,6 +718,7 @@ async fn a_foreign_reset_after_the_append_is_never_replayed_over(pool: PgPool) -
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_stale_or_reopened_revision_appends_nothing(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = Rig::new(&pool).await?;
     let (streams, journal) = (EventStreams::default(), OrderJournal::unpersisted());
     ensure!(rig.first(&pool, &streams, &journal, now()).await.unwrap() == Outcome::NotDue);
@@ -750,6 +757,7 @@ async fn a_stale_or_reopened_revision_appends_nothing(pool: PgPool) -> Result<()
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_moved_digest_appends_nothing_and_names_8p_7(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = Rig::new(&pool).await?;
     rig.complete(&pool, (1, 0, 0)).await?;
     let (streams, journal) = (EventStreams::default(), OrderJournal::unpersisted());
@@ -773,6 +781,7 @@ async fn a_moved_digest_appends_nothing_and_names_8p_7(pool: PgPool) -> Result<(
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn an_impaired_quote_b_appends_nothing_and_names_8p_7(pool: PgPool) -> Result<()> {
+    let _serial = crate::operation_observation::JOB_METRICS.lock().await;
     let rig = Rig::new(&pool).await?;
     rig.complete(&pool, (0, 0, 0)).await?;
     rig.foreign_fill(&pool).await?;

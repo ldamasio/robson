@@ -49,7 +49,7 @@ use uuid::Uuid;
 
 use super::{begin, bounded, io, reset_command_id, Failure, ENVELOPE};
 use crate::{
-    balance_accounting::BalanceAccounting,
+    balance_accounting::{AccountingRefusal, BalanceAccounting},
     event_streams::{EventStreams, MONTH_STREAM_PREFIX},
     ledger_connection::LedgerConnection,
     operation_observation::{job, Job},
@@ -478,7 +478,12 @@ async fn append_transaction(
 ) -> Result<Uuid, Failure> {
     let mut held = LedgerConnection::new(pool.acquire().await?);
     let (mut tx, key) = begin(&mut held).await?;
-    accounting.advance_participating(&mut tx, &key).await?;
+    // A certified month has its accounting row (the cutover wrote it):
+    // without it the step would serialize nothing.
+    accounting
+        .advance_participating(&mut tx, &key)
+        .await?
+        .ok_or(AccountingRefusal::NoAccountingRow)?;
     let decided = guarded_append(&mut tx, &key, accounting, reset).await?;
     match decided {
         Ok(_) => tx.commit().instrument(io(3)).await?,
