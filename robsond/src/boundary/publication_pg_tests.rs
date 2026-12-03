@@ -1307,6 +1307,15 @@ async fn a_suspension_committing_during_a_zero_reset_without_accounting_rows_sto
     let zero = super::super::super::zero_reset(&pool, &accounting, &streams, &journal, fr::now());
     let refusal = reset_refused(zero.await);
     ensure!(matches!(refusal, first_reset::Refusal::Suspended(_)), "{refusal}");
+    // The reset waited: when it returned, the writer's suspension was
+    // already committed and visible.
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM stream_suspensions WHERE tenant_id = $1 AND cleared_at IS NULL",
+    )
+    .bind(tenant)
+    .fetch_one(&pool)
+    .await?;
+    ensure!(open == 1, "the reset returned before the suspension committed");
     writer.await?.map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let events: i64 = sqlx::query_scalar("SELECT count(*) FROM event_log WHERE tenant_id = $1")
         .bind(tenant)
@@ -1319,8 +1328,8 @@ async fn a_suspension_committing_during_a_zero_reset_without_accounting_rows_sto
 
 /// The real suspension writer (the journal backend's `record_suspension`)
 /// suspending January's system stream, its insert held open 150 ms by a
-/// trigger (under the boundary's 300 ms lock timeout); returned once the
-/// insert is running.
+/// trigger (under the boundary's 300 ms lock timeout); returned once that
+/// insert holds its uncommitted `ROW EXCLUSIVE` lock.
 async fn slow_suspension(
     pool: &PgPool,
     tenant: Uuid,
@@ -1346,8 +1355,14 @@ async fn slow_suspension(
         suspended_at: Utc::now(),
     };
     let writer = tokio::spawn(async move { backend.record_suspension(&row).await });
-    let inserting = "SELECT count(*) FROM pg_stat_activity \
-                     WHERE state = 'active' AND query LIKE '%INSERT INTO stream_suspensions%'";
+    // The writer's uncommitted insert: another backend of this database
+    // holding `ROW EXCLUSIVE` on the table (granted; held to its COMMIT,
+    // which the trigger delays). This query never matches itself.
+    let inserting = "SELECT count(*) FROM pg_locks l \
+                     JOIN pg_class c ON c.oid = l.relation \
+                     WHERE l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                     AND c.relname = 'stream_suspensions' AND l.mode = 'RowExclusiveLock' \
+                     AND l.granted AND l.pid <> pg_backend_pid()";
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while sqlx::query_scalar::<_, i64>(inserting).fetch_one(pool).await? == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -1406,6 +1421,15 @@ async fn a_suspension_committing_during_a_zero_reset_apply_without_accounting_ro
     .await?;
     ensure!(written == robson_projector::apply::GuardedWrite::Suspended, "{written:?}");
     drop(connection);
+    // The reset waited: when it returned, the writer's suspension was
+    // already committed and visible.
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM stream_suspensions WHERE tenant_id = $1 AND cleared_at IS NULL",
+    )
+    .bind(tenant)
+    .fetch_one(&pool)
+    .await?;
+    ensure!(open == 1, "the reset returned before the suspension committed");
     writer.await?.map_err(|e| anyhow::anyhow!("{e:?}"))?;
     ensure!(fr::month_row(&pool).await?.is_none(), "the reset is not applied");
     Ok(())
