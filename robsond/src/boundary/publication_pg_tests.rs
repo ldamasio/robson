@@ -772,40 +772,105 @@ async fn publication_past_a_foreign_reset_is_refused(pool: PgPool) -> Result<()>
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn measured_publication_counts(pool: PgPool) -> Result<()> {
+    // No generation installed (the rig's tenant): append 12, apply 9 (the reset's
+    // ~8 plus the receipt), and a recalibration refused by its guard rolls back
+    // after 6.
+    let measured = measure(&pool, false).await?;
+    ensure!(measured == ((1, 12), (1, 9), (1, 6)), "{measured:?}");
+    Ok(())
+}
+
+/// The same branches with an order-set generation installed: the accounting
+/// step adds its generation CAS to every write.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn measured_publication_counts_with_a_generation(pool: PgPool) -> Result<()> {
+    let measured = measure(&pool, true).await?;
+    // One more statement on every path: the generation CAS (13 / 10 / 7).
+    ensure!(measured == ((1, 13), (1, 10), (1, 7)), "{measured:?}");
+    Ok(())
+}
+
+type Work = (u64, u64);
+
+/// Measures, under the 8p-O layer, the recalibration append, the guarded
+/// apply with its receipt, and a guard refusal's rollback point.
+async fn measure(pool: &PgPool, generation: bool) -> Result<(Work, Work, Work)> {
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::layer::SubscriberExt;
 
     use crate::operation_observation::{job_work_for_test, layer, JOB_METRICS};
     let observed = || tracing_subscriber::registry().with(layer());
     let _serial = JOB_METRICS.lock().await;
-    let rig = reset_published(&pool).await?;
-    revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
-    let delta = |before: (u64, u64), after: (u64, u64)| (after.0 - before.0, after.1 - before.1);
+    let mut rig = Rig::new(pool).await?;
+    if generation {
+        rig.accounting = installed(pool, rig.tenant).await?;
+    }
+    rig.complete(pool, (0, 0, 0)).await?;
+    let first = publish_at(&rig, pool, fr::now()).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    ensure!(first.outcome == Outcome::ResetAppended, "{first:?}");
+    revise(&rig, pool, 2, dec!(1700), dec!(5)).await?;
+    let delta = |before: Work, after: Work| (after.0 - before.0, after.1 - before.1);
 
     let append = job_work_for_test(Job::BoundaryRecal);
     let apply = job_work_for_test(Job::BoundaryRecalApply);
-    publish_at(&rig, &pool, later(1)).with_subscriber(observed()).await.unwrap();
+    publish_at(&rig, pool, later(1)).with_subscriber(observed()).await.unwrap();
     let appended = delta(append, job_work_for_test(Job::BoundaryRecal));
     let applied = delta(apply, job_work_for_test(Job::BoundaryRecalApply));
 
-    revise(&rig, &pool, 3, dec!(1650), dec!(5)).await?;
-    let Step::AppendRecal { chain, .. } = step_now(&rig, &pool).await? else {
+    revise(&rig, pool, 3, dec!(1650), dec!(5)).await?;
+    let Step::AppendRecal { chain, .. } = step_now(&rig, pool).await? else {
         anyhow::bail!("a recalibration is owed");
     };
     sqlx::query("UPDATE monthly_state SET carried_risk = 3 WHERE (year, month) = (2027, 1)")
-        .execute(&pool)
+        .execute(pool)
         .await?;
     let before = job_work_for_test(Job::BoundaryRecal);
     let recal = recal_input(3, chain, later(2));
     let scope = scope();
-    let refusal = append_recal(&pool, &rig.accounting, &scope, &recal);
+    let refusal = append_recal(pool, &rig.accounting, &scope, &recal);
     let _ = refused(refusal.with_subscriber(observed()).await);
     let guard_refused = delta(before, job_work_for_test(Job::BoundaryRecal));
     let measured = (appended, applied, guard_refused);
-    eprintln!("C-3 measured (operations, statements): {measured:?}");
-    // No generation installed (the rig's tenant): append 12, apply 9 (the reset's
-    // ~8 plus the receipt), and a recalibration refused by its guard rolls back
-    // after 6.
-    ensure!(measured == ((1, 12), (1, 9), (1, 6)), "{measured:?}");
-    Ok(())
+    eprintln!("C-3 measured (operations, statements), generation={generation}: {measured:?}");
+    Ok(measured)
+}
+
+/// The rig tenant's accounting with an order-set generation installed at
+/// version 0 in a live epoch, published to its cell (8l-4's `install`).
+async fn installed(pool: &PgPool, tenant: Uuid) -> Result<BalanceAccounting> {
+    use crate::{balance_accounting::GenerationCell, spot_order_set_store::JournalGeneration};
+    let cell = GenerationCell::default();
+    let accounting = BalanceAccounting::for_daemon(
+        robson_exec::venue::AccountKind::BalanceAccount,
+        tenant,
+        &robson_exec::venue::VenueId::new(fr::SPOT),
+        &cell,
+    )
+    .ok_or_else(|| anyhow::anyhow!("a balance account"))?;
+    let start = crate::process_epoch::start_epoch(pool, tenant, "c3-measure")
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let generation = JournalGeneration {
+        tenant_id: tenant,
+        account_scope: accounting.account_scope.clone(),
+        generation_id: Uuid::now_v7(),
+        process_epoch: start.epoch.epoch_id,
+        source_audit_id: Uuid::now_v7(),
+    };
+    sqlx::query(
+        "INSERT INTO spot_order_set_generation (tenant_id, venue_id, account_scope, \
+         generation_id, process_epoch, source_audit_id, accounting_version, \
+         position_hints_complete) VALUES ($1, $2, $3, $4, $5, $6, 0, true)",
+    )
+    .bind(tenant)
+    .bind(fr::SPOT)
+    .bind(&generation.account_scope)
+    .bind(generation.generation_id)
+    .bind(generation.process_epoch)
+    .bind(generation.source_audit_id)
+    .execute(pool)
+    .await?;
+    cell.publish(generation);
+    Ok(accounting)
 }
