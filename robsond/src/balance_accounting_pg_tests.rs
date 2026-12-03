@@ -1262,6 +1262,7 @@ fn every_projector_caller_on_a_balance_daemon_passes_its_context() {
         ("event_streams.rs", include_str!("event_streams.rs")),
         ("boundary.rs", include_str!("boundary.rs")),
         ("tx2.rs", include_str!("cutover_tx/tx2.rs")),
+        ("publication.rs", include_str!("boundary/publication.rs")),
     ];
     // Each caller's own context reaches its one apply: the manager's, the
     // repair's (from the manager, checked in 8l-4a's wiring test), the
@@ -1270,7 +1271,10 @@ fn every_projector_caller_on_a_balance_daemon_passes_its_context() {
     // projector's owned-connection entry, whose step is not optional, and the
     // cutover's (8m-4 PLAN-r2 split C), whose context makes the conditional
     // bump on the transaction the projector's keyed entry then writes on.
-    let flows: [&[&str]; 5] = [
+    // C-3's boundary recalibration apply is keyed like the cutover's: its
+    // own accounting step on the keyed transaction, then the projector's
+    // keyed entry.
+    let flows: [&[&str]; 6] = [
         &[
             "let accounting = self.balance_accounting.as_ref(); \
              match Self::append_and_apply(pool, tenant_id, &stream_key, event, accounting)",
@@ -1288,13 +1292,19 @@ fn every_projector_caller_on_a_balance_daemon_passes_its_context() {
         ],
         &[
             "let envelope = fetch.fetch_one(held.connection()).instrument(io(1)).await?; \
-             failed_seq = Some(envelope.seq); apply_month_boundary_reset_on(held.connection(), \
-             &envelope, accounting).await?; held.finished = true;",
+             failed_seq = Some(envelope.seq); let written = \
+             apply_month_boundary_reset_on(held.connection(), &envelope, accounting).await?; \
+             held.finished = true;",
         ],
         &[
             "let key = participate(&mut tx).await?;",
             "match accounting.advance_from(&mut tx, &key, run.v1).await",
             "apply_capital_base_recalibration_participating(&mut tx, &key, &envelope) .await",
+        ],
+        &[
+            "let (mut tx, key) = begin(held).await?;",
+            "accounting.advance_participating(&mut tx, &key).await?;",
+            "apply_capital_base_recalibration_participating(&mut tx, &key, envelope).await?;",
         ],
     ];
     let apply_calls = |source: &str| {

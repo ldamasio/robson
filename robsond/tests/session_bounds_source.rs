@@ -1202,6 +1202,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
         "boundary/context.rs",
         "boundary/validity.rs",
         "boundary/first_reset.rs",
+        "boundary/publication.rs",
         "balance_snapshot.rs",
     ]
     .map(String::from)
@@ -1232,6 +1233,11 @@ fn package5a_owners_stay_dormant_or_bounded() {
     let first_reset = "boundary/first_reset.rs";
     let reset_guard = "boundary/first_reset_guard.sql";
     let reset_view = "boundary/first_reset_view.sql";
+    // C-3: the publication after the first reset, its view and its guards.
+    let publication = "boundary/publication.rs";
+    let publication_view = "boundary/publication_view.sql";
+    let recal_guard = "boundary/recal_guard.sql";
+    let recal_apply_guard = "boundary/recal_apply_guard.sql";
     assert_eq!(
         naming("boundary_snapshots"),
         names(&[
@@ -1241,7 +1247,11 @@ fn package5a_owners_stay_dormant_or_bounded() {
             validity,
             first_reset,
             reset_guard,
-            reset_view
+            reset_view,
+            publication,
+            publication_view,
+            recal_guard,
+            recal_apply_guard
         ])
     );
     // 8l-8c2: the balance month view reads the certified activation's month.
@@ -1259,7 +1269,15 @@ fn package5a_owners_stay_dormant_or_bounded() {
     );
     assert_eq!(
         naming("boundary_snapshot_revisions"),
-        names(&[context, writes, validity, reset_guard, reset_view])
+        names(&[
+            context,
+            writes,
+            validity,
+            reset_guard,
+            reset_view,
+            publication_view,
+            recal_guard
+        ])
     );
     // 8l-8a2 (D2′): the balance snapshot only counts the month's carried legs.
     assert_eq!(naming("boundary_carried_legs"), names(&[writes, "balance_snapshot.rs"]));
@@ -1276,7 +1294,12 @@ fn package5a_owners_stay_dormant_or_bounded() {
         .all(|x| !context_sql.contains(x)));
     assert_eq!(
         naming("digest.sql"),
-        names(&["boundary/validity.rs", boundary_completion, first_reset])
+        names(&[
+            "boundary/validity.rs",
+            boundary_completion,
+            first_reset,
+            publication
+        ])
     );
     assert_eq!(outside("boundary::completion", "boundary/"), none);
     let boundary = squeeze(&source("boundary.rs"));
@@ -1393,10 +1416,23 @@ fn package5a_owners_stay_dormant_or_bounded() {
     .map(String::from)
     .into();
     assert_eq!(outside("projector_step(", "balance_accounting.rs"), steps);
-    assert_eq!(
-        naming("apply_capital_base_recalibration_participating("),
-        only("cutover_tx/tx2.rs")
-    );
+    // C-3: the boundary recalibration's guarded apply is the second keyed
+    // caller, on its owned connection: the key and its accounting step
+    // first, then the guard, the write, the receipt, the COMMIT.
+    let keyed: BTreeSet<String> =
+        ["boundary/publication.rs", "cutover_tx/tx2.rs"].map(String::from).into();
+    assert_eq!(naming("apply_capital_base_recalibration_participating("), keyed);
+    let recal = squeeze(&function(&source("boundary/publication.rs"), "async fn guarded_apply("));
+    let recal_at = |needle: &str| recal.find(needle).unwrap_or_else(|| panic!("{needle}: {recal}"));
+    let order = [
+        recal_at("let(muttx,key)=begin(held).await?;"),
+        recal_at("accounting.advance_participating(&muttx,&key).await?;"),
+        recal_at("sqlx::query(APPLY_GUARD)"),
+        recal_at("apply_capital_base_recalibration_participating(&muttx,&key,envelope).await?;"),
+        recal_at("sqlx::query(RECEIPT)"),
+        recal_at("tx.commit()"),
+    ];
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}: {recal}");
     let apply = squeeze(&function(&source("cutover_tx/tx2.rs"), "async fn apply_tx("));
     assert!(
         apply.contains(
@@ -1434,7 +1470,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
         zero_reset.contains(
             "letmutheld=LedgerConnection::new(pool.acquire().await?);letfetch=sqlx::query_as::<_,\
              EventEnvelope>(ENVELOPE).bind(event_id);letenvelope=fetch.fetch_one(held.connection())\
-             .instrument(io(1)).await?;failed_seq=Some(envelope.seq);\
+             .instrument(io(1)).await?;failed_seq=Some(envelope.seq);letwritten=\
              apply_month_boundary_reset_on(held.connection(),&envelope,accounting).await?;\
              held.finished=true;"
         ),

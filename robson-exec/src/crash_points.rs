@@ -72,6 +72,9 @@ crash_points! {
     // A month's first boundary reset and its reset and publication pointers
     // are committed; its apply has not run (ADR-0056 step 8p-6).
     BOUNDARY_AFTER_RESET_APPEND = "boundary_after_reset_append";
+    // A month's boundary recalibration and its publication pointer are
+    // committed; its guarded apply has not run (ADR-0056 step 8p-6).
+    BOUNDARY_AFTER_RECAL_APPEND = "boundary_after_recal_append";
 }
 
 /// Crash point to arm.

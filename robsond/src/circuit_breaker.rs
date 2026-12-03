@@ -238,6 +238,30 @@ impl CircuitBreaker {
         crate::metrics::MONTHLY_HALT_ACTIVE.set(0.0);
         Some(())
     }
+
+    /// ADR-0056 step 8p-6 (8p PLAN-r3 §6.6): reset only a MonthlyHalt
+    /// latched before boundary `b`, checked under the write lock. A halt
+    /// latched at or after `b` is the new month's and is kept; one with no
+    /// trigger time is kept too, since nothing proves it is the old month's.
+    /// `Some(())` when it reset one.
+    pub async fn reset_latched_before(&self, b: DateTime<Utc>) -> Option<()> {
+        let mut state = self.state.write().await;
+        if state.state != HaltState::MonthlyHalt || !state.triggered_at.is_some_and(|at| at < b) {
+            return None;
+        }
+        *state = State::active();
+        crate::metrics::MONTHLY_HALT_ACTIVE.set(0.0);
+        Some(())
+    }
+
+    /// Test seam (8p-6): a halt latched at `at`.
+    #[cfg(test)]
+    pub(crate) async fn latch_for_test(&self, at: Option<DateTime<Utc>>) {
+        let mut state = self.state.write().await;
+        state.state = HaltState::MonthlyHalt;
+        state.reason = Some("test".into());
+        state.triggered_at = at;
+    }
 }
 
 // =============================================================================

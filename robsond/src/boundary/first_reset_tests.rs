@@ -17,43 +17,43 @@ use sqlx::postgres::PgPoolOptions;
 use super::*;
 use crate::{balance_accounting::GenerationCell, venue_ledger_store::cash::ExpectedQuote};
 
-const SPOT: &str = VenueId::BINANCE_SPOT;
-const SYMBOL: &str = "BTCUSDT"; // A labelled fixture pair, never a policy restriction.
-const ASSETS: &[CommissionAssets<'static>] = &[CommissionAssets {
+pub(in crate::boundary) const SPOT: &str = VenueId::BINANCE_SPOT;
+pub(in crate::boundary) const SYMBOL: &str = "BTCUSDT"; // A labelled fixture pair, never a policy restriction.
+pub(in crate::boundary) const ASSETS: &[CommissionAssets<'static>] = &[CommissionAssets {
     symbol: SYMBOL,
     base: "BTC",
     quote: "USDT",
 }];
-const JANUARY_STREAM: &str = "system:month_boundary:2027-01";
+pub(in crate::boundary) const JANUARY_STREAM: &str = "system:month_boundary:2027-01";
 
-fn january() -> NaiveDate {
+pub(in crate::boundary) fn january() -> NaiveDate {
     NaiveDate::from_ymd_opt(2027, 1, 1).unwrap()
 }
 
-fn b() -> DateTime<Utc> {
+pub(in crate::boundary) fn b() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).single().unwrap()
 }
 
 /// The cutover anchor's (and the certified activation's) `as_of`.
-fn cut() -> DateTime<Utc> {
+pub(in crate::boundary) fn cut() -> DateTime<Utc> {
     "2026-12-15T12:00:00Z".parse().unwrap()
 }
 
 /// Five minutes after B, with nanoseconds the database does not keep.
-fn now() -> DateTime<Utc> {
+pub(in crate::boundary) fn now() -> DateTime<Utc> {
     b() + TimeDelta::minutes(5) + TimeDelta::nanoseconds(123_456_789)
 }
 
 /// [`now`] as the reset's stored timestamp, to the microsecond.
-fn stamp() -> DateTime<Utc> {
+pub(in crate::boundary) fn stamp() -> DateTime<Utc> {
     b() + TimeDelta::minutes(5) + TimeDelta::microseconds(123_456)
 }
 
-fn command() -> Uuid {
+pub(in crate::boundary) fn command() -> Uuid {
     reset_command_id(SPOT, 2027, 1)
 }
 
-fn refusal(error: &Failure) -> &Refusal {
+pub(in crate::boundary) fn refusal(error: &Failure) -> &Refusal {
     error
         .downcast_ref::<Refusal>()
         .unwrap_or_else(|| panic!("not a refusal: {error}"))
@@ -61,11 +61,11 @@ fn refusal(error: &Failure) -> &Refusal {
 
 // ---- pure ----
 
-const EVENT: Uuid = Uuid::from_u128(0xe0);
-const ANCHOR: Uuid = Uuid::from_u128(0xa0);
+pub(in crate::boundary) const EVENT: Uuid = Uuid::from_u128(0xe0);
+pub(in crate::boundary) const ANCHOR: Uuid = Uuid::from_u128(0xa0);
 
 /// January complete at revision 1, basis 1805, no reset recorded or landed.
-fn owed() -> ViewRow {
+pub(in crate::boundary) fn owed() -> ViewRow {
     ViewRow {
         state: "complete".into(),
         revision: 1,
@@ -83,7 +83,7 @@ fn owed() -> ViewRow {
 }
 
 /// [`owed`] with its reset recorded and stored as [`EVENT`] at [`stamp`].
-fn recorded() -> ViewRow {
+pub(in crate::boundary) fn recorded() -> ViewRow {
     ViewRow {
         reset_revision: Some(1),
         reset_basis: Some(dec!(1805)),
@@ -97,7 +97,7 @@ fn recorded() -> ViewRow {
 }
 
 /// [`recorded`] carried by `monthly_state`.
-fn carried() -> ViewRow {
+pub(in crate::boundary) fn carried() -> ViewRow {
     ViewRow {
         month_reset_at: Some(stamp()),
         month_base: Some(dec!(1805.00000000)),
@@ -173,7 +173,7 @@ fn the_reset_is_never_replayed_under_a_newer_pointer() {
     assert_eq!(classify(Some(&recalibrated)).unwrap(), Step::Reflected);
 }
 
-fn guard() -> GuardRow {
+pub(in crate::boundary) fn guard() -> GuardRow {
     GuardRow {
         state: "complete".into(),
         revision: 1,
@@ -185,6 +185,7 @@ fn guard() -> GuardRow {
         stored: Some((3, 1, 2)),
         observed: (3, 1, 2),
         month_reset_at: None,
+        unsuspended: true,
     }
 }
 
@@ -226,7 +227,7 @@ fn the_guard_approves_only_revision_n_unpublished_and_unchanged() {
     }
 }
 
-fn cash(
+pub(in crate::boundary) fn cash(
     anchor: Option<(Uuid, DateTime<Utc>)>,
     impaired: bool,
     value: Option<Decimal>,
@@ -279,15 +280,15 @@ fn only_a_first_day_names_a_month() {
 /// A tenant's balance venue with no generation installed: a certified
 /// activation of December 2026 at basis 0, its observed cutover anchor of
 /// quote 1805 at [`cut`], and January's pending snapshot.
-struct Rig {
-    accounting: BalanceAccounting,
-    tenant: Uuid,
-    sample: Uuid,
-    anchor: Uuid,
+pub(in crate::boundary) struct Rig {
+    pub(in crate::boundary) accounting: BalanceAccounting,
+    pub(in crate::boundary) tenant: Uuid,
+    pub(in crate::boundary) sample: Uuid,
+    pub(in crate::boundary) anchor: Uuid,
 }
 
 impl Rig {
-    async fn new(pool: &PgPool) -> Result<Self> {
+    pub(in crate::boundary) async fn new(pool: &PgPool) -> Result<Self> {
         sqlx::query("SELECT create_event_log_partitions(3)").execute(pool).await?;
         let (tenant, epoch, sample) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         let (cutover, anchor) = (Uuid::now_v7(), Uuid::now_v7());
@@ -355,7 +356,11 @@ impl Rig {
 
     /// January completed at revision 1 (8p-5's writes, as fixtures): no leg,
     /// quote_B 1805 on the cutover anchor, basis 1805, the stored `digest`.
-    async fn complete(&self, pool: &PgPool, digest: (i64, i64, i64)) -> Result<()> {
+    pub(in crate::boundary) async fn complete(
+        &self,
+        pool: &PgPool,
+        digest: (i64, i64, i64),
+    ) -> Result<()> {
         sqlx::query("INSERT INTO boundary_snapshot_revisions (tenant_id,venue_id,month,revision,as_of,anchor_id,anchor_as_of,quote_b,mark_price,mark_kline_open_time,mark_kline_close_time,floor_total,downside_total,basis,carried_count,budget_model,completed_version,evidence_hash,d_fills,d_flows,d_legs,reason,reopen_seq,computed_at,computed_clock_sample_id,computed_clock_wall_delta_ms,computed_clock_mono_delta_ms,computed_clock_verdict)
             VALUES ($1,'binance:spot',$2,1,$3,$4,$5,1805,97000.5,$3-interval '60 s',$3-interval '1 ms',0,0,1805,0,'net_from_start_non_expanding_v1',1,repeat('0',64),$7,$8,$9,'initial',NULL,$3+interval '2 minutes',$6,0,0,'valid')")
             .bind(self.tenant).bind(january()).bind(b()).bind(self.anchor).bind(cut()).bind(self.sample)
@@ -372,7 +377,7 @@ impl Rig {
         Ok(())
     }
 
-    async fn first(
+    pub(in crate::boundary) async fn first(
         &self,
         pool: &PgPool,
         streams: &EventStreams,
@@ -384,7 +389,7 @@ impl Rig {
 
     /// January's first append alone, as a crash at
     /// `BOUNDARY_AFTER_RESET_APPEND` leaves it.
-    async fn append_alone(&self, pool: &PgPool) -> Result<Uuid, Failure> {
+    pub(in crate::boundary) async fn append_alone(&self, pool: &PgPool) -> Result<Uuid, Failure> {
         let reset = Reset {
             month: january(),
             revision: 1,
@@ -397,7 +402,7 @@ impl Rig {
     }
 
     /// January's reset and publication pointers.
-    async fn pointers(
+    pub(in crate::boundary) async fn pointers(
         &self,
         pool: &PgPool,
     ) -> Result<(Option<i32>, Option<Decimal>, Option<i32>, Option<Decimal>)> {
@@ -411,7 +416,10 @@ impl Rig {
     }
 
     /// The tenant's stored resets: base, carried risk, command id.
-    async fn events(&self, pool: &PgPool) -> Result<Vec<(Decimal, Decimal, Option<Uuid>)>> {
+    pub(in crate::boundary) async fn events(
+        &self,
+        pool: &PgPool,
+    ) -> Result<Vec<(Decimal, Decimal, Option<Uuid>)>> {
         Ok(sqlx::query_as(
             "SELECT (payload->>'capital_base')::numeric, \
              (payload->>'carried_positions_risk')::numeric, command_id FROM event_log \
@@ -422,7 +430,7 @@ impl Rig {
         .await?)
     }
 
-    async fn version(&self, pool: &PgPool) -> Result<i64> {
+    pub(in crate::boundary) async fn version(&self, pool: &PgPool) -> Result<i64> {
         Ok(sqlx::query_scalar("SELECT version FROM accounting_state WHERE tenant_id = $1")
             .bind(self.tenant)
             .fetch_one(pool)
@@ -431,7 +439,7 @@ impl Rig {
 
     /// A discovered order's buy inside the cutover anchor's hull: no flow
     /// of `E` and no digest count, but late evidence that impairs `E(B)`.
-    async fn foreign_fill(&self, pool: &PgPool) -> Result<()> {
+    pub(in crate::boundary) async fn foreign_fill(&self, pool: &PgPool) -> Result<()> {
         let (scope, id, time) = (format!("ctx-{}", self.tenant), "9001", cut());
         sqlx::query("INSERT INTO venue_orders (venue_id,account_scope,symbol,exchange_order_id,tenant_id,client_order_id,last_client_order_id,owner,side,order_type,orig_qty,status,phase,executed_cum,fills_qty,last_checked_at,live_seen_at,terminal_seen_at)
             VALUES ('binance:spot',$1,$2,$3,$4,$3,$3,'discovered','BUY','MARKET',0.1,'FILLED','terminal',0.1,0.1,$5,$5,$5)")
@@ -445,7 +453,9 @@ impl Rig {
 }
 
 /// The month's row: base, carried risk, reset time.
-async fn month_row(pool: &PgPool) -> Result<Option<(Decimal, Decimal, Option<DateTime<Utc>>)>> {
+pub(in crate::boundary) async fn month_row(
+    pool: &PgPool,
+) -> Result<Option<(Decimal, Decimal, Option<DateTime<Utc>>)>> {
     Ok(sqlx::query_as(
         "SELECT capital_base, carried_risk, boundary_reset_at FROM monthly_state \
          WHERE (year, month) = (2027, 1)",
@@ -455,7 +465,7 @@ async fn month_row(pool: &PgPool) -> Result<Option<(Decimal, Decimal, Option<Dat
 }
 
 /// Another writer's reset of January (R2), as the legacy handler writes one.
-async fn foreign_reset(pool: &PgPool) -> Result<()> {
+pub(in crate::boundary) async fn foreign_reset(pool: &PgPool) -> Result<()> {
     sqlx::query(
         "INSERT INTO monthly_state (year, month, capital_base, carried_risk, realized_loss, \
          trades_opened, month_peak_net, boundary_reset_at, created_at) \
@@ -467,11 +477,11 @@ async fn foreign_reset(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
-fn ours() -> Option<(Decimal, Decimal, Option<DateTime<Utc>>)> {
+pub(in crate::boundary) fn ours() -> Option<(Decimal, Decimal, Option<DateTime<Utc>>)> {
     Some((dec!(1805), dec!(0), Some(stamp())))
 }
 
-fn theirs() -> Option<(Decimal, Decimal, Option<DateTime<Utc>>)> {
+pub(in crate::boundary) fn theirs() -> Option<(Decimal, Decimal, Option<DateTime<Utc>>)> {
     Some((dec!(12000), dec!(0), Some(b() + TimeDelta::seconds(30))))
 }
 
@@ -528,7 +538,7 @@ async fn a_reset_appended_before_a_crash_is_applied_once_on_restart(pool: PgPool
     Ok(())
 }
 
-async fn through_proxy(pool: &PgPool) -> Result<(DbProxy, PgPool)> {
+pub(in crate::boundary) async fn through_proxy(pool: &PgPool) -> Result<(DbProxy, PgPool)> {
     let options = pool.connect_options();
     let host = (options.get_host(), options.get_port());
     let upstream = tokio::net::lookup_host(host).await?.next().expect("an address");
@@ -549,7 +559,7 @@ async fn through_proxy(pool: &PgPool) -> Result<(DbProxy, PgPool)> {
 
 /// Holds the pointers' `COMMIT` on the server for half a second, inside the
 /// append's one-second statement bound.
-const SLOW_COMMIT: [&str; 2] = [
+pub(in crate::boundary) const SLOW_COMMIT: [&str; 2] = [
     "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS \
      $$ BEGIN PERFORM pg_sleep(0.5); RETURN NULL; END $$",
     "CREATE CONSTRAINT TRIGGER slow_commit AFTER UPDATE ON boundary_snapshots \

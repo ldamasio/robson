@@ -131,18 +131,80 @@ pub(crate) async fn handle_month_boundary_reset<'c>(
     Ok(())
 }
 
-/// ADR-0056 step 8p-6: [`handle_month_boundary_reset`] only onto a month no
-/// reset landed in (8p PLAN-r3 §6.6, the zero-basis PLAN's R2), checked by
-/// the write itself under the accounting step's rows: `BEGIN`, the step, the
-/// guarded write, then `COMMIT` when it wrote the row, else `ROLLBACK`, so a
-/// refused apply moves no version and never overwrites another writer's
-/// reset. Whether it wrote.
-pub(crate) async fn handle_first_boundary_reset(
+/// What a guarded boundary write on a caller-owned connection did (ADR-0056
+/// step 8p-6, C-3 §1.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardedWrite {
+    /// The month row was written and committed.
+    Written,
+    /// Another reset already landed in the month (R2): nothing written.
+    ResetLanded,
+    /// The event's stream has an open durable suspension: nothing written.
+    Suspended,
+}
+
+/// [`handle_month_boundary_reset`]'s write as one statement guarded by the
+/// durable suspension clause S: no open `stream_suspensions` row of the
+/// event's tenant ($6) and stream ($7). `$CONFLICT` is the extra condition
+/// of the conflict arm (8p-6's first reset: no reset landed). The row is the
+/// clause's value and how many rows the write wrote.
+const GUARDED_RESET: &str = r#"
+WITH s AS (
+    SELECT NOT EXISTS (
+        SELECT 1 FROM stream_suspensions
+        WHERE tenant_id = $6 AND stream_key = $7 AND cleared_at IS NULL
+    ) AS open
+), w AS (
+    INSERT INTO monthly_state (
+        year, month, capital_base, carried_risk, realized_loss, trades_opened,
+        month_peak_net, monthly_budget_model, boundary_reset_at, created_at
+    )
+    SELECT $1, $2, $3, $4, 0, 0, 0,
+        COALESCE(
+            (SELECT monthly_budget_model
+             FROM monthly_state
+             WHERE (year, month) < ($1::SMALLINT, $2::SMALLINT)
+             ORDER BY year DESC, month DESC
+             LIMIT 1),
+            'hwm_v1'
+        ),
+        $5, $5
+    FROM s WHERE s.open
+    ON CONFLICT (year, month) DO UPDATE SET
+        capital_base = EXCLUDED.capital_base,
+        carried_risk = EXCLUDED.carried_risk,
+        realized_loss = 0,
+        trades_opened = 0,
+        month_peak_net = 0,
+        boundary_reset_at = EXCLUDED.boundary_reset_at
+    $CONFLICT
+    RETURNING 1
+)
+SELECT s.open, (SELECT count(*) FROM w) AS written FROM s
+"#;
+
+/// A boundary reset's guarded write on a connection its caller owns:
+/// `BEGIN`, [`step`], the one guarded statement, then `COMMIT` when it wrote
+/// the row, else `ROLLBACK`, so a refused write moves no version. `landed`
+/// adds R2: only onto a month whose `boundary_reset_at` is unset. S is
+/// evaluated after the step, whose rows a suspension's writer also takes, so
+/// a suspension committed before the step is seen and one committed after it
+/// waits.
+async fn guarded_reset(
     connection: &mut PgConnection,
     envelope: &EventEnvelope,
     accounting: &dyn AccountingStep,
-) -> Result<bool> {
+    landed: bool,
+) -> Result<GuardedWrite> {
     let (payload, year, month) = reset_payload(envelope)?;
+    let statement = GUARDED_RESET.replace(
+        "$CONFLICT",
+        if landed {
+            "WHERE monthly_state.boundary_reset_at IS NULL"
+        } else {
+            ""
+        },
+    );
     let mut tx = connection
         .begin()
         .instrument(
@@ -151,20 +213,25 @@ pub(crate) async fn handle_first_boundary_reset(
         .await?;
     let mut rollback_observation = RollbackObservation::new();
     step(&mut tx, Some(accounting)).await?;
-    let written = sqlx::query(concat!(
-        include_str!("month_boundary_reset.sql"),
-        "WHERE monthly_state.boundary_reset_at IS NULL",
-    ))
-    .bind(year)
-    .bind(month)
-    .bind(payload.capital_base)
-    .bind(payload.carried_positions_risk)
-    .bind(payload.timestamp)
-    .execute(&mut *tx)
-    .instrument(tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 1_u64))
-    .await?
-    .rows_affected();
-    if written == 1 {
+    let (open, written): (bool, i64) = sqlx::query_as(&statement)
+        .bind(year)
+        .bind(month)
+        .bind(payload.capital_base)
+        .bind(payload.carried_positions_risk)
+        .bind(payload.timestamp)
+        .bind(envelope.tenant_id)
+        .bind(&envelope.stream_key)
+        .fetch_one(&mut *tx)
+        .instrument(
+            tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 1_u64),
+        )
+        .await?;
+    let outcome = match (open, written) {
+        (true, 1) => GuardedWrite::Written,
+        (false, _) => GuardedWrite::Suspended,
+        _ => GuardedWrite::ResetLanded,
+    };
+    if outcome == GuardedWrite::Written {
         tx.commit()
             .instrument(
                 tracing::info_span!(target: "robson_operation", "operation_io", io_kind = 3_u64),
@@ -181,7 +248,30 @@ pub(crate) async fn handle_first_boundary_reset(
             )
             .await?;
     }
-    Ok(written == 1)
+    Ok(outcome)
+}
+
+/// ADR-0056 step 8p-6: [`handle_month_boundary_reset`] only onto a month no
+/// reset landed in (8p PLAN-r3 §6.6, the zero-basis PLAN's R2) and only on a
+/// stream with no open durable suspension (C-3 §1.7), both checked by the
+/// write itself under the accounting step's rows. `Suspended` is never
+/// another writer's reset.
+pub(crate) async fn handle_first_boundary_reset(
+    connection: &mut PgConnection,
+    envelope: &EventEnvelope,
+    accounting: &dyn AccountingStep,
+) -> Result<GuardedWrite> {
+    guarded_reset(connection, envelope, accounting, true).await
+}
+
+/// ADR-0056 step 8p-2's zero reset apply on a caller-owned connection, with
+/// C-3's durable suspension clause: `Written` or `Suspended`.
+pub(crate) async fn handle_owned_month_boundary_reset(
+    connection: &mut PgConnection,
+    envelope: &EventEnvelope,
+    accounting: &dyn AccountingStep,
+) -> Result<GuardedWrite> {
+    guarded_reset(connection, envelope, accounting, false).await
 }
 
 /// The recalibration's one statement, [`INHERIT_BUDGET_MODEL`] inlined: the

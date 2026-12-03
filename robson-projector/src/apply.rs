@@ -5,6 +5,8 @@
 use robson_eventlog::{certificate::Participating, EventEnvelope, QUERY_STATE_CHANGED_EVENT_TYPE};
 use sqlx::{PgConnection, PgPool};
 
+/// What a guarded boundary write did (ADR-0056 step 8p-6).
+pub use crate::handlers::monthly_state::GuardedWrite;
 use crate::{
     accounting::AccountingStep,
     error::{ProjectionError, Result},
@@ -383,12 +385,15 @@ pub async fn apply_event_to_projections_with(
 /// unfinished, at its deadline or with the `COMMIT` unanswered, can retire
 /// that connection raw instead of returning it to a pool. A payload that is
 /// not a reset's is refused (`InvalidPayload`).
+///
+/// ADR-0056 step 8p-6 (C-3 §1.7): the write is guarded by the durable
+/// suspension clause of the event's stream; `Suspended` writes nothing.
 pub async fn apply_month_boundary_reset_on(
     connection: &mut PgConnection,
     envelope: &EventEnvelope,
     accounting: &dyn AccountingStep,
-) -> Result<()> {
-    handlers::monthly_state::handle_month_boundary_reset(connection, envelope, Some(accounting))
+) -> Result<GuardedWrite> {
+    handlers::monthly_state::handle_owned_month_boundary_reset(connection, envelope, accounting)
         .await
 }
 
@@ -420,14 +425,15 @@ pub async fn apply_capital_base_recalibration_participating(
 
 /// [`apply_month_boundary_reset_on`] of 8p-6's first reset (ADR-0056 step
 /// 8p-6): the write lands only on a month whose `boundary_reset_at` is still
-/// unset, checked by the write itself, and a refused one rolls back with
-/// nothing moved. Whether it wrote: `false` means another reset is the
-/// month's, which the caller must not overwrite.
+/// unset and whose stream has no open durable suspension (C-3 §1.7),
+/// checked by the write itself, and a refused one rolls back with nothing
+/// moved. `ResetLanded` means another reset is the month's, which the caller
+/// must not overwrite; `Suspended` is never that.
 pub async fn apply_first_boundary_reset_on(
     connection: &mut PgConnection,
     envelope: &EventEnvelope,
     accounting: &dyn AccountingStep,
-) -> Result<bool> {
+) -> Result<GuardedWrite> {
     handlers::monthly_state::handle_first_boundary_reset(connection, envelope, accounting).await
 }
 

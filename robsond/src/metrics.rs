@@ -373,6 +373,22 @@ pub fn observe_engine_capital_sync(result: &str) {
     ENGINE_CAPITAL_SYNC.with_label_values(&[result]).inc();
 }
 
+/// Boundary publications healed by venue (ADR-0056 step 8p-6, C-3 §4): a
+/// reset or recalibration appended before a crash or a lost answer, applied
+/// by a later poll.
+pub static BOUNDARY_PUBLICATION_HEALS: LazyLock<CounterVec> = LazyLock::new(|| {
+    register_counter_vec!(
+        "robsond_boundary_publication_heals_total",
+        "Boundary publications applied by a later poll, by venue",
+        &["venue"]
+    )
+    .expect("failed to register robsond_boundary_publication_heals_total")
+});
+
+pub fn observe_boundary_publication_heal(venue: &str) {
+    BOUNDARY_PUBLICATION_HEALS.with_label_values(&[venue]).inc();
+}
+
 /// Re-anchors by direction (ADR-0056 step 8l-5); no production composition
 /// yet.
 pub static CASH_REANCHORS: LazyLock<CounterVec> = LazyLock::new(|| {
