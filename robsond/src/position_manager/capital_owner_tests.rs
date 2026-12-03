@@ -487,3 +487,83 @@ fn every_balance_reachable_capital_write_is_the_owners() {
             < slot.find("canonical_budget_snapshot").unwrap()
     );
 }
+
+/// C-3 (8p-6 row): the boundary's capital sync moves the engine only on a
+/// valid month. January completed but not yet reset is invalid: the capital
+/// stays; after the reset it is the published basis.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn engine_capital_moves_only_on_a_valid_month(pool: PgPool) -> Result<()> {
+    use crate::boundary::publication::sync_engine_capital;
+    let rig = Rig::new(pool).await?;
+    rig.complete_january().await?;
+    let at = Utc.with_ymd_and_hms(2027, 1, 1, 0, 5, 0).unwrap();
+    let (manager, _) = balance_manager(&rig, at, Some(rig.pool.clone())).await?;
+    manager.update_engine_capital(dec!(1));
+    let before = sync_engine_capital(&manager).await.expect("a balance account");
+    ensure!(before.as_ref().is_ok_and(|s| *s == CapitalSync::Invalid), "{before:?}");
+    ensure!(manager.engine_capital() == dec!(1));
+    january_reset(&rig, &manager).await?;
+    manager.update_engine_capital(dec!(1));
+    let after = sync_engine_capital(&manager).await.expect("a balance account");
+    ensure!(
+        after
+            .as_ref()
+            .is_ok_and(|s| matches!(s, CapitalSync::Applied | CapitalSync::Stale)),
+        "{after:?}"
+    );
+    ensure!(manager.engine_capital() == dec!(1805), "{}", manager.engine_capital());
+    Ok(())
+}
+
+/// C-3 (8p-6 row): the engine follows the snapshot when a barrier releases
+/// with no boundary event published: the settlement barrier (an unattributed
+/// fill) keeps the capital, its release lets the next sync apply the lowered
+/// basis, and the event log never moved.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn engine_capital_follows_a_barrier_release_without_publication(pool: PgPool) -> Result<()> {
+    use crate::boundary::publication::sync_engine_capital;
+    let rig = Rig::new(pool).await?;
+    rig.complete_january().await?;
+    let at = Utc.with_ymd_and_hms(2027, 1, 1, 0, 5, 0).unwrap();
+    let (manager, _) = balance_manager(&rig, at, Some(rig.pool.clone())).await?;
+    january_reset(&rig, &manager).await?;
+    let sync = || async { sync_engine_capital(&manager).await.expect("a balance account") };
+    sync().await.map_err(|e| anyhow!(e))?;
+    ensure!(manager.engine_capital() == dec!(1805));
+    let events = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM event_log WHERE tenant_id = $1")
+            .bind(rig.tenant)
+            .fetch_one(&rig.pool)
+            .await
+    };
+    let published = events().await?;
+    let invalidation = Uuid::now_v7();
+    bump(
+        &rig,
+        &format!(
+            "INSERT INTO accounting_invalidations (invalidation_id, tenant_id, venue_id, month, reason, \
+             evidence_key, account_scope, symbol, exchange_order_id, trade_id, trade_time) VALUES \
+             ('{invalidation}', $1, 'binance:spot', '2027-01-01', 'unattributed_fill', 'k', 'x', \
+             'BTCUSDT', '1', '1', '2027-01-01T00:02:00Z'); \
+             UPDATE boundary_snapshots SET effective_basis = 1700, published_basis = 1700, \
+             corrected_at = now() WHERE tenant_id = $1 AND month = '2027-01-01'; \
+             UPDATE monthly_state SET capital_base = 1700 WHERE (year, month) = (2027, 1)"
+        ),
+    )
+    .await?;
+    let barred = sync().await.map_err(|e| anyhow!(e))?;
+    ensure!(barred == CapitalSync::Invalid, "the barrier keeps the capital: {barred:?}");
+    ensure!(manager.engine_capital() == dec!(1805));
+    bump(
+        &rig,
+        &format!("DELETE FROM accounting_invalidations WHERE invalidation_id = '{invalidation}'"),
+    )
+    .await?;
+    let released = sync().await.map_err(|e| anyhow!(e))?;
+    ensure!(released == CapitalSync::Applied, "{released:?}");
+    ensure!(manager.engine_capital() == dec!(1700));
+    ensure!(events().await? == published, "no boundary event was published");
+    Ok(())
+}

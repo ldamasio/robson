@@ -874,3 +874,254 @@ async fn installed(pool: &PgPool, tenant: Uuid) -> Result<BalanceAccounting> {
     cell.publish(generation);
     Ok(accounting)
 }
+
+/// Whether `result` is another writer's refusal, from the reset's path or
+/// the publication's.
+fn foreign<T: std::fmt::Debug>(result: Result<T, Failure>) -> bool {
+    let error = result.expect_err("a refusal");
+    matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Foreign))
+        || matches!(
+            error.downcast_ref::<first_reset::Refusal>(),
+            Some(first_reset::Refusal::Foreign)
+        )
+}
+
+const FOREIGN_TUPLES: [&str; 3] = [
+    "UPDATE monthly_state SET boundary_reset_at = boundary_reset_at + INTERVAL '1 second' \
+     WHERE (year, month) = (2027, 1)",
+    "UPDATE monthly_state SET capital_base = capital_base + 1 WHERE (year, month) = (2027, 1)",
+    "UPDATE monthly_state SET carried_risk = carried_risk + 1 WHERE (year, month) = (2027, 1)",
+];
+
+/// The month as the publication left it, restored after a foreign tuple.
+async fn restore(pool: &PgPool, base: Decimal, risk: Decimal) -> Result<()> {
+    sqlx::query(
+        "UPDATE monthly_state SET boundary_reset_at = $1, capital_base = $2, carried_risk = $3 \
+         WHERE (year, month) = (2027, 1)",
+    )
+    .bind(fr::stamp())
+    .bind(base)
+    .bind(risk)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// ZB test 7 at the reset pointer: the month's reset time, base or risk
+/// differing from the authored reset is another writer's, refused on every
+/// poll (never healed, as r2's rule 5 would), with nothing owed and with a
+/// recalibration owed.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_foreign_reset_at_the_reset_pointer_is_refused(pool: PgPool) -> Result<()> {
+    let rig = reset_published(&pool).await?;
+    for owed in [false, true] {
+        if owed {
+            revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
+        }
+        for sql in FOREIGN_TUPLES {
+            sqlx::query(sql).execute(&pool).await?;
+            let settled = everything(&rig, &pool).await?;
+            for at in [later(1), later(2)] {
+                ensure!(foreign(publish_at(&rig, &pool, at).await), "{sql}, owed {owed}");
+            }
+            ensure!(everything(&rig, &pool).await? == settled, "{sql}");
+            restore(&pool, dec!(1805), dec!(0)).await?;
+        }
+    }
+    let published = publish_at(&rig, &pool, later(3)).await.unwrap();
+    ensure!(published.outcome == Outcome::RecalAppended(2), "restored: {published:?}");
+    Ok(())
+}
+
+/// ZB test 7 past the reset pointer: after a recalibration applied, any
+/// differing time, base or risk is refused, with nothing owed and with a
+/// newer revision owed.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_foreign_state_past_the_reset_pointer_is_refused(pool: PgPool) -> Result<()> {
+    let rig = reset_published(&pool).await?;
+    revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
+    publish_at(&rig, &pool, later(1)).await.unwrap();
+    for owed in [false, true] {
+        if owed {
+            revise(&rig, &pool, 3, dec!(1650), dec!(5)).await?;
+        }
+        for sql in FOREIGN_TUPLES {
+            sqlx::query(sql).execute(&pool).await?;
+            let settled = everything(&rig, &pool).await?;
+            for at in [later(2), later(3)] {
+                ensure!(foreign(publish_at(&rig, &pool, at).await), "{sql}, owed {owed}");
+            }
+            ensure!(everything(&rig, &pool).await? == settled, "{sql}");
+            restore(&pool, dec!(1700), dec!(5)).await?;
+        }
+    }
+    let published = publish_at(&rig, &pool, later(4)).await.unwrap();
+    ensure!(published.outcome == Outcome::RecalAppended(3), "restored: {published:?}");
+    Ok(())
+}
+
+/// The stream's latest event is not the pointer's publication (a
+/// recalibration under another command id): the chain does not bind, so the
+/// view is `Unbound` and nothing moves.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_broken_publication_chain_is_unbound(pool: PgPool) -> Result<()> {
+    let rig = reset_published(&pool).await?;
+    revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
+    publish_at(&rig, &pool, later(1)).await.unwrap();
+    let event = robson_domain::Event::CapitalBaseRecalibrated {
+        previous_capital_base: dec!(1700),
+        new_capital_base: dec!(1600),
+        wallet_balance: dec!(1805),
+        carried_risk: dec!(5),
+        reason: "boundary_revision".to_string(),
+        evidence: scope().evidence(3, &"0".repeat(64)),
+        month: 1,
+        year: 2027,
+        timestamp: later(1),
+    };
+    let payload = serde_json::to_value(&event)?;
+    let stored =
+        robson_eventlog::Event::new(rig.tenant, JANUARY_STREAM, event.event_type(), payload)
+            .with_command_id(Uuid::now_v7());
+    robson_eventlog::append_event(&pool, JANUARY_STREAM, None, stored).await?;
+    revise(&rig, &pool, 3, dec!(1650), dec!(5)).await?;
+    let settled = everything(&rig, &pool).await?;
+    for at in [later(2), later(3)] {
+        let refusal = refused(publish_at(&rig, &pool, at).await);
+        ensure!(matches!(refusal, Refusal::Unbound(_)), "{refusal}");
+    }
+    ensure!(everything(&rig, &pool).await? == settled);
+    Ok(())
+}
+
+/// The receipt and the recalibration's projection land together: the
+/// receipt insert refused leaves the month unrecalibrated and the version
+/// unbumped (a receipt written after the apply's `COMMIT` would leave the
+/// projection without it), and the projection refused leaves no receipt.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn a_receipt_without_its_projection_never_lands(pool: PgPool) -> Result<()> {
+    let rig = reset_published(&pool).await?;
+    revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
+    recal_alone(&rig, &pool).await.unwrap();
+    for sql in [
+        "CREATE FUNCTION refuse_receipt() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN IF NEW.projection_name LIKE 'boundary_publication:%' THEN \
+         RAISE EXCEPTION 'receipt refused by the fixture'; END IF; RETURN NEW; END $$",
+        "CREATE TRIGGER refuse_receipt BEFORE INSERT ON projection_checkpoints FOR EACH ROW \
+         EXECUTE FUNCTION refuse_receipt()",
+    ] {
+        sqlx::query(sql).execute(&pool).await?;
+    }
+    let settled = everything(&rig, &pool).await?;
+    let failed = publish_at(&rig, &pool, later(2)).await.unwrap_err().to_string();
+    ensure!(failed.contains("receipt refused by the fixture"), "{failed}");
+    ensure!(everything(&rig, &pool).await? == settled, "no projection without its receipt");
+    ensure!(fr::month_row(&pool).await? == month(dec!(1805), dec!(0)));
+    sqlx::query("DROP TRIGGER refuse_receipt ON projection_checkpoints")
+        .execute(&pool)
+        .await?;
+    let healed = publish_at(&rig, &pool, later(3)).await.unwrap();
+    ensure!(healed.outcome == Outcome::RecalHealed(2), "{healed:?}");
+    ensure!(receipt_count(&rig, &pool).await? == 1);
+    Ok(())
+}
+
+/// A heal owed (the reset, then a recalibration, each appended alone) never
+/// applies while the system stream has an open suspension; once the
+/// suspension is cleared, the same poll heals it.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn heal_never_applies_a_suspended_system_stream(pool: PgPool) -> Result<()> {
+    let clear = "UPDATE stream_suspensions SET cleared_at = now() WHERE tenant_id = $1";
+    let rig = Rig::new(&pool).await?;
+    rig.complete(&pool, (0, 0, 0)).await?;
+    rig.append_alone(&pool).await.unwrap();
+    suspend_durably(&pool, rig.tenant, JANUARY_STREAM).await?;
+    let settled = everything(&rig, &pool).await?;
+    let refusal = reset_refused(publish_at(&rig, &pool, later(1)).await);
+    ensure!(matches!(refusal, first_reset::Refusal::Suspended(_)), "{refusal}");
+    ensure!(everything(&rig, &pool).await? == settled);
+    ensure!(fr::month_row(&pool).await?.is_none(), "the reset is not applied");
+    sqlx::query(clear).bind(rig.tenant).execute(&pool).await?;
+    let healed = publish_at(&rig, &pool, later(2)).await.unwrap();
+    ensure!(healed.outcome == Outcome::ResetHealed, "{healed:?}");
+
+    revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
+    recal_alone(&rig, &pool).await.unwrap();
+    suspend_durably(&pool, rig.tenant, JANUARY_STREAM).await?;
+    let settled = everything(&rig, &pool).await?;
+    let refusal = refused(publish_at(&rig, &pool, later(3)).await);
+    ensure!(matches!(refusal, Refusal::Suspended(_)), "{refusal}");
+    ensure!(everything(&rig, &pool).await? == settled);
+    ensure!(fr::month_row(&pool).await? == month(dec!(1805), dec!(0)));
+    sqlx::query(clear).bind(rig.tenant).execute(&pool).await?;
+    let healed = publish_at(&rig, &pool, later(4)).await.unwrap();
+    ensure!(healed.outcome == Outcome::RecalHealed(2), "{healed:?}");
+    ensure!(fr::month_row(&pool).await? == month(dec!(1700), dec!(5)));
+    Ok(())
+}
+
+/// ZB test 8: the stored reset and recalibration re-applied through the
+/// daemon's own applies change nothing (the reset's guarded write finds it
+/// landed; the recalibration's guard finds its receipt).
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn replaying_the_boundary_events_changes_nothing(pool: PgPool) -> Result<()> {
+    let rig = reset_published(&pool).await?;
+    revise(&rig, &pool, 2, dec!(1700), dec!(5)).await?;
+    publish_at(&rig, &pool, later(1)).await.unwrap();
+    let settled = everything(&rig, &pool).await?;
+    let stored = |event_type: &'static str| {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT event_id FROM event_log WHERE tenant_id = $1 AND event_type = $2",
+        )
+        .bind(rig.tenant)
+        .bind(event_type)
+        .fetch_one(&pool)
+    };
+    let reset_id = stored("month_boundary_reset").await?;
+    let recal_id = stored("capital_base_recalibrated").await?;
+    for _ in 0..2 {
+        let mut connection = pool.acquire().await?;
+        let envelope = sqlx::query_as(super::super::super::ENVELOPE)
+            .bind(reset_id)
+            .fetch_one(&mut *connection)
+            .await?;
+        let written = robson_projector::apply::apply_first_boundary_reset_on(
+            &mut connection,
+            &envelope,
+            &rig.accounting,
+        )
+        .await?;
+        ensure!(written == robson_projector::apply::GuardedWrite::ResetLanded, "{written:?}");
+        drop(connection);
+        let target = Target {
+            month: fr::january(),
+            stream: JANUARY_STREAM,
+            event_id: recal_id,
+            revision: 2,
+            predecessor: Tuple {
+                reset_at: fr::stamp(),
+                base: dec!(1805),
+                risk: dec!(0),
+            },
+            current: Tuple {
+                reset_at: fr::stamp(),
+                base: dec!(1700),
+                risk: dec!(5),
+            },
+        };
+        let (streams, journal) = registry();
+        let scope = scope();
+        let replay =
+            apply_recal(&pool, &rig.accounting, &streams, &journal, &scope, fr::command(), &target);
+        replay.await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        ensure!(!streams.is_suspended(JANUARY_STREAM));
+        ensure!(everything(&rig, &pool).await? == settled);
+    }
+    Ok(())
+}
