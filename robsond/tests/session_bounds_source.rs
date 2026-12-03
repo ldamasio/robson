@@ -224,6 +224,7 @@ fn module_declaration(line: &str) -> Option<&str> {
     name.bytes().all(is_ident).then_some(name)
 }
 
+#[derive(Clone)]
 struct Source {
     file: String,
     text: String,
@@ -1328,11 +1329,11 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // tx2, resume, abandonment and completion; it runs no statement of its
     // own: its endpoints take it as a router extension, which only the
     // daemon's cutover-mode composition adds, on the manager's own streams
-    // and PS's reads, and only with injected evidence. No production code
-    // implements that evidence or builds the report's venue facts (8m-7).
-    let report_users: BTreeSet<String> =
-        ["lib.rs", "cutover_tx.rs", tx2_rs, certificate].map(String::from).into();
-    assert_eq!(outside("cutover_report", "cutover_report"), report_users);
+    // and PS's reads, with the evidence its builder makes. C-1b: the one
+    // production evidence (`cutover_evidence.rs`) builds the venue facts
+    // through their constructor and implements the certificate's evidence
+    // trait; it is checked with the other C-1b amendments below.
+    c1b_certificate_fences(&sources).unwrap();
     let tx_users: BTreeSet<String> = ["lib.rs", certificate].map(String::from).into();
     assert_eq!(outside("cutover_tx", "cutover_tx"), tx_users);
     assert_eq!(
@@ -1345,15 +1346,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(naming("exclude("), only(completion));
     assert_eq!(outside("write_completion(", "cutover_completion_writes"), only(completion));
     assert_eq!(outside("CompletionInput", "cutover_tx"), only(certificate));
-    assert_eq!(outside("cutover_certificate", "cutover_certificate"), {
-        ["lib.rs", "api/cutover.rs", "daemon.rs", "stop.rs"].map(String::from).into()
-    });
     assert_eq!(outside("CutoverCertificate", "cutover_certificate"), {
         ["api/cutover.rs", "daemon.rs", "stop.rs"].map(String::from).into()
     });
     assert_eq!(naming("CutoverCertificate {"), only(certificate));
-    assert_eq!(naming("CutoverEvidence for"), none);
-    assert_eq!(naming("VenueFacts {"), only("cutover_report.rs"));
     let service = squeeze(&source(certificate));
     assert!(!service.contains("sqlx::query"), "the service sends no statement of its own");
     let tx1 = squeeze(&source("cutover_tx.rs"));
@@ -1521,6 +1517,114 @@ fn package5a_owners_stay_dormant_or_bounded() {
     let reader = "venue_ledger_store/leg_facts.rs";
     assert_eq!(outside("read_leg_facts", reader), only(boundary_completion));
     assert_eq!(outside("LEG_FACTS", reader), none);
+}
+
+/// C-1b's amendments of 8m-6's certificate fences (C1b-DESIGN-r5 §4.1),
+/// over `sources`: `Err` names the first set that differs.
+/// - `CutoverEvidence for`: exactly the production evidence's module;
+/// - `VenueFacts {` as a struct literal (an occurrence right after `->`, a
+///   return type, is skipped): only the report's module, where its constructor
+///   `VenueFacts::new` is;
+/// - the report's users gain `cutover_evidence.rs` (its facts' constructor,
+///   C6's observer trait), and so do the certificate's (the trait it
+///   implements);
+/// - the detector module's users are unchanged: C5's bound is computed in the
+///   read owner without naming it.
+fn c1b_certificate_fences(sources: &[Source]) -> Result<(), String> {
+    let set = |files: &[&str]| files.iter().map(|file| file.to_string()).collect::<BTreeSet<_>>();
+    let naming = |needle: &str| -> BTreeSet<String> {
+        sources
+            .iter()
+            .filter(|s| s.text.contains(needle))
+            .map(|s| s.file.clone())
+            .collect()
+    };
+    let outside = |needle: &str, owner: &str| -> BTreeSet<String> {
+        naming(needle).into_iter().filter(|file| !file.starts_with(owner)).collect()
+    };
+    let literals = |needle: &str| -> BTreeSet<String> {
+        let literal = |text: &str| {
+            text.match_indices(needle).any(|(at, _)| !text[..at].trim_end().ends_with("->"))
+        };
+        sources.iter().filter(|s| literal(&s.text)).map(|s| s.file.clone()).collect()
+    };
+    let evidence = "cutover_evidence.rs";
+    let expected = [
+        ("CutoverEvidence for", naming("CutoverEvidence for"), set(&[evidence])),
+        ("VenueFacts {", literals("VenueFacts {"), set(&["cutover_report.rs"])),
+        (
+            "cutover_report",
+            outside("cutover_report", "cutover_report"),
+            set(&[
+                "lib.rs",
+                "cutover_tx.rs",
+                "cutover_tx/tx2.rs",
+                "cutover_certificate.rs",
+                evidence,
+            ]),
+        ),
+        (
+            "cutover_certificate",
+            outside("cutover_certificate", "cutover_certificate"),
+            set(&["lib.rs", "api/cutover.rs", "daemon.rs", "stop.rs", evidence]),
+        ),
+        (
+            "balance_reconciliation",
+            outside("balance_reconciliation", "balance_reconciliation/"),
+            set(&[
+                "cutover_observation.rs",
+                "lib.rs",
+                "venue_ledger_store/cash/writer.rs",
+                "venue_ledger_store/cash/reanchor.rs",
+            ]),
+        ),
+    ];
+    for (what, found, wanted) in expected {
+        if found != wanted {
+            return Err(format!("{what} named by {found:?}, not {wanted:?}"));
+        }
+    }
+    // The constructor is the report's own; the evidence calls it.
+    let report = sources.iter().find(|s| s.file == "cutover_report.rs").map(|s| squeeze(&s.text));
+    if !report.is_some_and(|report| report.contains("pub(crate)fnnew(account:Result<")) {
+        return Err("VenueFacts::new is not the report's".into());
+    }
+    Ok(())
+}
+
+/// Each C-1b amendment keeps its negative mutant: one more use where the
+/// amended fence does not allow it is found.
+#[test]
+fn c1b_certificate_fences_refuse_their_mutants() {
+    let sources = production_sources();
+    c1b_certificate_fences(&sources).unwrap();
+    // The return type alone is no literal: the real evidence has one.
+    let evidence = source("cutover_evidence.rs");
+    assert!(squeeze(&evidence).contains("asyncfnvenue(&self)->VenueFacts{"), "{evidence}");
+    for (file, added, why) in [
+        ("daemon.rs", "impl CutoverEvidence for Other {}", "a second evidence impl"),
+        (
+            "cutover_evidence.rs",
+            "fn facts() -> VenueFacts { VenueFacts { account } }",
+            "a VenueFacts literal outside the report",
+        ),
+        ("daemon.rs", "let facts = crate::cutover_report::evaluate;", "a report use"),
+        (
+            "venue.rs",
+            "use crate::cutover_certificate::CutoverEvidence;",
+            "a certificate use",
+        ),
+        (
+            "venue_clock_owner/reads.rs",
+            "let u = crate::balance_reconciliation::account_u(u2);",
+            "the detector named by the read owner",
+        ),
+    ] {
+        let mut mutated = sources.clone();
+        let site = mutated.iter_mut().find(|s| s.file == file).expect(file);
+        site.text.push_str(&format!("\n{added}\n"));
+        assert!(c1b_certificate_fences(&mutated).is_err(), "{why} survived");
+    }
 }
 
 #[cfg(all(test, feature = "postgres"))]

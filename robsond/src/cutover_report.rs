@@ -151,6 +151,28 @@ pub(crate) struct VenueFacts {
     pub usdm: Result<[usize; 3], String>,
 }
 
+impl VenueFacts {
+    /// The venue part from each read as it ended (C-1b): the one constructor
+    /// outside this module's tests, so only here is a `VenueFacts` built.
+    pub(crate) fn new(
+        account: Result<InventoryObservation, String>,
+        order_types: Result<Vec<String>, String>,
+        costs: Result<ExecutionCostEnvelope, String>,
+        rules: Result<(), String>,
+        clock: Result<Duration, String>,
+        usdm: Result<[usize; 3], String>,
+    ) -> Self {
+        Self {
+            account,
+            order_types,
+            costs,
+            rules,
+            clock,
+            usdm,
+        }
+    }
+}
+
 /// C7's process memory: the gate's open incidents, the journal's latch and
 /// the suspended streams; clean is the default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

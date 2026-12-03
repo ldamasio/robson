@@ -324,6 +324,21 @@ fn open_order(record: &VenueOrderRecord) -> Result<OpenOrderRecord, ExecError> {
     })
 }
 
+impl SpotOrderRecord {
+    /// An open order as [`InventoryPort::account_observation`] keeps it: its
+    /// venue record (consistent quantities, a known side), its legacy view
+    /// and its pair. The cutover certificate's inventory (C-1b) maps the
+    /// budgeted triple's open orders through it, so both agree.
+    pub fn open_order_record(&self) -> Result<AccountOpenOrder, ExecError> {
+        let record = venue_record(self.clone())?;
+        Ok(AccountOpenOrder {
+            symbol: Symbol::from_pair(&record.symbol)?,
+            order: open_order(&record)?,
+            record: Some(record),
+        })
+    }
+}
+
 /// One asset's balance, as a holding: each component as given and never
 /// negative, or the answer is no evidence. Nothing is added, so no value the
 /// venue sends can overflow here.
@@ -741,13 +756,8 @@ impl InventoryPort for BinanceSpotAdapter {
             }
         }
         let mut open_orders = Vec::with_capacity(orders.len());
-        for order in orders {
-            let record = venue_record(order)?;
-            open_orders.push(AccountOpenOrder {
-                symbol: Symbol::from_pair(&record.symbol)?,
-                order: open_order(&record)?,
-                record: Some(record),
-            });
+        for order in &orders {
+            open_orders.push(order.open_order_record()?);
         }
         Ok(InventoryObservation {
             holdings,

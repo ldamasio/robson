@@ -664,6 +664,12 @@ fn read_reference_lines(path: &Path) -> &'static [&'static str] {
             // 5a: the binding of 8p-4's mark venue, its kline read and body.
             "let read = Read::Closed(SpotPreparedRead::Kline { start_ms });",
             "ReadBody::Closed(SpotReadBody::Kline(rows)) => Ok((receipt.status, rows)),",
+            // C-1b: the certificate's inventory and C1's order types, mapped
+            // where the read bodies are named.
+            "ReadBody::Closed(SpotReadBody::Account(body)),",
+            "ReadBody::Closed(SpotReadBody::OpenOrders(open)),",
+            "ReadBody::Closed(SpotReadBody::OpenOrderLists(listed)),",
+            "ReadBody::Closed(SpotReadBody::Rules(rules)) => Ok(rules.order_types.clone()),",
         ],
         _ => &[],
     }

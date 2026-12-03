@@ -50,6 +50,7 @@ fn spot(
         None,
         pool,
         client,
+        None,
     )
 }
 
@@ -81,6 +82,7 @@ async fn only_binance_spot_starts_non_trading() {
         None,
         unconnected(),
         usdm,
+        None,
     );
     assert!(refused(futures));
 }
@@ -643,8 +645,9 @@ async fn rehearse_running_cutover_daemon(pool: PgPool) -> anyhow::Result<()> {
         None,
         Arc::new(pool.clone()),
         client,
+        None,
     )?
-    .with_cutover_evidence(Arc::new(move |reads, _| {
+    .with_cutover_evidence(Arc::new(move |reads, _, _, _| {
         Arc::new(Evidence { facts: facts.clone(), reads })
     }));
     let (bound, mut listening) = tokio::sync::watch::channel(None);
@@ -715,4 +718,363 @@ async fn rehearse_running_cutover_daemon(pool: PgPool) -> anyhow::Result<()> {
     ensure!(journal.gate().read_only() == Some(ReadOnlyReason::Cutover));
     fake.verify_and_stop().await;
     rehearse_daemon_first_boundary(&pool, tenant, &uid, quote).await
+}
+
+/// C-1b (C1b-DESIGN-r5 §4 T4-T6): the daemon built by the sealed
+/// `VenueFactory::spot_selection`, its certificate on the production evidence
+/// over a loopback venue (the harness venue a `crash-points` factory takes),
+/// in process so the operator's verified test identity reaches its API.
+#[cfg(feature = "crash-points")]
+mod production_evidence {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering::SeqCst},
+        time::Duration,
+    };
+
+    use anyhow::{ensure, Context as _, Result};
+    use serde_json::{json, Value};
+    use tokio::{task::JoinHandle, time::Instant};
+
+    use super::*;
+    use crate::{
+        api::tests::{test_google_auth_config, verified_cutover_test_token},
+        config::VenueSelection,
+        cutover_certificate::STOP_CAUSE,
+        cutover_tx::seed_daemon_rehearsal,
+        stop::StopRequest,
+        venue::{observers, SpotDaemon, VenueFactory},
+        venue_clock_owner::reads::CertificateVenue,
+        DaemonResult,
+    };
+
+    const FAPI: &str = "/fapi/v2/positionRisk";
+
+    /// The sealed selection's daemon of `tenant` on `pool`, its Spot client
+    /// and C6's recipe on the loopback venue at `url`.
+    fn selected(pool: &PgPool, tenant: Uuid, url: &str) -> SpotDaemon {
+        let mut config = config(Some(tenant));
+        config.venue = VenueSelection::BinanceSpot;
+        config.binance.api_key = Some(CertificateVenue::KEY.into());
+        config.binance.api_secret = Some(CertificateVenue::SECRET.into());
+        config.market_data.symbols = vec!["BTCUSDT".to_string()];
+        let pool = Arc::new(pool.clone());
+        observers::with_harness(url, || VenueFactory::spot_selection(config, pool))
+            .expect("the sealed selection builds the non-trading daemon")
+    }
+
+    struct Running {
+        task: JoinHandle<DaemonResult<()>>,
+        stop: StopRequest,
+        journal: Arc<robson_exec::order_journal::OrderJournal>,
+        base: String,
+        http: reqwest::Client,
+    }
+
+    async fn run(mut daemon: SpotDaemon) -> Result<Running> {
+        let (bound, mut listening) = tokio::sync::watch::channel(None);
+        daemon.cutover_test_api = Some((test_google_auth_config(), bound));
+        let journal = Arc::clone(&daemon.order_journal);
+        let stop = StopRequest::default();
+        let task = tokio::spawn(Box::pin(daemon.run_until(stop.clone())));
+        let addr =
+            *tokio::time::timeout(Duration::from_secs(8), listening.wait_for(Option::is_some))
+                .await??;
+        let addr = addr.context("the daemon's API listener")?;
+        ensure!(addr.ip().is_loopback());
+        let http =
+            reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(30)).build()?;
+        Ok(Running {
+            task,
+            stop,
+            journal,
+            base: format!("http://{addr}"),
+            http,
+        })
+    }
+
+    impl Running {
+        async fn report(&self) -> Result<reqwest::Response> {
+            let url = format!("{}/venue/cutover", self.base);
+            Ok(self.http.get(url).bearer_auth(verified_cutover_test_token()).send().await?)
+        }
+
+        async fn certify(&self, hash: &Value) -> Result<reqwest::Response> {
+            let url = format!("{}/venue/cutover/certify", self.base);
+            let body = json!({ "report_hash": hash });
+            let post = self.http.post(url).bearer_auth(verified_cutover_test_token()).json(&body);
+            Ok(post.send().await?)
+        }
+
+        /// The first green report once the start's first TIME sample is in
+        /// (start + 61 s on a clean start).
+        async fn green(&self, fake: &CertificateVenue) -> Result<Value> {
+            tokio::time::timeout(Duration::from_secs(75), async {
+                while !fake.observed_time() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await?;
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let report: Value = self.report().await?.error_for_status()?.json().await?;
+                if report["passed"] == true {
+                    return Ok(report);
+                }
+            }
+            anyhow::bail!("no green report on the production evidence")
+        }
+
+        /// The clean stop's result, within the stop's deadline and a margin.
+        async fn stopped(self) -> Result<()> {
+            Ok(tokio::time::timeout(Duration::from_secs(30), self.task).await???)
+        }
+    }
+
+    /// One `(state, venue account bound, activation state)` per run of the
+    /// tenant, and the accounting row's version.
+    async fn runs(pool: &PgPool, tenant: Uuid) -> Result<Vec<(String, bool, Option<String>)>> {
+        Ok(sqlx::query_as(
+            "SELECT r.state,
+                    EXISTS (SELECT 1 FROM venue_accounts a WHERE a.cutover_id = r.cutover_id),
+                    (SELECT b.state FROM activation_bases b WHERE b.cutover_id = r.cutover_id)
+             FROM venue_cutovers r WHERE r.tenant_id = $1",
+        )
+        .bind(tenant)
+        .fetch_all(pool)
+        .await?)
+    }
+
+    /// A complete run, bound to its account, its activation certified.
+    fn complete() -> (String, bool, Option<String>) {
+        ("complete".to_string(), true, Some("certified".to_string()))
+    }
+
+    async fn accounting_version(pool: &PgPool, tenant: Uuid) -> Result<Option<i64>> {
+        Ok(sqlx::query_scalar("SELECT version FROM accounting_state WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_optional(pool)
+            .await?)
+    }
+
+    /// The tenant's latest epoch's clean-stop marker version.
+    async fn marker(pool: &PgPool, tenant: Uuid) -> Result<Option<i16>> {
+        Ok(sqlx::query_scalar(
+            "SELECT marker_version FROM process_epochs WHERE tenant_id = $1
+             ORDER BY epoch_seq DESC LIMIT 1",
+        )
+        .bind(tenant)
+        .fetch_one(pool)
+        .await?)
+    }
+
+    /// Every USD-M read carried the configured key and a valid signature, and
+    /// everything the daemon sent was served.
+    fn usdm_on_the_configured_key(fake: &CertificateVenue) -> Result<usize> {
+        let requests = fake.requests();
+        let usdm: Vec<_> = requests.iter().filter(|(path, _)| path.starts_with("/fapi/")).collect();
+        ensure!(usdm.iter().all(|(_, signed)| *signed == Some(true)), "{usdm:?}");
+        ensure!(fake.unserved() == 0, "{requests:?}");
+        Ok(usdm.len())
+    }
+
+    /// T4: the composed path. The factory builds no USD-M client; the
+    /// cutover-mode start's builder does, once. Its report is green on the
+    /// production evidence, certify completes and the daemon stops cleanly
+    /// with exactly one complete run, bound to its account and certified.
+    #[sqlx::test(migrations = "../migrations")]
+    #[ignore = "requires DATABASE_URL"]
+    async fn the_sealed_selection_certifies_with_production_evidence(pool: PgPool) -> Result<()> {
+        let tenant = seed_daemon_rehearsal(&pool).await?;
+        let fake = CertificateVenue::start().await;
+        let daemon = selected(&pool, tenant, &fake.url());
+        ensure!(daemon.cutover_evidence.is_some(), "the factory hands over its builder");
+        ensure!(observers::built(&fake.url()) == 0, "no USD-M client before the start");
+        let running = run(daemon).await?;
+        ensure!(observers::built(&fake.url()) == 1, "one USD-M client, in cutover mode");
+        ensure!(running.journal.gate().read_only() == Some(ReadOnlyReason::Cutover));
+        let report = running.green(&fake).await?;
+        ensure!(report["state"] == "no_certificate", "{report}");
+        ensure!(report["report"]["decision"]["uid"] == CertificateVenue::UID, "{report}");
+        let done = running.certify(&report["report"]["hash"]).await?;
+        ensure!(done.status() == 200, "{}", done.status());
+        let done: Value = done.json().await?;
+        ensure!(done["outcome"] == "complete", "{done}");
+        ensure!(running.stop.cause() == STOP_CAUSE);
+        running.stopped().await?;
+        let written = runs(&pool, tenant).await?;
+        ensure!(written == [complete()], "{written:?}");
+        ensure!(marker(&pool, tenant).await? == Some(2), "the clean stop's marker");
+        ensure!(usdm_on_the_configured_key(&fake)? >= 6, "C6 read for the report and tx1");
+        ensure!(observers::built(&fake.url()) == 1);
+        fake.shutdown().await;
+        Ok(())
+    }
+
+    /// A pool on `pool`'s database through a fresh proxy.
+    async fn proxied(pool: &PgPool) -> Result<(robson_testkit::db_proxy::DbProxy, PgPool)> {
+        let options = pool.connect_options();
+        let upstream = tokio::net::lookup_host((options.get_host(), options.get_port()))
+            .await?
+            .next()
+            .context("the fixture's address")?;
+        ensure!(upstream.ip().is_loopback());
+        let proxy = robson_testkit::db_proxy::DbProxy::start(upstream).await?;
+        let url = robson_testkit::daemon_process::database_url_through(
+            &std::env::var("DATABASE_URL")?,
+            proxy.addr(),
+            options.get_database().context("the fixture's database")?,
+        )?;
+        let proxied = PgPoolOptions::new().max_connections(8).connect(&url).await?;
+        Ok((proxy, proxied))
+    }
+
+    /// T5: completion's `COMMIT` lands but its answer is lost. The read-back
+    /// finds the run complete: 200, `complete`, and the clean stop, with
+    /// exactly the rows completion writes. A new daemon of the same tenant
+    /// starts pre-activation: no certificate (its route 503), no evidence
+    /// builder call and no USD-M client.
+    #[sqlx::test(migrations = "../migrations")]
+    #[ignore = "requires DATABASE_URL"]
+    async fn a_lost_completion_ack_reads_back_complete_and_restarts_pre_activation(
+        pool: PgPool,
+    ) -> Result<()> {
+        use robson_testkit::db_proxy::ProxyMode;
+
+        let tenant = seed_daemon_rehearsal(&pool).await?;
+        let fake = CertificateVenue::start().await;
+        let (proxy, proxied) = proxied(&pool).await?;
+        let running = run(selected(&proxied, tenant, &fake.url())).await?;
+        let report = running.green(&fake).await?;
+        proxy.set_mode(ProxyMode::DropCommitAckOf("INSERT INTO public.venue_accounts"));
+        let done = running.certify(&report["report"]["hash"]).await?;
+        ensure!(done.status() == 200, "{}", done.status());
+        let done: Value = done.json().await?;
+        ensure!(done["outcome"] == "complete", "{done}");
+        ensure!(proxy.stats().commit_acks_dropped == 1 && proxy.mode() == ProxyMode::Pass);
+        ensure!(running.stop.cause() == STOP_CAUSE);
+        running.stopped().await?;
+        let written = runs(&pool, tenant).await?;
+        ensure!(written == [complete()], "{written:?}");
+        let v1: i64 = sqlx::query_scalar("SELECT v1 FROM venue_cutovers WHERE tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(&pool)
+            .await?;
+        ensure!(accounting_version(&pool, tenant).await? == Some(v1 + 3), "completion's marker");
+        ensure!(marker(&pool, tenant).await? == Some(2));
+        ensure!(observers::built(&fake.url()) == 1);
+
+        // The restart: the same sealed selection, its builder counted.
+        let mut restarted = selected(&pool, tenant, &fake.url());
+        let builder = restarted.cutover_evidence.take().context("the production builder")?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        restarted.cutover_evidence = Some(Arc::new(move |reads, epoch, accounting, symbol| {
+            counted.fetch_add(1, SeqCst);
+            builder(reads, epoch, accounting, symbol)
+        }));
+        let sent = fake.requests().len();
+        let running = run(restarted).await?;
+        ensure!(running.journal.gate().read_only() == Some(ReadOnlyReason::PreActivation));
+        let route = running.report().await?;
+        ensure!(route.status() == 503, "no certificate after completion: {}", route.status());
+        running.stop.ask();
+        running.stopped().await?;
+        ensure!(calls.load(SeqCst) == 0, "no evidence builder call");
+        ensure!(observers::built(&fake.url()) == 1, "no USD-M client on the restart");
+        ensure!(fake.requests().len() == sent, "the restart sent nothing");
+        ensure!(runs(&pool, tenant).await?.len() == 1);
+        fake.shutdown().await;
+        Ok(())
+    }
+
+    /// Which certificate read a stop interrupts.
+    #[derive(Debug, Clone, Copy)]
+    enum During {
+        Report,
+        Certify,
+    }
+
+    /// T6, one case: a stop while C6's read is held. The client closes the
+    /// held `/fapi` connection within 2 s of the stop (its own request bound
+    /// is 10 s), nothing more is sent, the daemon stops cleanly within the
+    /// stop's deadline (marker 2), and no run, certificate, activation or
+    /// venue account is written, nor the accounting version advanced: only
+    /// tx1's first insert of the absent row, at its initial version, may land.
+    async fn stop_during(pool: &PgPool, during: During) -> Result<()> {
+        let tenant = seed_daemon_rehearsal(pool).await?;
+        ensure!(accounting_version(pool, tenant).await?.is_none(), "no accounting row");
+        let fake = CertificateVenue::start().await;
+        let running = run(selected(pool, tenant, &fake.url())).await?;
+        let report = running.green(&fake).await?;
+        fake.hold_next(FAPI);
+        let held = {
+            let (http, base) = (running.http.clone(), running.base.clone());
+            let hash = report["report"]["hash"].clone();
+            tokio::spawn(async move {
+                let request = match during {
+                    During::Report => http.get(format!("{base}/venue/cutover")),
+                    During::Certify => http
+                        .post(format!("{base}/venue/cutover/certify"))
+                        .json(&json!({ "report_hash": hash })),
+                };
+                request.bearer_auth(verified_cutover_test_token()).send().await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(25), async {
+            while fake.held() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        let asked = std::time::Instant::now();
+        let sent = fake.requests().len();
+        running.stop.ask();
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some((_, at)) = fake.dropped().into_iter().find(|(path, _)| path == FAPI) {
+                    return at;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("the held USD-M connection was never closed")?;
+        let waited = closed.saturating_duration_since(asked);
+        ensure!(waited < Duration::from_secs(2), "{during:?}: closed {waited:?} after the stop");
+        let began = Instant::now();
+        running.stopped().await?;
+        ensure!(began.elapsed() < Duration::from_secs(25), "within the stop's deadline");
+        // The interrupted request ended with the daemon, whatever it answered.
+        let _ = tokio::time::timeout(Duration::from_secs(5), held).await?;
+        ensure!(fake.requests().len() == sent, "{during:?}: sent after the stop");
+        ensure!(marker(pool, tenant).await? == Some(2), "{during:?}: the clean marker");
+        ensure!(runs(pool, tenant).await?.is_empty(), "{during:?}: a run written");
+        let written: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM activation_bases WHERE tenant_id = $1),
+                    (SELECT count(*) FROM venue_accounts WHERE tenant_id = $1)",
+        )
+        .bind(tenant)
+        .fetch_one(pool)
+        .await?;
+        ensure!(written == (0, 0), "{during:?}: {written:?}");
+        let version = accounting_version(pool, tenant).await?;
+        ensure!(matches!(version, None | Some(0)), "{during:?}: version {version:?}");
+        fake.shutdown().await;
+        Ok(())
+    }
+
+    /// T6: a stop during `GET /venue/cutover` with C6's read held (each case
+    /// on its own database: the month's state is one row per month).
+    #[sqlx::test(migrations = "../migrations")]
+    #[ignore = "requires DATABASE_URL"]
+    async fn a_stop_cancels_a_held_usdm_read(pool: PgPool) -> Result<()> {
+        stop_during(&pool, During::Report).await
+    }
+
+    /// T6: a stop during a certify's report read with C6's read held.
+    #[sqlx::test(migrations = "../migrations")]
+    #[ignore = "requires DATABASE_URL"]
+    async fn a_stop_cancels_a_held_usdm_read_during_certify(pool: PgPool) -> Result<()> {
+        stop_during(&pool, During::Certify).await
+    }
 }

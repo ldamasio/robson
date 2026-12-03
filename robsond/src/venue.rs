@@ -412,6 +412,11 @@ impl VenueFactory {
     /// non-trading constructor before anything else wraps it, the chart
     /// history and the daemon take that same client, and nothing returns it.
     /// An identity that is not Binance mainnet production is refused.
+    ///
+    /// C-1b §1.2, §2: the daemon gets the cutover certificate's production
+    /// evidence builder. Here only C6's credential recipe is captured; the
+    /// USD-M read client is built inside the builder, which a start calls
+    /// only in cutover mode, so no other start has one.
     pub fn spot_selection(config: Config, pool: Arc<sqlx::PgPool>) -> DaemonResult<SpotDaemon> {
         if config.venue != VenueSelection::BinanceSpot {
             return Err(DaemonError::Config(
@@ -419,11 +424,131 @@ impl VenueFactory {
             ));
         }
         let client = spot_client(&config)?;
+        let recipe = UsdmRecipe::of(&config)?;
         let venue = Arc::new(BinanceSpotAdapter::non_trading(Arc::clone(&client))?);
         let ohlcv = Arc::new(BinanceSpotOhlcv::new(Arc::clone(&client))?);
         let feed = Arc::new(BinanceSpotTradeFeed::new());
         info!("Exchange: Binance Spot (non-trading)");
-        crate::Daemon::non_trading_spot(config, venue, feed, ohlcv, None, pool, client)
+        let evidence: crate::daemon::CutoverEvidenceBuilder =
+            Arc::new(move |reads, _epoch, accounting, symbol| {
+                let observer: Arc<dyn crate::cutover_evidence::UsdmReadObserver> =
+                    recipe.observer();
+                Arc::new(crate::cutover_evidence::SpotCutoverEvidence::new(
+                    reads,
+                    accounting,
+                    symbol,
+                    Some(observer),
+                ))
+            });
+        crate::Daemon::non_trading_spot(
+            config,
+            venue,
+            feed,
+            ohlcv,
+            None,
+            pool,
+            client,
+            Some(evidence),
+        )
+    }
+}
+
+/// C6's USD-M read observer as [`VenueFactory::spot_selection`] captures it
+/// (C-1b §1.2, 8m Q1): the configured key and secret and the endpoint
+/// choice, mainnet as the Spot client's (a `crash-points` build may name the
+/// harness venue, as `usdm_client` does). No client exists until
+/// [`Self::observer`], which only the cutover-mode evidence builder calls.
+/// That client is never closed (it sends only C6's signed GETs) and goes
+/// nowhere else.
+#[cfg(feature = "postgres")]
+struct UsdmRecipe {
+    api_key: String,
+    api_secret: String,
+    #[cfg(feature = "crash-points")]
+    harness: Option<String>,
+}
+
+#[cfg(feature = "postgres")]
+impl UsdmRecipe {
+    fn of(config: &Config) -> DaemonResult<Self> {
+        let (Some(api_key), Some(api_secret)) =
+            (config.binance.api_key.clone(), config.binance.api_secret.clone())
+        else {
+            return Err(DaemonError::Config(
+                "ROBSON_VENUE=binance_spot requires Binance credentials. Refusing to start on any \
+                 other venue."
+                    .to_string(),
+            ));
+        };
+        Ok(Self {
+            api_key,
+            api_secret,
+            #[cfg(feature = "crash-points")]
+            harness: std::env::var(robson_exec::crash_points::VENUE_URL_ENV).ok(),
+        })
+    }
+
+    /// C6's USD-M client, on the configured key.
+    fn observer(&self) -> Arc<BinanceRestClient> {
+        let (api_key, api_secret) = (self.api_key.clone(), self.api_secret.clone());
+        #[cfg(feature = "crash-points")]
+        if let Some(base_url) = &self.harness {
+            #[cfg(test)]
+            observers::built_on(base_url);
+            return Arc::new(BinanceRestClient::with_harness_base_url(
+                base_url.clone(),
+                api_key,
+                api_secret,
+            ));
+        }
+        Arc::new(BinanceRestClient::new(api_key, api_secret))
+    }
+}
+
+/// Test witnesses of the sealed selection (C-1b T4, T5): how many USD-M
+/// observers were built on each harness venue, and the one lock under which a
+/// test names a harness venue for the factory.
+#[cfg(all(test, feature = "crash-points"))]
+pub(crate) mod observers {
+    use std::{
+        collections::BTreeMap,
+        sync::{Mutex, MutexGuard},
+    };
+
+    static BUILT: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+    static HARNESS: Mutex<()> = Mutex::new(());
+
+    pub(super) fn built_on(base_url: &str) {
+        *BUILT
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(base_url.into())
+            .or_default() += 1;
+    }
+
+    /// The observers built on the harness venue at `base_url` so far.
+    pub(crate) fn built(base_url: &str) -> usize {
+        BUILT
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(base_url)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Held by every test that reads or sets the harness venue variable.
+    pub(crate) fn harness() -> MutexGuard<'static, ()> {
+        HARNESS.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// `build` with the factory's harness venue set to `base_url`, unset
+    /// again before the lock is released.
+    pub(crate) fn with_harness<T>(base_url: &str, build: impl FnOnce() -> T) -> T {
+        let _held = harness();
+        std::env::set_var(robson_exec::crash_points::VENUE_URL_ENV, base_url);
+        let built = build();
+        std::env::remove_var(robson_exec::crash_points::VENUE_URL_ENV);
+        built
     }
 }
 
@@ -723,6 +848,9 @@ mod tests {
     #[tokio::test]
     async fn the_production_identity_is_mainnet_production_only() {
         use Environment::{Development, Production, Test};
+        // No harness venue named meanwhile (C-1b's daemon tests name one).
+        #[cfg(feature = "crash-points")]
+        let _harness = observers::harness();
         for (credentials, use_testnet, environment) in [
             (false, false, Production),
             (true, true, Production),

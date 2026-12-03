@@ -129,6 +129,10 @@ mod cutover_mode;
 #[cfg(feature = "postgres")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod cutover_certificate;
+// ADR-0056 C-1b: the certificate's production venue evidence, which only the
+// sealed Spot selection's evidence builder constructs (cutover mode only).
+#[cfg(feature = "postgres")]
+mod cutover_evidence;
 #[cfg(feature = "postgres")]
 pub mod db_session;
 #[cfg(feature = "postgres")]

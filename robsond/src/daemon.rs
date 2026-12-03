@@ -139,8 +139,8 @@ pub struct Daemon<E: Venue + 'static, S: Store + 'static> {
     #[cfg(feature = "postgres")]
     spot_reads: tokio::sync::watch::Sender<Option<crate::venue_clock_owner::reads::SpotReads>>,
     /// The cutover certificate's venue evidence on a cutover-mode start's
-    /// reads (8m-7, PLAN §6.1): injected only by a fixture; `None` keeps the
-    /// cutover API absent on every production daemon.
+    /// reads (8m-7, PLAN §6.1; C-1b): the sealed Spot selection's production
+    /// builder, or a fixture's in tests; `None` keeps the cutover API absent.
     #[cfg(feature = "postgres")]
     cutover_evidence: Option<CutoverEvidenceBuilder>,
     #[cfg(all(test, feature = "postgres"))]
@@ -285,19 +285,24 @@ struct PreparedStart {
     /// (PS-6); `None` on every other start.
     #[cfg(feature = "postgres")]
     reads: Option<crate::venue_clock_owner::reads::SpotReads>,
-    /// A cutover-mode start's certificate service (8m-7), only when evidence
-    /// was injected; `None` on every other start.
+    /// A cutover-mode start's certificate service (8m-7), only when the
+    /// daemon has an evidence builder (C-1b: the sealed Spot selection's);
+    /// `None` on every other start.
     #[cfg(feature = "postgres")]
     certificate: Option<Arc<crate::cutover_certificate::CutoverCertificate>>,
 }
 
 /// The cutover certificate's venue evidence, built on a cutover-mode start's
-/// budgeted reads and its epoch (8m-7). Only a fixture supplies one.
+/// budgeted reads, its epoch, and the accounting context and operated pair
+/// its certificate runs on (8m-7; C-1b §2). Production's is the sealed Spot
+/// selection's; a fixture may supply one in tests.
 #[cfg(feature = "postgres")]
 pub(crate) type CutoverEvidenceBuilder = Arc<
     dyn Fn(
             crate::venue_clock_owner::reads::SpotReads,
             uuid::Uuid,
+            &crate::balance_accounting::BalanceAccounting,
+            &Symbol,
         ) -> Arc<dyn crate::cutover_certificate::CutoverEvidence>
         + Send
         + Sync,
@@ -817,8 +822,16 @@ impl<E: Venue + 'static> Daemon<E, MemoryStore> {
     /// Its journal refuses every batch and its gate every mutation, from
     /// before the journal is shared. Its start inserts a balance account's
     /// epoch, then composes its budget, its TIME owner and its budgeted reads
-    /// (PS-6), and runs neither the trading startup nor its workers.
+    /// (PS-6), and runs neither the trading startup nor its workers. A
+    /// cutover-mode start builds its certificate's evidence with `evidence`
+    /// (C-1b: the sealed selection's production builder); without one the
+    /// cutover API answers 503.
     #[cfg(feature = "postgres")]
+    #[allow(
+        private_interfaces,
+        clippy::too_many_arguments,
+        reason = "called only by the crate's sealed Spot selection"
+    )]
     pub fn non_trading_spot(
         config: Config,
         venue: Arc<E>,
@@ -827,6 +840,7 @@ impl<E: Venue + 'static> Daemon<E, MemoryStore> {
         projection_recovery: Option<Arc<dyn ProjectionRecovery>>,
         pg_pool: Arc<sqlx::PgPool>,
         client: Arc<robson_connectors::BinanceRestClient>,
+        evidence: Option<CutoverEvidenceBuilder>,
     ) -> DaemonResult<Self> {
         if venue.id().as_str() != robson_exec::venue::VenueId::BINANCE_SPOT
             || venue.capabilities().account_kind != robson_exec::venue::AccountKind::BalanceAccount
@@ -839,7 +853,7 @@ impl<E: Venue + 'static> Daemon<E, MemoryStore> {
         let clock = robson_exec::venue_clock::NativeClock::initialize().map_err(|error| {
             DaemonError::Config(format!("Spot non-trading clock refused: {error:?}"))
         })?;
-        let daemon = Self::assemble_with_recovery(
+        let mut daemon = Self::assemble_with_recovery(
             config,
             venue,
             market_data,
@@ -849,6 +863,7 @@ impl<E: Venue + 'static> Daemon<E, MemoryStore> {
             None,
             Some((client, Arc::new(clock))),
         );
+        daemon.cutover_evidence = evidence;
         match daemon.order_journal.gate().read_only() {
             Some(robson_exec::gate::ReadOnlyReason::NonTrading) => Ok(daemon),
             _ => Err(DaemonError::Config("Non-trading refusal not set".into())),
@@ -1067,10 +1082,9 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
     }
 
     /// Serve the cutover certificate on a cutover-mode non-trading start, its
-    /// venue evidence built by `build` on that start's reads (8m-7). Only a
-    /// fixture calls this; without it the cutover API stays absent.
-    #[cfg(feature = "postgres")]
-    #[allow(dead_code, reason = "only fixture evidence enables the cutover API")]
+    /// venue evidence built by `build` on that start's reads (8m-7): a test
+    /// fixture's, in place of the sealed selection's production builder.
+    #[cfg(all(test, feature = "postgres"))]
     pub(crate) fn with_cutover_evidence(mut self, build: CutoverEvidenceBuilder) -> Self {
         self.cutover_evidence = Some(build);
         self
@@ -1782,9 +1796,11 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
             };
             let (clock, reads) = non_trading_owner(pool, tenant_id, &start, client, clock).await?;
             // Nothing below can fail: the service is built on the same
-            // streams, journal, gate and epoch the daemon runs on.
+            // streams, journal, gate and epoch the daemon runs on, its
+            // evidence on the same reads, accounting context and pair.
             let certificate = match cutover {
                 Some((build, (accounting, symbol, streams))) => {
+                    let evidence = build(reads.clone(), start.epoch.epoch_id, &accounting, &symbol);
                     let certificate =
                         Arc::new(crate::cutover_certificate::CutoverCertificate::new(
                             (**pool).clone(),
@@ -1793,7 +1809,7 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
                             symbol,
                             Arc::clone(&self.order_journal),
                             streams,
-                            build(reads.clone(), start.epoch.epoch_id),
+                            evidence,
                             stop.clone(),
                         ));
                     Some(certificate)

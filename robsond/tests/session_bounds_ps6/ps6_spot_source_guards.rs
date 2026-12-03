@@ -128,11 +128,10 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
         "{non_trading}"
     );
     assert!(!non_trading.contains("self.serve("), "{non_trading}");
-    assert_eq!(text.matches("with_cutover_evidence(").count(), 1, "{text}");
     assert_eq!(text.matches("CutoverCertificate::new(").count(), 1, "{text}");
-    assert!(sources
-        .iter()
-        .all(|site| { site.file == "daemon.rs" || !site.text.contains("with_cutover_evidence(") }));
+    let raw = fs::read_to_string(src().join(daemon)).unwrap();
+    evidence_fixture_is_test_only(&sources, &raw).unwrap();
+    usdm_observer_only_in_the_builder(&sources).unwrap();
     assert_eq!(text.matches(".send_replace(Some(").count(), 1, "{text}");
     // Its one connection inherits the pool's bounds and tightens them at
     // startup, before its first statement.
@@ -147,6 +146,121 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
         "{observe}"
     );
     assert!(observe.contains("letmutconnection=options.connect().await"), "{observe}");
+}
+
+/// C-1b §4.1: the fixture evidence setter is a test-only definition in the
+/// daemon, once, and no production code calls it (`sources` are production
+/// code, `raw` the daemon's whole file).
+fn evidence_fixture_is_test_only(sources: &[Source], raw: &str) -> Result<(), String> {
+    let gated =
+        "#[cfg(all(test, feature = \"postgres\"))]\n    pub(crate) fn with_cutover_evidence(";
+    if raw.matches("fn with_cutover_evidence(").count() != 1 || !raw.contains(gated) {
+        return Err("with_cutover_evidence( is not one test-only definition".into());
+    }
+    let called: Vec<&str> = sources
+        .iter()
+        .filter(|s| s.text.contains("with_cutover_evidence("))
+        .map(|s| s.file.as_str())
+        .collect();
+    if !called.is_empty() {
+        return Err(format!("with_cutover_evidence( in production: {called:?}"));
+    }
+    Ok(())
+}
+
+/// C-1b §1.2, §4.1: C6's USD-M client (the recipe's `observer()`) is built
+/// only inside the sealed selection's evidence builder closure, which a start
+/// calls only in cutover mode; `UsdmReadObserver` is named only by the
+/// report, the evidence and that closure. The existing USD-M and Spot client
+/// sites are unchanged.
+fn usdm_observer_only_in_the_builder(sources: &[Source]) -> Result<(), String> {
+    let venue = sources.iter().find(|s| s.file == "venue.rs").ok_or("no venue.rs")?;
+    let sealed = squeeze(&function(&venue.text, "pub fn spot_selection("));
+    let opening = "letevidence:crate::daemon::CutoverEvidenceBuilder=Arc::new(move|reads,_epoch,\
+                   accounting,symbol|{";
+    let start = sealed.find(opening).ok_or_else(|| format!("no evidence builder: {sealed}"))?;
+    let end = start
+        + sealed[start..]
+            .find("});crate::Daemon::non_trading_spot(")
+            .ok_or_else(|| format!("the builder is not handed to the daemon: {sealed}"))?;
+    let closure = &sealed[start..end];
+    let built: Vec<(String, usize)> = sources
+        .iter()
+        .map(|s| (s.file.clone(), squeeze(&s.text).matches(".observer()").count()))
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    if built != [("venue.rs".to_string(), 1)] || closure.matches(".observer()").count() != 1 {
+        return Err(format!("the USD-M observer is built outside the builder: {built:?}"));
+    }
+    if !closure.contains(
+        "letobserver:Arc<dyncrate::cutover_evidence::UsdmReadObserver>=recipe.observer();",
+    ) || !sealed.ends_with(
+        "crate::Daemon::non_trading_spot(config,venue,feed,ohlcv,None,pool,client,Some(evidence),)}",
+    ) {
+        return Err(format!("not the builder's observer: {sealed}"));
+    }
+    let named: BTreeSet<&str> = sources
+        .iter()
+        .filter(|s| s.text.contains("UsdmReadObserver"))
+        .map(|s| s.file.as_str())
+        .collect();
+    let allowed = BTreeSet::from(["cutover_report.rs", "cutover_evidence.rs", "venue.rs"]);
+    if named != allowed || squeeze(&venue.text).matches("UsdmReadObserver").count() != 1 {
+        return Err(format!("UsdmReadObserver named by {named:?}"));
+    }
+    Ok(())
+}
+
+/// The C-1b amendments keep their negative mutants: a production call of
+/// the fixture setter, or the observer built eagerly in the factory body
+/// (or a second time), is found.
+#[test]
+fn ps6_c1b_amendments_refuse_their_mutants() {
+    let sources = production_sources();
+    let raw = fs::read_to_string(src().join("daemon.rs")).unwrap();
+    evidence_fixture_is_test_only(&sources, &raw).unwrap();
+    usdm_observer_only_in_the_builder(&sources).unwrap();
+    let with = |file: &str, edit: &dyn Fn(&str) -> String| -> Vec<Source> {
+        let mut mutated = sources.clone();
+        let site = mutated.iter_mut().find(|s| s.file == file).expect(file);
+        site.text = edit(&site.text);
+        mutated
+    };
+    let called = with("daemon.rs", &|text| {
+        format!("{text}\nfn f(d: D) {{ d.with_cutover_evidence(b); }}\n")
+    });
+    assert!(
+        evidence_fixture_is_test_only(&called, &raw).is_err(),
+        "a production call survived"
+    );
+    let ungated = raw.replace(
+        "#[cfg(all(test, feature = \"postgres\"))]\n    pub(crate) fn with_cutover_evidence(",
+        "#[cfg(feature = \"postgres\")]\n    pub(crate) fn with_cutover_evidence(",
+    );
+    assert!(
+        evidence_fixture_is_test_only(&sources, &ungated).is_err(),
+        "an ungated definition"
+    );
+    let eager = with("venue.rs", &|text| {
+        text.replacen(
+            "let recipe = UsdmRecipe::of(&config)?;",
+            "let recipe = UsdmRecipe::of(&config)?; let eager = recipe.observer();",
+            1,
+        )
+    });
+    assert!(usdm_observer_only_in_the_builder(&eager).is_err(), "an eager observer survived");
+    let elsewhere = with("daemon.rs", &|text| format!("{text}\nfn f(r: R) {{ r.observer(); }}\n"));
+    assert!(
+        usdm_observer_only_in_the_builder(&elsewhere).is_err(),
+        "a second observer survived"
+    );
+    let named = with("daemon.rs", &|text| {
+        format!("{text}\nuse crate::cutover_evidence::UsdmReadObserver;\n")
+    });
+    assert!(
+        usdm_observer_only_in_the_builder(&named).is_err(),
+        "another observer user survived"
+    );
 }
 
 /// Every squeezed call `needle…)` in `code`: its arguments, split at their
