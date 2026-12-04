@@ -69,9 +69,18 @@ pub enum Job {
     BoundaryRecal,
     /// 8p-6's guarded recalibration apply with its receipt.
     BoundaryRecalApply,
+    /// C-3a §1.5: the boundary mark's one kline submission (HTTP, 2).
+    BoundaryMark,
+    /// C-3a §1.5: month K's completion in an ordinary tick: the nested mark
+    /// and the completion transaction (12 statements without a generation
+    /// or a carried leg; 13 scored).
+    BoundaryCompletion,
+    /// C-3a §1.4: an ordinary tick's whole publication step: its view, the
+    /// nested append and apply, and a lost-ACK confirmation view.
+    BoundaryPublication,
 }
 /// The [`Job`]s' `operation` labels, in its order.
-const JOBS: [&str; 7] = [
+const JOBS: [&str; 10] = [
     "boundary_tick",
     "boundary_zero_reset",
     "boundary_apply",
@@ -79,6 +88,9 @@ const JOBS: [&str; 7] = [
     "capital_observation",
     "boundary_recal",
     "boundary_recal_apply",
+    "boundary_mark",
+    "boundary_completion",
+    "boundary_publication",
 ];
 /// A job's observed operations and their summed work (count, sum), for the
 /// measured statement budgets of other modules' tests (C-3 §3).

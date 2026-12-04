@@ -55,6 +55,7 @@ fn sample(id: u128) -> Published {
         id: raw.id,
         arithmetic: raw.arithmetic().unwrap(),
         u2: raw.numbers().unwrap().u2,
+        receive: raw.receive,
     }
 }
 

@@ -5,12 +5,14 @@
 //! Before any certificate, a month with neither a landed reset nor an
 //! activation row gets 8p's own reset at basis 0, under R2's guard and the
 //! month's command id. The futures-wallet reset never runs on such a daemon;
-//! completion and publication are 8p-5's and 8p-6's.
+//! completion and publication are 8p-5's and 8p-6's, composed by C-3a's
+//! ordinary tick ([`tick`]) on a non-trading Spot start.
 //!
 //! Each transaction here, the zero reset's apply included, runs within
 //! [`DEADLINE`] on a connection it owns; a late or failed one is dropped and
-//! its connection retired raw. The daemon's main loop is the only caller
-//! besides the startup, so the tick is single flight.
+//! its connection retired raw. The daemon's poll (its main loop's, or a
+//! non-trading start's inline poll) is the only caller besides the startups,
+//! so the tick is single flight.
 //!
 //! 8p-O: each statement attempt here is an `operation_io` span, counted under
 //! its operation's root: the tick's (the daemon's) or the zero reset's append
@@ -38,45 +40,23 @@ use crate::{
     operation_observation::{job, Job},
 };
 
-// 8p-4's mark and owner seams; 8p-5's completion takes their answers.
-#[cfg_attr(not(test), allow(dead_code, reason = "8p-5 is the first caller"))]
+// 8p-4's mark and owner seams; C-3a's ordinary tick takes the mark (the
+// owner's seam stays dormant until 8j, item by item).
 pub(crate) mod mark;
 // 8p-5's read-side context of a completion, read by its transaction.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "8p-5's completion is the first caller")
-)]
 pub(crate) mod context;
 // 8p-5's guarded writes of a completion, written by its transaction.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "8p-5's completion is the first caller")
-)]
 pub(crate) mod completion_writes;
-// 8p-5's completion transaction; the boundary tick calls it once the 5a
-// composition binds the mark venue, the owner and the gate.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the 5a composition binds its inputs")
-)]
+// 8p-5's completion transaction; C-3a's ordinary tick composes it.
 pub(crate) mod completion;
-
-// 8p-6's first reset over a complete revision; the boundary tick is its first
-// caller.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "8p-6's boundary tick is the first caller")
-)]
+// 8p-6's first reset over a complete revision, inside the publication.
 pub(crate) mod first_reset;
-
 // 8p-6's publication after the first reset (C-3): the recalibrations, their
 // guarded applies and receipts, the breaker reconciliation and engine
-// capital; C-3a's boundary tick is the first caller.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "C-3a's boundary tick is the first caller")
-)]
+// capital; C-3a's ordinary tick is the caller.
 pub(crate) mod publication;
+// C-3a §1.5: the completion composition an ordinary tick runs.
+pub(crate) mod tick;
 
 /// Why a boundary step wrote nothing (but after an unanswered `COMMIT`,
 /// which may have landed, PLAN-r3 §7.1); the next poll retries.

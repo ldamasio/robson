@@ -101,6 +101,9 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
     let service = at(&start, "CutoverCertificate::new(");
     assert!(labelled < evidence && evidence < mode && mode < context);
     assert!(context < composed && composed < service);
+    // C-3a §1.1: the pending rows, then the durable suspensions, after the
+    // label and before the certificate and the owner.
+    c3a_start_order(&start).unwrap();
 
     // Non-trading starts publish their reads until the stop and serve the
     // API in every mode (8m-6); a certificate service, when built, is only an
@@ -115,7 +118,6 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
         "self.start_api_server_until(shutdown.clone(),",
         "Some(certificate)=>router.layer(axum::Extension(certificate)),None=>router,",
         "asked.ask_by(tokio::time::Instant::now(),\"api_unavailable\");",
-        "letstopped=stopping.await;self.spot_reads.send_replace(None);",
     ];
     assert!(
         sequence
@@ -128,6 +130,9 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
         "{non_trading}"
     );
     assert!(!non_trading.contains("self.serve("), "{non_trading}");
+    // C-3a §1.2: then the boundary poll, inline, and only then the stop.
+    c3a_run_until_poll(non_trading).unwrap();
+    c3a_poll_loop(&squeeze(&function(&text, "async fn non_trading_poll("))).unwrap();
     assert_eq!(text.matches("CutoverCertificate::new(").count(), 1, "{text}");
     let raw = fs::read_to_string(src().join(daemon)).unwrap();
     evidence_fixture_is_test_only(&sources, &raw).unwrap();
@@ -146,6 +151,110 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
         "{observe}"
     );
     assert!(observe.contains("letmutconnection=options.connect().await"), "{observe}");
+}
+
+/// C-3a §1.1, §3.1: in `start_epoch` (squeezed), the label, the pending rows,
+/// the durable suspensions, then the certificate's evidence and the owner.
+fn c3a_start_order(start: &str) -> Result<(), String> {
+    let at = |needle: &str| start.find(needle).ok_or(format!("`{needle}` not in {start}"));
+    let order = [
+        at("letmode=select_mode(self.order_journal.gate(),pool,")?,
+        at("crate::boundary::write_pending(&pool,&accounting,Utc::now())")?,
+        at(".load_stream_suspensions().await?")?,
+        at("match&self.cutover_evidence{")?,
+        at("non_trading_owner(pool,tenant_id,&start,client,clock)")?,
+    ];
+    if order.windows(2).all(|w| w[0] < w[1]) {
+        Ok(())
+    } else {
+        Err(format!("{order:?}: {start}"))
+    }
+}
+
+/// C-3a §1.2, §3.1: in `run_until`'s non-trading slice (squeezed), after the
+/// API: the poll's registration, the poll inline under `unless_stopped`, the
+/// stop's result, then the reads withdrawn; nothing spawned, served or
+/// started up there.
+fn c3a_run_until_poll(non_trading: &str) -> Result<(), String> {
+    let mut from = non_trading
+        .find("asked.ask_by(tokio::time::Instant::now(),\"api_unavailable\");")
+        .ok_or("no API branch")?;
+    for needle in [
+        ".register()",
+        "unless_stopped(self.non_trading_poll(",
+        "Ok(())=>stopping.await,",
+        "self.spot_reads.send_replace(None);",
+    ] {
+        from += non_trading[from..].find(needle).ok_or(format!("`{needle}` out of order"))?;
+    }
+    for refused in ["tokio::spawn(", "self.serve(", "self.start_up("] {
+        if non_trading.contains(refused) {
+            return Err(format!("{refused} in the non-trading slice: {non_trading}"));
+        }
+    }
+    Ok(())
+}
+
+/// C-3a §1.2, §3.1: the poll's loop selects the stop's cancellation first,
+/// before either tick, and its guard is dropped once, as its last statement,
+/// after the loop. `poll` is the squeezed `non_trading_poll`.
+fn c3a_poll_loop(poll: &str) -> Result<(), String> {
+    let at = |needle: &str| poll.find(needle).ok_or(format!("`{needle}` not in {poll}"));
+    let (biased, cancelled) = (at("biased;")?, at("shutdown.cancelled()=>break")?);
+    let (cutover, ordinary) = (at("boundary_tick(")?, at("ordinary_tick(")?);
+    let looped = at("loop{")?;
+    if !(looped < biased && biased < cancelled && cancelled < cutover && cancelled < ordinary) {
+        return Err(format!("the cancellation arm does not come first: {poll}"));
+    }
+    if poll.matches("drop(retiring)").count() != 1 || !poll.ends_with("drop(retiring);}") {
+        return Err(format!("the guard is not dropped once, last: {poll}"));
+    }
+    Ok(())
+}
+
+/// The C-3a amendments keep their negative mutants: the pending rows after
+/// the owner; the poll after the stop's result, or spawned; the
+/// cancellation arm removed; the guard dropped before the loop.
+#[test]
+fn ps6_c3a_amendments_refuse_their_mutants() {
+    let text = source("daemon.rs");
+    let start = squeeze(&function(&text, "async fn start_epoch(&self,"));
+    c3a_start_order(&start).unwrap();
+    let pending = "crate::boundary::write_pending(&pool,&accounting,Utc::now())";
+    let owner = "non_trading_owner(pool,tenant_id,&start,client,clock)";
+    let late =
+        start
+            .replacen(pending, "pending()", 1)
+            .replacen(owner, &format!("{owner};{pending}"), 1);
+    assert!(c3a_start_order(&late).is_err(), "pending rows after the owner survived");
+
+    let run = squeeze(&function(&text, "pub async fn run_until("));
+    let begin = run.find("ifletSome(reads)=prepared_start.reads{").unwrap();
+    let end = run.find("journal.acquire(OperationKind::Startup)").unwrap();
+    let non_trading = &run[begin..end];
+    c3a_run_until_poll(non_trading).unwrap();
+    let poll = "unless_stopped(self.non_trading_poll(";
+    let after = non_trading.replacen(poll, "unless_stopped(self.other(", 1).replacen(
+        "Ok(())=>stopping.await,",
+        &format!("Ok(())=>stopping.await,{poll}"),
+        1,
+    );
+    assert!(c3a_run_until_poll(&after).is_err(), "the poll after the stop's result survived");
+    let spawned = non_trading.replacen(poll, "tokio::spawn(self.non_trading_poll(", 1);
+    assert!(c3a_run_until_poll(&spawned).is_err(), "a spawned poll survived");
+
+    let raw = squeeze(&function(&text, "async fn non_trading_poll("));
+    c3a_poll_loop(&raw).unwrap();
+    let unarmed = raw.replacen("_=shutdown.cancelled()=>break,ticked=", "ticked=", 1);
+    assert_ne!(unarmed, raw);
+    assert!(c3a_poll_loop(&unarmed).is_err(), "a loop without its cancellation arm survived");
+    let early = raw.replacen("drop(retiring);}", "}", 1).replacen(
+        "interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);loop{",
+        "interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);drop(retiring);loop{",
+        1,
+    );
+    assert_ne!(early, raw);
+    assert!(c3a_poll_loop(&early).is_err(), "the guard dropped before the loop survived");
 }
 
 /// C-1b §4.1: the fixture evidence setter is a test-only definition in the

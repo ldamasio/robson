@@ -1380,10 +1380,16 @@ fn package5a_owners_stay_dormant_or_bounded() {
         writer_rs.iter().cloned().chain([commit.to_string()]).collect();
     assert_eq!(outside("SETTLEMENT_BARRIER", "venue_ledger_store/settlement.rs"), barrier_users);
     let capture = "balance_reconciliation/capture.rs".to_string();
+    // C-3a §1.5: the ordinary tick's composition reads them before the
+    // completion transaction (its `Attempt`), as completion's callers must.
     let marks = barrier_users
         .iter()
         .cloned()
-        .chain([capture, boundary_completion.to_string()])
+        .chain([
+            capture,
+            boundary_completion.to_string(),
+            "boundary/tick.rs".to_string(),
+        ])
         .collect::<BTreeSet<_>>();
     assert_eq!(naming("invalidity_marks"), marks);
     assert_eq!(naming(".pending_evidence("), none);
@@ -1482,8 +1488,9 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // pending rows first. No production daemon is a balance account yet: the
     // factory refuses Spot and a Spot start needs a supervised handoff.
     // 5a: PS-5b's read owner implements 8p-4's mark venue (its boundary::
-    // names are the seam's trait and failure type); nothing calls the mark
-    // until 8p-5, and no other production text names the seam.
+    // names are the seam's trait and failure type), and no other production
+    // text names the seam. C-3a: the ordinary tick's composition alone calls
+    // the mark (c3a_boundary_fences).
     // 8l-8a2: the balance snapshot composes 8p-8's validity facts and its
     // qualification, and reuses the boundary's span and reset id. 8l-8c1:
     // the snapshot's leg-symbol lookup counts under the same span.
@@ -1497,7 +1504,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
     .into();
     assert_eq!(outside("boundary::", "boundary.rs"), users);
     assert_eq!(outside("MarkVenue", "boundary/"), only("venue_clock_owner/reads.rs"));
-    assert_eq!(naming("mark::kline_at"), none);
+    c3a_boundary_fences(&sources).unwrap();
     assert!(daemon.contains(
         "==robson_exec::venue::AccountKind::BalanceAccount{returnself.boundary_tick(now).await;}"
     ));
@@ -1517,6 +1524,131 @@ fn package5a_owners_stay_dormant_or_bounded() {
     let reader = "venue_ledger_store/leg_facts.rs";
     assert_eq!(outside("read_leg_facts", reader), only(boundary_completion));
     assert_eq!(outside("LEG_FACTS", reader), none);
+}
+
+/// C-3a §3.1's amendments of T8, over `sources`: `Err` names the first that
+/// differs.
+/// - the mark is called only by the ordinary tick's composition;
+/// - `BoundaryReads` outside `boundary/` only where it is implemented, the read
+///   owner; the clock evidence it extracts named only by the clock handle and
+///   the read owner;
+/// - the mark and completion roots opened only by the composition, the
+///   publication root only by the daemon's ordinary tick;
+/// - the kline's submission instrumented as one HTTP attempt to `klines`.
+fn c3a_boundary_fences(sources: &[Source]) -> Result<(), String> {
+    let set = |files: &[&str]| files.iter().map(|file| file.to_string()).collect::<BTreeSet<_>>();
+    let naming = |needle: &str| -> BTreeSet<String> {
+        sources
+            .iter()
+            .filter(|s| s.text.contains(needle))
+            .map(|s| s.file.clone())
+            .collect()
+    };
+    let outside = |needle: &str, owner: &str| -> BTreeSet<String> {
+        naming(needle).into_iter().filter(|file| !file.starts_with(owner)).collect()
+    };
+    let (tick, reads) = ("boundary/tick.rs", "venue_clock_owner/reads.rs");
+    let expected = [
+        ("mark::kline_at", naming("mark::kline_at"), set(&[tick])),
+        ("BoundaryReads", outside("BoundaryReads", "boundary/"), set(&[reads])),
+        (
+            "boundary_evidence(",
+            naming("boundary_evidence("),
+            set(&["venue_clock_owner/on_demand.rs", reads]),
+        ),
+        ("Job::BoundaryMark", naming("Job::BoundaryMark"), set(&[tick])),
+        ("Job::BoundaryCompletion", naming("Job::BoundaryCompletion"), set(&[tick])),
+        (
+            "Job::BoundaryPublication",
+            naming("Job::BoundaryPublication"),
+            set(&["daemon.rs"]),
+        ),
+    ];
+    for (what, found, wanted) in expected {
+        if found != wanted {
+            return Err(format!("{what} named by {found:?}, not {wanted:?}"));
+        }
+    }
+    let mark = sources.iter().find(|s| s.file == "boundary/mark.rs").ok_or("no mark.rs")?;
+    let kline = squeeze(&function(&mark.text, "pub(crate) async fn kline_at("));
+    if !kline.contains("io_kind=5_u64,io_endpoint=8_u64") {
+        return Err(format!("the kline's submission is not one HTTP attempt: {kline}"));
+    }
+    Ok(())
+}
+
+/// C-3a §3.1: boundary.rs's six 8p module declarations carry no blanket
+/// dead-code allow (each dormant item has its own); `validity` keeps its.
+fn c3a_no_blanket_allow(boundary: &str) -> Result<(), String> {
+    for module in [
+        "mark",
+        "context",
+        "completion_writes",
+        "completion",
+        "first_reset",
+        "publication",
+        "validity",
+    ] {
+        let declaration = format!("pub(crate) mod {module};");
+        let at = boundary.find(&declaration).ok_or(format!("no {declaration}"))?;
+        let head = &boundary[..at];
+        let attributes = &head[head.rfind(";\n").map_or(0, |end| end + 2)..];
+        let allowed = attributes.contains("allow(dead_code");
+        if allowed != (module == "validity") {
+            return Err(format!("{declaration} allowed: {allowed}: {attributes}"));
+        }
+    }
+    Ok(())
+}
+
+/// Each C-3a amendment keeps its negative mutant: one more use where the
+/// amended fence does not allow it, the span removed, or a blanket allow
+/// re-added, is found.
+#[test]
+fn c3a_boundary_fences_refuse_their_mutants() {
+    let sources = production_sources();
+    c3a_boundary_fences(&sources).unwrap();
+    let boundary = fs::read_to_string(src().join("boundary.rs")).unwrap();
+    c3a_no_blanket_allow(&boundary).unwrap();
+    for (file, added, why) in [
+        (
+            "daemon.rs",
+            "let m = crate::boundary::mark::kline_at(r, k, t);",
+            "a mark from the daemon",
+        ),
+        (
+            "daemon.rs",
+            "impl crate::boundary::tick::BoundaryReads for Other {}",
+            "another boundary reads",
+        ),
+        ("daemon.rs", "let e = handle.boundary_evidence();", "the evidence elsewhere"),
+        (
+            "daemon.rs",
+            "job(Job::BoundaryCompletion, w)",
+            "a completion root in the daemon",
+        ),
+        ("daemon.rs", "job(Job::BoundaryMark, w)", "a mark root in the daemon"),
+        (
+            "boundary/tick.rs",
+            "job(Job::BoundaryPublication, w)",
+            "the publication root moved",
+        ),
+    ] {
+        let mut mutated = sources.clone();
+        let site = mutated.iter_mut().find(|s| s.file == file).expect(file);
+        site.text.push_str(&format!("\n{added}\n"));
+        assert!(c3a_boundary_fences(&mutated).is_err(), "{why} survived");
+    }
+    let mut unspanned = sources.clone();
+    let mark = unspanned.iter_mut().find(|s| s.file == "boundary/mark.rs").unwrap();
+    mark.text = mark.text.replace("io_endpoint = 8_u64", "io_endpoint = 9_u64");
+    assert!(c3a_boundary_fences(&unspanned).is_err(), "the span changed survived");
+    let allowed = boundary.replacen(
+        "pub(crate) mod mark;",
+        "#[cfg_attr(not(test), allow(dead_code, reason = \"x\"))]\npub(crate) mod mark;",
+        1,
+    );
+    assert!(c3a_no_blanket_allow(&allowed).is_err(), "a blanket allow survived");
 }
 
 /// C-1b's amendments of 8m-6's certificate fences (C1b-DESIGN-r5 §4.1),

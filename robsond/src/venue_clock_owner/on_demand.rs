@@ -78,6 +78,42 @@ pub(crate) struct ClockVerdict {
     pub(crate) valid: bool,
 }
 
+/// Completion's clock evidence (C-3a §1.6), all from one published sample
+/// and one fresh native capture taken under one state lock: the sample, its
+/// doubled uncertainty, whether it fits that capture, its receive bracket,
+/// and the capture itself (the completion's instant).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BoundaryEvidence {
+    pub(crate) sample: Uuid,
+    pub(crate) u2: i128,
+    pub(crate) valid: bool,
+    pub(crate) receive: RawClockCapture,
+    pub(crate) mark: RawClockCapture,
+}
+
+/// [`ClockHandle::boundary_evidence`] on `state`, under one acquisition of
+/// its lock: refused when closing or without a published sample.
+pub(super) fn boundary_evidence(
+    shared: &Mutex<ClockState>,
+    clock: &NativeClock,
+    epoch: Uuid,
+    cancel: &CancellationToken,
+) -> Result<BoundaryEvidence, TimeError> {
+    let mut state = shared.lock().map_err(|_| TimeError::Native)?;
+    if state.closing || cancel.is_cancelled() {
+        return Err(TimeError::Closing);
+    }
+    let mark = state.capture_native(clock, epoch)?;
+    let published = state.published.as_ref().ok_or(TimeError::Native)?;
+    let (sample, u2) = (published.id, published.u2);
+    let valid = published.arithmetic.fits_capture(&mark) == Ok(true);
+    #[cfg(test)]
+    tests::between_metadata_and_receive();
+    let receive = state.published.as_ref().map(|published| published.receive);
+    let receive = receive.ok_or(TimeError::Native)?;
+    Ok(BoundaryEvidence { sample, u2, valid, receive, mark })
+}
+
 /// A reader's handle on the TIME owner's state; it sends nothing itself.
 #[derive(Clone)]
 pub(crate) struct ClockHandle {
@@ -129,4 +165,14 @@ impl ClockHandle {
             valid: sample.arithmetic.fits_capture(&capture) == Ok(true),
         })
     }
+
+    /// Completion's clock evidence (C-3a §1.6): no request, the published
+    /// sample and a fresh capture of this epoch read under one lock.
+    pub(crate) fn boundary_evidence(&self) -> Result<BoundaryEvidence, TimeError> {
+        boundary_evidence(&self.state, &self.clock, self.epoch, &self.cancel)
+    }
 }
+
+#[cfg(test)]
+#[path = "boundary_evidence_tests.rs"]
+pub(super) mod tests;

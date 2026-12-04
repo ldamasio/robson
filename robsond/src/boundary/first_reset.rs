@@ -47,10 +47,15 @@ use sqlx::{postgres::PgRow, PgPool, Postgres, Row as _, Transaction};
 use tracing::Instrument as _;
 use uuid::Uuid;
 
-use super::{begin, bounded, io, reset_command_id, Failure, ENVELOPE};
+// The test-only standalone first reset (C-3a §3.2) names these.
+#[cfg(test)]
+use super::reset_command_id;
+use super::{begin, bounded, io, Failure, ENVELOPE};
+#[cfg(test)]
+use crate::event_streams::MONTH_STREAM_PREFIX;
 use crate::{
     balance_accounting::{AccountingRefusal, BalanceAccounting},
-    event_streams::{EventStreams, MONTH_STREAM_PREFIX},
+    event_streams::EventStreams,
     ledger_connection::LedgerConnection,
     operation_observation::{job, Job},
     venue_ledger_store::{
@@ -143,6 +148,9 @@ pub(crate) enum Refusal {
 }
 
 /// What a call found and did, under the month's stream lock.
+/// Test-only with [`first_reset`] (C-3a §3.2): production composes
+/// `publication::publish`.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
     /// No reset is owed yet: no snapshot row, or one pending or reopened
@@ -156,6 +164,7 @@ pub(crate) enum Outcome {
     Reflected,
 }
 
+#[cfg(test)]
 impl Outcome {
     /// The month's first reset is applied: the later breaker reconciliation
     /// and broadcast read this, whichever path applied it.
@@ -369,7 +378,9 @@ pub(crate) fn qualify_cash(approved: &Approved, cash: &CashState) -> Result<(), 
 /// Month `month`'s first reset, appended, healed or found carried, under its
 /// stream lock; `assets` are the venue rules' exact commission assets, as
 /// `E(B)` takes them. `now` is the reset's timestamp, kept to the
-/// microsecond the database stores.
+/// microsecond the database stores. Test-only (C-3a §3.2): production
+/// composes `publication::publish`, which appends and applies this reset.
+#[cfg(test)]
 pub(crate) async fn first_reset(
     pool: &PgPool,
     accounting: &BalanceAccounting,

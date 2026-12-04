@@ -1,7 +1,8 @@
 //! ADR-0056 step 8p-4: the boundary mark P_B and the owner's lookup seam (8p
-//! PLAN-r3 §6.4). No production caller until 8p-5. The venue side of the mark
-//! is one narrow seam, [`MarkVenue`], that package 5a binds to the PS lanes'
-//! budget and read owner; no PS code is here.
+//! PLAN-r3 §6.4). C-3a's ordinary tick is the mark's caller; the owner's
+//! seam stays dormant until 8j. The venue side of the mark is one narrow
+//! seam, [`MarkVenue`], that package 5a binds to the PS lanes' budget and
+//! read owner; no PS code is here.
 use std::{future::Future, time::Duration};
 
 use chrono::{Datelike as _, NaiveDate, NaiveTime, TimeDelta};
@@ -12,6 +13,7 @@ use robson_exec::{
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
+use tracing::Instrument as _;
 
 use super::Failure;
 
@@ -60,7 +62,10 @@ pub(crate) async fn kline_at(
     }
     let open = b.timestamp_millis() - 60_000;
     let reserved = venue.try_reserve(KLINE_WEIGHT)?;
-    let read = venue.read_kline(reserved, u64::try_from(open)?);
+    // 8p-O (C-3a §1.5): the one submission, an HTTP attempt to `klines`.
+    let submission = tracing::info_span!(target: "robson_operation", "operation_io",
+        io_kind = 5_u64, io_endpoint = 8_u64);
+    let read = venue.read_kline(reserved, u64::try_from(open)?).instrument(submission);
     let (status, body) = tokio::time::timeout(Duration::from_secs(10), read).await??;
     let rows: Vec<Vec<Value>> = serde_json::from_str(&body)?;
     let field = |at: usize| rows.first().filter(|_| rows.len() == 1).and_then(|row| row.get(at));
@@ -77,6 +82,13 @@ pub(crate) async fn kline_at(
 /// transaction when 8p-3 holds K on `Hold::LookupNeeded`. 8j binds the seam to
 /// the owner loop; until then only a fixture owner answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "never constructed before 8j's lookups and carried legs"
+    )
+)]
 pub(crate) struct BoundaryLookup {
     pub(crate) position_id: PositionId,
     pub(crate) exchange_order_id: VenueIntId,
@@ -85,6 +97,13 @@ pub(crate) struct BoundaryLookup {
 /// The owner's answer: the status the venue gave, and when Robson sent the
 /// lookup with that time's clock sample and verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "never constructed before 8j's lookups and carried legs"
+    )
+)]
 pub(crate) struct LookupAnswer {
     pub(crate) status: String,
     pub(crate) sent: SeenAt,
@@ -99,6 +118,7 @@ impl LookupAnswer {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code, reason = "8j binds the owner loop"))]
 pub(crate) trait BoundaryOwner: Sync {
     fn lookup(
         &self,

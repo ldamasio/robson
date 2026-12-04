@@ -652,7 +652,8 @@ async fn reconciliation_is_current_month_and_once_per_process() {
 }
 
 /// C-3 §1.5's fence: nothing under `boundary/` writes the engine's capital
-/// directly; it moves only through the owner's snapshot sync.
+/// directly; it moves only through the owner's snapshot sync. C-3a adds the
+/// ordinary tick's composition.
 #[test]
 fn boundary_never_writes_engine_capital_directly() {
     let sources = [
@@ -664,6 +665,8 @@ fn boundary_never_writes_engine_capital_directly() {
         include_str!("context.rs"),
         include_str!("mark.rs"),
         include_str!("validity.rs"),
+        // C-3a: the ordinary tick's completion composition.
+        include_str!("tick.rs"),
     ];
     for source in sources {
         for forbidden in [

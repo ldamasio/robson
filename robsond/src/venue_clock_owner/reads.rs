@@ -23,6 +23,7 @@ use robson_domain::Symbol;
 use robson_exec::{
     balance_costs::{CostIdentity, EvidenceIdentity},
     venue::{ExecutionCostEnvelope, FeeAssetPolicy, Holding, InventoryObservation},
+    venue_ledger::{ClockEvidence, ClockVerdict},
 };
 use rust_decimal::Decimal;
 use tokio::sync::{OwnedSemaphorePermit, TryAcquireError};
@@ -30,6 +31,7 @@ use tokio::sync::{OwnedSemaphorePermit, TryAcquireError};
 use super::{commission::CommissionSigningTime, *};
 use crate::{
     balance_accounting::BalanceAccounting,
+    boundary::tick::BoundaryClock,
     venue_budget::state::{PendingRead, ReadKind},
 };
 
@@ -500,6 +502,25 @@ fn wall_time(capture: &RawClockCapture) -> Result<chrono::DateTime<chrono::Utc>,
         .ok_or_else(|| "receipt_wall: not a representable time".to_string())
 }
 
+/// Root's §7.1 convention (`order_journal_clocked_history_pg_tests.rs`):
+/// from a sample's receive bracket to a later capture, the wall delta
+/// `wall_ms(mark) − wall_ms(receive)` and the boot-clock delta
+/// `(mark.after_ns − receive.after_ns) / 10⁶`, in milliseconds.
+pub(crate) fn clock_deltas(
+    receive: &RawClockCapture,
+    mark: &RawClockCapture,
+) -> Result<(i64, i64), String> {
+    let wall_ms = |x: &RawClockCapture| {
+        x.wall_seconds
+            .checked_mul(1_000)?
+            .checked_add(i64::from(x.wall_nanoseconds / 1_000_000))
+    };
+    let wall = wall_ms(mark).zip(wall_ms(receive)).and_then(|(m, r)| m.checked_sub(r));
+    let mono = mark.after_ns.checked_sub(receive.after_ns).map(|ns| ns / 1_000_000);
+    let mono = mono.and_then(|ms| i64::try_from(ms).ok());
+    wall.zip(mono).ok_or_else(|| "clock_deltas: out of range".to_string())
+}
+
 /// C5's bound from a sample's doubled uncertainty: u = ⌈u2 / 2⌉ (the
 /// account bound of 8k-2, computed here), never negative.
 fn half_up(u2: i128) -> Option<i128> {
@@ -571,6 +592,31 @@ impl SpotReads {
         let u = half_up(verdict.u2).and_then(|u| u64::try_from(u).ok());
         let u = u.ok_or_else(|| format!("clock_bound: u2 {} out of range", verdict.u2))?;
         Ok(Duration::from_nanos(u))
+    }
+
+    /// Completion's clock (C-3a §1.6): no request, the published sample and
+    /// a fresh capture taken under one lock, the deltas from that sample's
+    /// receive bracket to the capture (Root's §7.1), the capture's wall as
+    /// the completion's instant. Any conversion failure is an error, never a
+    /// defaulted value.
+    pub(crate) fn boundary_clock(&self) -> Result<BoundaryClock, crate::boundary::Failure> {
+        let evidence = self.handle.boundary_evidence();
+        let evidence = evidence.map_err(|error| format!("boundary_evidence: {error:?}"))?;
+        let (wall_delta_ms, mono_delta_ms) = clock_deltas(&evidence.receive, &evidence.mark)?;
+        let verdict = if evidence.valid {
+            ClockVerdict::Valid
+        } else {
+            ClockVerdict::Invalid
+        };
+        Ok(BoundaryClock {
+            at: wall_time(&evidence.mark)?,
+            evidence: ClockEvidence {
+                sample_id: evidence.sample,
+                wall_delta_ms,
+                mono_delta_ms,
+                verdict,
+            },
+        })
     }
 
     /// The owner's closing signal, which every read here ends on: the stop
@@ -688,9 +734,48 @@ impl crate::boundary::mark::MarkVenue for SpotReads {
     }
 }
 
+/// Completion's clock for C-3a's composition (§1.5): this owner is the only
+/// production boundary reads.
+impl crate::boundary::tick::BoundaryReads for SpotReads {
+    fn boundary_clock(&self) -> Result<BoundaryClock, crate::boundary::Failure> {
+        SpotReads::boundary_clock(self)
+    }
+}
+
 #[cfg(all(test, feature = "crash-points"))]
 #[path = "reads_tests.rs"]
 mod tests;
+
+/// C-3a T9 (a): the delta convention on fixed captures.
+#[cfg(test)]
+mod clock_delta_tests {
+    use robson_exec::venue_clock::ClockDomain;
+
+    use super::*;
+
+    fn capture(wall_seconds: i64, wall_nanoseconds: u32, after_ns: i128) -> RawClockCapture {
+        RawClockCapture {
+            epoch: Uuid::from_u128(1),
+            wall_seconds,
+            wall_nanoseconds,
+            domain: ClockDomain::new(Uuid::from_u128(2), 0, 0).unwrap(),
+            before_ns: after_ns - 1_000,
+            after_ns,
+        }
+    }
+
+    #[test]
+    fn the_deltas_run_from_the_receive_bracket_to_the_capture() {
+        let receive = capture(100, 250_000_000, 5_000_000_000);
+        let mark = capture(101, 0, 5_749_000_000);
+        assert_eq!(clock_deltas(&receive, &mark), Ok((750, 749)));
+        // Truncated to whole milliseconds on each clock, never rounded.
+        let mark = capture(101, 999_999, 5_749_999_999);
+        assert_eq!(clock_deltas(&receive, &mark), Ok((750, 749)));
+        let overflow = capture(i64::MAX, 0, 5_000_000_000);
+        assert!(clock_deltas(&receive, &overflow).is_err());
+    }
+}
 
 
 #[cfg(all(test, feature = "crash-points", feature = "postgres"))]

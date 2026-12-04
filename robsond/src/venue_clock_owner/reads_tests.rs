@@ -92,6 +92,7 @@ impl Rig {
             id: raw.id,
             arithmetic: raw.arithmetic().unwrap(),
             u2: raw.numbers().unwrap().u2,
+            receive: raw.receive,
         };
         let generation = state.generation;
         state.publish(generation, sample, received).unwrap();
@@ -1209,6 +1210,18 @@ impl CertificateVenue {
 
     pub(crate) fn hold_next(&self, path: &str) {
         self.0.hold_next(path);
+    }
+
+    /// C-3a: the next kline answered with B's minute at `start_ms`, closing
+    /// at `close`.
+    pub(crate) fn script_boundary_mark(&self, start_ms: i64, close: &str) {
+        let rows = serde_json::json!([[start_ms, "0", "0", "0", close, "0", start_ms + 59_999]]);
+        self.0.script_next("/api/v3/klines", 200, &rows.to_string());
+    }
+
+    /// Each request's path and query, in order.
+    pub(crate) fn queries(&self) -> Vec<(String, String)> {
+        self.0.requests().into_iter().map(|seen| (seen.path, seen.query)).collect()
     }
 
     pub(crate) fn held(&self) -> usize {

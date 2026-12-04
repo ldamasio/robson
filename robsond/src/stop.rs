@@ -379,10 +379,76 @@ fn report_stopped(journal: &OrderJournal, report: &StopReport) {
     }
 }
 
+/// A non-trading start's boundary poll as a stop participant (C-3a §1.2):
+/// the poll runs only once registered, which the stop's join refuses from
+/// then on, and registration is refused once the stop is asked, so either
+/// the stop waits for the poll's retirement or the poll never runs. The
+/// retirement is the drop of the poll's guard after its loop has exited, so
+/// every suspension a tick enqueued precedes the stop's final flush.
+#[cfg(feature = "postgres")]
+#[derive(Debug)]
+pub(crate) struct PollParticipant {
+    stop: StopRequest,
+    registered: std::sync::Mutex<Option<CancellationToken>>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+/// The registered poll's guard: dropped, the poll is retired.
+#[cfg(feature = "postgres")]
+#[derive(Debug)]
+pub(crate) struct Retiring(CancellationToken);
+
+#[cfg(feature = "postgres")]
+impl Drop for Retiring {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl PollParticipant {
+    pub(crate) fn new(stop: StopRequest) -> Self {
+        Self {
+            stop,
+            registered: std::sync::Mutex::new(None),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// The poll's guard, or `None` once the stop is asked or has joined.
+    pub(crate) fn register(&self) -> Option<Retiring> {
+        let mut registered = self.registered.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stop.is_asked() || self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let done = CancellationToken::new();
+        *registered = Some(done.clone());
+        Some(Retiring(done))
+    }
+
+    /// Refuse any later registration, then wait until `deadline` for the
+    /// registered poll's retirement: whether it retired (or none ran).
+    pub(crate) async fn join(&self, deadline: Instant) -> bool {
+        let done = {
+            let mut registered = self.registered.lock().unwrap_or_else(|e| e.into_inner());
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            registered.take()
+        };
+        match done {
+            None => true,
+            Some(done) => tokio::time::timeout_at(deadline, done.cancelled()).await.is_ok(),
+        }
+    }
+}
+
 /// The same bounded stop with the concrete controlled TIME participant.
 /// Invalidation precedes the Closing phase; all actual app joins precede the
 /// journal's final checks. Other callers retain the no-clock path below.
 #[cfg(feature = "postgres")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each participant the stop joins is its own"
+)]
 pub(crate) async fn stop_when_asked_with_clock(
     stop: StopRequest,
     journal: Arc<OrderJournal>,
@@ -390,17 +456,22 @@ pub(crate) async fn stop_when_asked_with_clock(
     marker: Option<Box<dyn StopMarker>>,
     clock: Option<Arc<crate::venue_clock_owner::ClockClosing>>,
     certificate: Option<Arc<crate::cutover_certificate::CutoverCertificate>>,
+    poll: Option<Arc<PollParticipant>>,
     timings: StopTimings,
 ) -> StopReport {
     let asked_at = stop.asked().await;
     log_requested(&stop, asked_at);
+    let participants = Participants {
+        clock: clock.as_deref(),
+        certificate: certificate.as_deref(),
+        poll: poll.as_deref(),
+    };
     let report = run_stop_with_participants(
         &journal,
         asked_at,
         close,
         marker.as_deref(),
-        clock.as_deref(),
-        certificate.as_deref(),
+        participants,
         timings,
     )
     .await;
@@ -424,7 +495,17 @@ pub(crate) async fn run_stop_with_clock(
     clock: Option<&crate::venue_clock_owner::ClockClosing>,
     timings: StopTimings,
 ) -> StopReport {
-    run_stop_with_participants(journal, asked_at, close, marker, clock, None, timings).await
+    let participants = Participants { clock, certificate: None, poll: None };
+    run_stop_with_participants(journal, asked_at, close, marker, participants, timings).await
+}
+
+/// What the clock-aware stop joins before its final flush and marker.
+#[cfg(feature = "postgres")]
+#[derive(Clone, Copy)]
+struct Participants<'a> {
+    clock: Option<&'a crate::venue_clock_owner::ClockClosing>,
+    certificate: Option<&'a crate::cutover_certificate::CutoverCertificate>,
+    poll: Option<&'a PollParticipant>,
 }
 
 #[cfg(feature = "postgres")]
@@ -433,10 +514,10 @@ async fn run_stop_with_participants(
     asked_at: Instant,
     close: impl FnOnce(),
     marker: Option<&dyn StopMarker>,
-    clock: Option<&crate::venue_clock_owner::ClockClosing>,
-    certificate: Option<&crate::cutover_certificate::CutoverCertificate>,
+    participants: Participants<'_>,
     timings: StopTimings,
 ) -> StopReport {
+    let Participants { clock, certificate, poll } = participants;
     let deadline = asked_at + timings.deadline;
     let gate = journal.gate();
     gate.begin_draining();
@@ -457,6 +538,14 @@ async fn run_stop_with_participants(
     let joined = joined
         && match certificate {
             Some(certificate) => certificate.join(deadline).await,
+            None => true,
+        };
+    // C-3a §1.2: then the boundary poll's retirement, so every suspension a
+    // tick enqueued is in the final flush; one not retired by the deadline
+    // leaves the epoch unmarked, as a stuck certificate does.
+    let joined = joined
+        && match poll {
+            Some(poll) => poll.join(deadline).await,
             None => true,
         };
     let (result, marker) = if !joined {
@@ -693,6 +782,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     StopTimings::default(),
                 )
                 .await
@@ -904,13 +994,17 @@ mod tests {
         }));
 
         stop.ask();
+        let participants = Participants {
+            clock: None,
+            certificate: Some(&certificate),
+            poll: None,
+        };
         let report = run_stop_with_participants(
             &journal,
             Instant::now(),
             || closing.notify_one(),
             Some(&marker),
-            None,
-            Some(&certificate),
+            participants,
             StopTimings::default(),
         )
         .await;
@@ -1233,5 +1327,101 @@ mod tests {
         assert!(DRAIN_LIMIT < STOP_DEADLINE && STOP_DEADLINE < HARD_EXIT);
         assert!(HARD_EXIT + secs(3) <= secs(30));
         assert_ne!(HARD_EXIT_CODE, 0);
+    }
+
+    /// C-3a §1.2: a poll registered before the stop is asked is waited for
+    /// until its guard drops, then the marker; registration is refused once
+    /// the stop is asked or has joined; a poll that never retires leaves the
+    /// epoch unmarked at the deadline.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(start_paused = true)]
+    async fn the_stop_joins_a_registered_poll_before_its_marker() {
+        let (_backend, journal) = stub_journal();
+        let marker = Marker::default();
+        let stop = StopRequest::default();
+        let poll = PollParticipant::new(stop.clone());
+        let retiring = poll.register().expect("registered before the ask");
+        stop.ask();
+        assert!(poll.register().is_none(), "no registration once the stop is asked");
+        let retired = tokio::spawn(async move {
+            tokio::time::sleep(secs(3)).await;
+            drop(retiring);
+        });
+        let participants = Participants {
+            clock: None,
+            certificate: None,
+            poll: Some(&poll),
+        };
+        let report = run_stop_with_participants(
+            &journal,
+            Instant::now(),
+            || {},
+            Some(&marker),
+            participants,
+            StopTimings::default(),
+        )
+        .await;
+        retired.await.unwrap();
+        assert_eq!((report.result, report.marker), (StopResult::Clean, MarkerWrite::Written));
+        assert_eq!(report.closing, secs(3), "the marker waited for the retirement");
+
+        let (_backend, journal) = stub_journal();
+        let marker = Marker::default();
+        let poll = PollParticipant::new(StopRequest::default());
+        let _stuck = poll.register().expect("registered");
+        let participants = Participants {
+            clock: None,
+            certificate: None,
+            poll: Some(&poll),
+        };
+        let report = run_stop_with_participants(
+            &journal,
+            Instant::now(),
+            || {},
+            Some(&marker),
+            participants,
+            StopTimings::default(),
+        )
+        .await;
+        assert_eq!(
+            (report.result, report.marker),
+            (StopResult::Deadline, MarkerWrite::NotAttempted)
+        );
+        assert_eq!(marker.marked.load(Ordering::SeqCst), 0);
+        assert!(poll.register().is_none(), "no registration once the stop has joined");
+    }
+
+    /// C-3a §3.1's stop fence: in `run_stop_with_participants` the poll's
+    /// join comes after the certificate's and before the final flush and
+    /// marker (`closing`); its negative mutant, the join after `closing`, is
+    /// found.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn the_poll_is_joined_after_the_certificate_and_before_the_final_flush() {
+        fn ordered(source: &str) -> Result<(), String> {
+            let squeezed: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+            let start = squeezed.find("asyncfnrun_stop_with_participants(").ok_or("no stop")?;
+            let body = &squeezed[start..];
+            let body = &body[..body.find("pubasyncfnrun_stop(").ok_or("no end")?];
+            let at = |needle: &str| body.find(needle).ok_or(format!("no {needle}"));
+            let certificate = at("certificate.join(")?;
+            let poll = at("poll.join(deadline)")?;
+            let closing = at("closing(journal,")?;
+            (certificate < poll && poll < closing)
+                .then_some(())
+                .ok_or_else(|| format!("out of order: {body}"))
+        }
+        let source = include_str!("stop.rs");
+        ordered(source).unwrap();
+        let late = source
+            .replacen("Some(poll) => poll.join(deadline).await,", "Some(_) => true,", 1)
+            .replacen(
+                "closing(journal, marker, deadline).await",
+                "{ let closed = closing(journal, marker, deadline).await; \
+                 if let Some(poll) = poll { poll.join(deadline).await; } closed }",
+                1,
+            );
+        assert_ne!(late, source, "the mutant applies");
+        assert!(ordered(&late).is_err(), "a join after the final flush survived");
     }
 }

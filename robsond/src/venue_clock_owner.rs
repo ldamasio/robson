@@ -58,6 +58,9 @@ struct Published {
     id: Uuid,
     arithmetic: SampleArithmetic,
     u2: i128,
+    /// The cycle's receive bracket (C-3a §1.6): completion's clock evidence
+    /// measures from it.
+    receive: RawClockCapture,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -420,7 +423,8 @@ impl ClockOwner {
             return Err(TimeError::Expired);
         }
         let received = receive.end_tick().map_err(|_| TimeError::Native)?;
-        state.publish(generation, Published { id, arithmetic, u2: numbers.u2 }, received)
+        let sample = Published { id, arithmetic, u2: numbers.u2, receive };
+        state.publish(generation, sample, received)
     }
 }
 
