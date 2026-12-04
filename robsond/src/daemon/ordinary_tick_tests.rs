@@ -1,3 +1,4 @@
+#![cfg(all(test, feature = "postgres"))]
 //! C-3a §1.4 proofs on PostgreSQL 16: a certified balance account's ordinary
 //! tick, run directly on a non-trading Spot daemon (never started: nothing
 //! here sends to a venue) with fixture boundary reads at fixed instants
@@ -473,6 +474,10 @@ async fn an_inconclusive_reset_apply_is_reconciled_by_the_restart(pool: PgPool) 
     ensure!(
         suspensions(&pool, fixture.tenant).await? == 0,
         "no suspension on an uncertain apply"
+    );
+    ensure!(
+        !b_daemon.position_manager.read().await.shared_event_streams().any_suspended(),
+        "no suspension in memory on an uncertain apply"
     );
     ensure!(broadcasts(&mut b_events).is_empty(), "no broadcast from B");
     ensure!(count(&jobs, "capital_observation") == 1, "B observed capital: {jobs:?}");

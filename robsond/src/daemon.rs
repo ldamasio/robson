@@ -6409,6 +6409,7 @@ mod account_worker_tests;
 mod boundary_tests;
 
 #[cfg(all(test, feature = "postgres"))]
+#[path = "daemon/ordinary_tick_tests.rs"]
 mod ordinary_tick_tests;
 
 #[cfg(all(test, feature = "postgres"))]

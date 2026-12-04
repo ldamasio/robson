@@ -1058,6 +1058,14 @@ fn nothing_outside_the_spot_module_names_it() {
             "mod tests",
             "#![cfg(all(test, feature = \"crash-points\"))]\n",
         ),
+        // C-3a: the ordinary tick's daemon tests build the Spot venue.
+        (
+            daemon_dir.as_path(),
+            "daemon/ordinary_tick_tests.rs",
+            "daemon.rs",
+            "mod ordinary_tick_tests",
+            "#![cfg(all(test, feature = \"postgres\"))]\n",
+        ),
         (
             n5_dir.as_path(),
             "commission_tests.rs",
