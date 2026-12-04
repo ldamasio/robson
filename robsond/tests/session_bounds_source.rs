@@ -1759,6 +1759,196 @@ fn c1b_certificate_fences_refuse_their_mutants() {
     }
 }
 
+/// `text` (production code) without its `#[cfg(feature = "crash-points")]`
+/// items and statements: what a production build compiles.
+fn without_crash_points(text: &str) -> String {
+    let mut out = String::new();
+    let (mut cursor, mut offset) = (0, 0);
+    for line in text.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        if start >= cursor && squeeze(line).starts_with("#[cfg(feature=\"crash-points\")]") {
+            out.push_str(&text[cursor..start]);
+            cursor = item_end(text, start);
+        }
+    }
+    out.push_str(&text[cursor.min(text.len())..]);
+    out
+}
+
+/// C-7: robson-exec's production files (comments and `#[cfg(test)]` items
+/// removed), each named `robson-exec/src/<path>`; its test files aside.
+fn exec_sources() -> Vec<Source> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../robson-exec/src");
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    files.sort();
+    files
+        .into_iter()
+        .filter(|path| !path.file_name().unwrap().to_string_lossy().ends_with("tests.rs"))
+        .map(|path| Source {
+            file: format!("robson-exec/src/{}", path.strip_prefix(&root).unwrap().display()),
+            text: production(&fs::read_to_string(&path).unwrap()),
+        })
+        .collect()
+}
+
+/// C-7-DESIGN-r2 §2 and r1 §2.1, over `robsond` and `robson-exec`: `Err`
+/// names the first rule that differs.
+/// - S1: the JWKS URL's environment is named only by the crash harness, and its
+///   armed value is read only by the JWKS cache, under the feature;
+/// - S2a/b/c: the wall offset is read only by the harness that arms it, the
+///   native clock's realtime read and the daemon's wall, each under the
+///   feature, and the harness module itself exists only with the feature;
+/// - S2c: the daemon's wall has exactly three call sites, the balance budget's
+///   clock and the non-trading start's and poll's `now`, so certification
+///   (`cutover_*`) never names it.
+fn c7_seam_fences(robsond: &[Source], exec: &[Source]) -> Result<(), String> {
+    let set = |files: &[&str]| files.iter().map(|file| file.to_string()).collect::<BTreeSet<_>>();
+    let all: Vec<&Source> = robsond.iter().chain(exec).collect();
+    let naming = |needle: &str| -> BTreeSet<String> {
+        all.iter().filter(|s| s.text.contains(needle)).map(|s| s.file.clone()).collect()
+    };
+    let text = |file: &str| -> Result<&str, String> {
+        all.iter()
+            .find(|s| s.file == file)
+            .map(|s| s.text.as_str())
+            .ok_or(format!("{file} is not production code"))
+    };
+    let harness = "robson-exec/src/crash_points.rs";
+    let native = "robson-exec/src/venue_clock/native.rs";
+    let (jwks, wall, budget) = ("google_jwks.rs", "wall.rs", "position_manager/balance_budget.rs");
+    let expected = [
+        ("JWKS_URL_ENV", set(&[harness])),
+        ("WALL_OFFSET_ENV", set(&[harness])),
+        ("crash_points::jwks_url(", set(&[jwks])),
+        ("wall_offset_ns(", set(&[harness, native, wall])),
+        ("wall::now(", set(&["daemon.rs", budget])),
+    ];
+    for (needle, wanted) in expected {
+        let found = naming(needle);
+        if found != wanted {
+            return Err(format!("{needle} named by {found:?}, not {wanted:?}"));
+        }
+    }
+    for file in [jwks, native, wall] {
+        let built = without_crash_points(text(file)?);
+        if built.contains("crash_points::") {
+            return Err(format!("{file} reads the harness outside the feature: {built}"));
+        }
+    }
+    let lib = squeeze(text("robson-exec/src/lib.rs")?);
+    if !lib.contains("#[cfg(feature=\"crash-points\")]pubmodcrash_points;") {
+        return Err("robson-exec's harness module is not feature-gated".into());
+    }
+    let counts = [("daemon.rs", 2), (budget, 1)];
+    for (file, count) in counts {
+        let found = text(file)?.matches("crate::wall::now()").count();
+        if found != count {
+            return Err(format!("{file} reads the wall {found} times, not {count}"));
+        }
+    }
+    let clock = squeeze(&function(text(budget)?, "pub(crate) fn balance_now("));
+    if !clock.ends_with("crate::wall::now()}") {
+        return Err(format!("balance_now is not on the wall: {clock}"));
+    }
+    if !squeeze(text(wall)?).contains("pub(crate)fnnow()->DateTime<Utc>{letnow=Utc::now();") {
+        return Err("the wall is not the system's plus the offset".into());
+    }
+    let poll = squeeze(&function(text("daemon.rs")?, "async fn non_trading_poll("));
+    if !poll.contains("letnow=crate::wall::now();") {
+        return Err(format!("the poll's now is not the wall: {poll}"));
+    }
+    Ok(())
+}
+
+/// Each C-7 seam fence keeps its negative mutant: the feature gate removed,
+/// a use elsewhere, a fourth wall reader, or a reader back on `Utc::now()`.
+#[test]
+fn c7_seam_fences_refuse_their_mutants() {
+    let (robsond, exec) = (production_sources(), exec_sources());
+    c7_seam_fences(&robsond, &exec).unwrap();
+    let gate = "#[cfg(feature = \"crash-points\")]";
+    // (file, replaced, by): `replaced` empty appends `by` to the file.
+    let cases = [
+        ("google_jwks.rs", gate, "", "the JWKS read ungated"),
+        ("wall.rs", gate, "", "the wall's offset ungated"),
+        ("robson-exec/src/venue_clock/native.rs", gate, "", "the realtime offset ungated"),
+        (
+            "daemon.rs",
+            "",
+            "let u = robson_exec::crash_points::jwks_url();",
+            "a JWKS read in the daemon",
+        ),
+        (
+            "google_jwks.rs",
+            "",
+            "let e = std::env::var(JWKS_URL_ENV);",
+            "the JWKS env read by the cache",
+        ),
+        (
+            "daemon.rs",
+            "",
+            "let d = robson_exec::crash_points::wall_offset_ns();",
+            "an offset reader in the daemon",
+        ),
+        (
+            "cutover_certificate.rs",
+            "",
+            "let now = crate::wall::now();",
+            "certification on the wall",
+        ),
+        ("daemon.rs", "", "let now = crate::wall::now();", "a fourth wall reader"),
+        (
+            "position_manager/balance_budget.rs",
+            "crate::wall::now()\n",
+            "Utc::now()\n",
+            "balance_now off the wall",
+        ),
+        (
+            "daemon.rs",
+            "let now = crate::wall::now();",
+            "let now = Utc::now();",
+            "the poll off the wall",
+        ),
+        (
+            "robson-exec/src/lib.rs",
+            "#[cfg(feature = \"crash-points\")]\npub mod crash_points;",
+            "pub mod crash_points;",
+            "an ungated harness module",
+        ),
+    ];
+    for (file, replaced, by, why) in cases {
+        let (mut robsond, mut exec) = (robsond.clone(), exec.clone());
+        let site = robsond.iter_mut().chain(exec.iter_mut()).find(|s| s.file == file).expect(file);
+        let edited = match replaced {
+            "" => format!("{}\n{by}\n", site.text),
+            _ => site.text.replacen(replaced, by, 1),
+        };
+        assert_ne!(edited, site.text, "{why}: the mutant applies");
+        site.text = edited;
+        assert!(c7_seam_fences(&robsond, &exec).is_err(), "{why} survived");
+    }
+}
+
+#[test]
+fn the_crash_points_strip_removes_gated_items_and_statements() {
+    let text = "fn f() {\n    let a = 1;\n    #[cfg(feature = \"crash-points\")]\n    let a = a + x::y(\n        2,\n    );\n    \
+                #[cfg(feature = \"crash-points\")]\n    if let Some(u) = z() {\n        return u;\n    }\n    a\n}\n\
+                #[cfg(feature = \"crash-points\")]\nfn g() -> u8 { 1 }\nfn h() {}\n";
+    assert_eq!(squeeze(&without_crash_points(text)), "fnf(){leta=1;a}fnh(){}");
+}
+
 #[cfg(all(test, feature = "postgres"))]
 #[path = "session_bounds_ps6/ps6_spot_source_guards.rs"]
 mod ps6_guards;

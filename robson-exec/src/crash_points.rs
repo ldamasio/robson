@@ -88,8 +88,24 @@ pub const WATCHDOG_ENV: &str = "ROBSON_CRASH_WATCHDOG_SECS";
 pub const VENUE_URL_ENV: &str = "ROBSON_HARNESS_VENUE_URL";
 /// Set to `1` to stall the thread at the armed point instead of killing.
 pub const STALL_ENV: &str = "ROBSON_CRASH_STALL";
+/// Loopback JWKS URL that replaces Google's certs URL (C-7 S1): accepted only
+/// as `http://127.0.0.1:<port>/<path>`.
+pub const JWKS_URL_ENV: &str = "ROBSON_HARNESS_JWKS_URL";
+/// Milliseconds added to the process's wall clock (C-7 S2a): an integer of at
+/// most 100 days either way.
+pub const WALL_OFFSET_ENV: &str = "ROBSON_HARNESS_WALL_OFFSET_MS";
+/// The wall offset's bound: 100 days.
+const MAX_WALL_OFFSET_MS: i64 = 100 * 24 * 60 * 60 * 1_000;
 
 static ARMED: OnceLock<Option<Armed>> = OnceLock::new();
+static HARNESS: OnceLock<Harness> = OnceLock::new();
+
+/// The harness's loopback JWKS and wall offset (C-7), as armed.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Harness {
+    jwks_url: Option<String>,
+    wall_offset_ms: i64,
+}
 
 struct Armed {
     point: &'static str,
@@ -109,6 +125,11 @@ pub fn arm_from_env() {
     let armed = resolve(&environment, requested.as_deref(), marker_file, stall)
         .unwrap_or_else(|refused| panic!("crash harness refused: {refused}"));
     let _ = ARMED.set(armed);
+    let jwks_url = std::env::var(JWKS_URL_ENV).ok();
+    let wall_offset = std::env::var(WALL_OFFSET_ENV).ok();
+    let harness = resolve_harness(jwks_url.as_deref(), wall_offset.as_deref())
+        .unwrap_or_else(|refused| panic!("crash harness refused: {refused}"));
+    let _ = HARNESS.set(harness);
 
     if let Ok(seconds) = std::env::var(WATCHDOG_ENV) {
         let seconds: u64 = seconds
@@ -138,6 +159,67 @@ fn resolve(
         .find(|known| **known == requested)
         .ok_or_else(|| format!("unknown crash point {requested}; known: {ALL:?}"))?;
     Ok(Some(Armed { point, marker_file, stall }))
+}
+
+/// The harness's JWKS URL and wall offset: a JWKS URL only on
+/// `http://127.0.0.1:<port>/<path>`, an offset only as an integer of at most
+/// 100 days in milliseconds either way.
+fn resolve_harness(jwks_url: Option<&str>, wall_offset: Option<&str>) -> Result<Harness, String> {
+    if let Some(url) = jwks_url {
+        let rest = url
+            .strip_prefix("http://127.0.0.1:")
+            .ok_or_else(|| format!("{JWKS_URL_ENV} must be http://127.0.0.1:<port>/<path>"))?;
+        let (port, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let port_ok = !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|port| port != 0);
+        if !port_ok || !path.starts_with('/') {
+            return Err(format!("{JWKS_URL_ENV} must be http://127.0.0.1:<port>/<path>"));
+        }
+    }
+    let wall_offset_ms = match wall_offset {
+        None => 0,
+        Some(text) => text
+            .parse::<i64>()
+            .ok()
+            .filter(|ms| ms.unsigned_abs() <= MAX_WALL_OFFSET_MS.unsigned_abs())
+            .ok_or_else(|| format!("{WALL_OFFSET_ENV} must be an integer of at most 100 days"))?,
+    };
+    Ok(Harness {
+        jwks_url: jwks_url.map(str::to_string),
+        wall_offset_ms,
+    })
+}
+
+/// The armed loopback JWKS URL (C-7 S1); `None` unarmed.
+pub fn jwks_url() -> Option<&'static str> {
+    HARNESS.get()?.jwks_url.as_deref()
+}
+
+/// The armed wall offset in nanoseconds (C-7 S2a); 0 unarmed.
+pub fn wall_offset_ns() -> i128 {
+    #[cfg(test)]
+    if let Some(offset) = TEST_WALL_OFFSET_NS.with(std::cell::Cell::get) {
+        return offset;
+    }
+    HARNESS
+        .get()
+        .map_or(0, |harness| i128::from(harness.wall_offset_ms) * 1_000_000)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WALL_OFFSET_NS: std::cell::Cell<Option<i128>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `body` on this thread with the wall offset `offset_ns` (unit tests
+/// only: the armed value is process-wide).
+#[cfg(test)]
+pub(crate) fn with_wall_offset<T>(offset_ns: i128, body: impl FnOnce() -> T) -> T {
+    TEST_WALL_OFFSET_NS.with(|cell| cell.set(Some(offset_ns)));
+    let out = body();
+    TEST_WALL_OFFSET_NS.with(|cell| cell.set(None));
+    out
 }
 
 /// Die here if `point` is the armed crash point, or stall here when armed to.
@@ -196,5 +278,52 @@ mod tests {
     #[test]
     fn an_unarmed_hit_is_inert() {
         hit(ENTRY_AFTER_ACK);
+    }
+
+    /// C-7 S1, S2a: an offset parses within 100 days either way; a
+    /// non-integer and 101 days are refused; a JWKS URL is accepted only on
+    /// 127.0.0.1 with a port and a path. Unarmed, the offset is 0 and there is
+    /// no JWKS URL.
+    #[test]
+    fn the_harness_offset_and_jwks_url_are_bounded() {
+        let day = 24 * 60 * 60 * 1_000_i64;
+        assert_eq!(resolve_harness(None, None).unwrap(), Harness::default());
+        for ms in [0, 1, -1, 100 * day, -100 * day, 59 * day + 7] {
+            let armed = resolve_harness(None, Some(&ms.to_string())).unwrap();
+            assert_eq!(armed.wall_offset_ms, ms);
+        }
+        for refused in [
+            "",
+            "1.5",
+            "1e3",
+            "ten",
+            " 1",
+            &(100 * day + 1).to_string(),
+            &(101 * day).to_string(),
+            &(-101 * day).to_string(),
+            "9223372036854775808",
+        ] {
+            assert!(resolve_harness(None, Some(refused)).is_err(), "{refused:?}");
+        }
+        let url = "http://127.0.0.1:4242/jwks";
+        assert_eq!(resolve_harness(Some(url), None).unwrap().jwks_url.as_deref(), Some(url));
+        for refused in [
+            "https://www.googleapis.com/oauth2/v3/certs",
+            "http://localhost:4242/jwks",
+            "http://127.0.0.2:4242/jwks",
+            "https://127.0.0.1:4242/jwks",
+            "http://127.0.0.1/jwks",
+            "http://127.0.0.1:0/jwks",
+            "http://127.0.0.1:65536/jwks",
+            "http://127.0.0.1:4242",
+            "http://127.0.0.1:42a/jwks",
+            "http://127.0.0.1:4242@evil.example/jwks",
+            "http://127.0.0.1.evil.example:4242/jwks",
+        ] {
+            assert!(resolve_harness(Some(refused), None).is_err(), "{refused}");
+        }
+        assert_eq!(wall_offset_ns(), 0);
+        assert_eq!(with_wall_offset(-7, wall_offset_ns), -7);
+        assert_eq!(wall_offset_ns(), 0);
     }
 }

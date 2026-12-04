@@ -692,12 +692,30 @@ fn selection_reference_lines(path: &Path) -> &'static [&'static str] {
     }
 }
 
+/// C-7's loopback venue of the rehearsal through the real `robsond`
+/// (`robson_testkit::spot_rehearsal_venue`, test code of the dev-only crate):
+/// it answers the klines and commission reads by path, so exactly these two
+/// constant lines name them, in that file only; its TIME line is the clock
+/// allowance's.
+fn rehearsal_reference_lines(path: &Path) -> &'static [&'static str] {
+    match path.to_str() {
+        Some(REHEARSAL_VENUE) => &[
+            r#"const KLINES: &str = "/api/v3/klines";"#,
+            r#"const COMMISSION: &str = "/api/v3/account/commission";"#,
+        ],
+        _ => &[],
+    }
+}
+
+const REHEARSAL_VENUE: &str = "robson-testkit/src/spot_rehearsal_venue.rs";
+
 fn strip_n5_references(path: &Path, text: &str) -> String {
     let mut allowed = [
         n5_reference_lines(path),
         detector_reference_lines(path),
         read_reference_lines(path),
         selection_reference_lines(path),
+        rehearsal_reference_lines(path),
     ]
     .concat();
     text.lines()
@@ -759,6 +777,7 @@ fn outside_spot_violations(path: &Path, text: &str, names: &[String]) -> Vec<Str
         Some("robsond/src/venue_clock_owner/pg_tests/http.rs") => {
             &[r#"ensure!(request.lines().next() == Some("GET /api/v3/time HTTP/1.1"));"#]
         }
+        Some(REHEARSAL_VENUE) => &[r#"const TIME: &str = "/api/v3/time";"#],
         _ => &[],
     };
     let mut found = Vec::new();
@@ -811,6 +830,43 @@ fn outside_spot_violations(path: &Path, text: &str, names: &[String]) -> Vec<Str
         found.push(format!("names {name}"));
     }
     found
+}
+
+/// C-7's rehearsal allowance clears exactly its three constant lines in
+/// exactly the testkit's loopback: the same lines elsewhere, or one more
+/// naming there, still violate.
+#[test]
+fn rehearsal_allowance_admits_only_the_loopback_s_lines() {
+    let names = spot_type_names();
+    let venue = Path::new(REHEARSAL_VENUE);
+    let lines = [
+        r#"const TIME: &str = "/api/v3/time";"#,
+        r#"const KLINES: &str = "/api/v3/klines";"#,
+        r#"const COMMISSION: &str = "/api/v3/account/commission";"#,
+    ];
+    let exact = lines.join("\n");
+    assert!(outside_spot_violations(venue, &exact, &names).is_empty(), "{exact}");
+    for elsewhere in [
+        "robson-testkit/src/fake_spot_venue.rs",
+        "robsond/tests/spot_selection_main.rs",
+    ] {
+        assert!(!outside_spot_violations(Path::new(elsewhere), &exact, &names).is_empty());
+        for line in lines {
+            assert!(
+                !outside_spot_violations(Path::new(elsewhere), line, &names).is_empty(),
+                "{line}"
+            );
+        }
+    }
+    for more in [
+        r#"let path = "/api/v3/klines";"#,
+        r#"let path = "/api/v3/time";"#,
+        r#"let path = "/api/v3/account/commission";"#,
+        "use robson_connectors::binance::spot::SpotAccount;",
+    ] {
+        let wider = format!("{exact}\n{more}");
+        assert!(!outside_spot_violations(venue, &wider, &names).is_empty(), "{more}");
+    }
 }
 
 /// The selection allowance clears exactly its lines in exactly the factory:

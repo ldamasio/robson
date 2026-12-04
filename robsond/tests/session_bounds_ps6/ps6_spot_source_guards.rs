@@ -159,7 +159,7 @@ fn c3a_start_order(start: &str) -> Result<(), String> {
     let at = |needle: &str| start.find(needle).ok_or(format!("`{needle}` not in {start}"));
     let order = [
         at("letmode=select_mode(self.order_journal.gate(),pool,")?,
-        at("crate::boundary::write_pending(&pool,&accounting,Utc::now())")?,
+        at("crate::boundary::write_pending(&pool,&accounting,crate::wall::now())")?,
         at(".load_stream_suspensions().await?")?,
         at("match&self.cutover_evidence{")?,
         at("non_trading_owner(pool,tenant_id,&start,client,clock)")?,
@@ -197,9 +197,13 @@ fn c3a_run_until_poll(non_trading: &str) -> Result<(), String> {
 
 /// C-3a §1.2, §3.1: the poll's loop selects the stop's cancellation first,
 /// before either tick, and its guard is dropped once, as its last statement,
-/// after the loop. `poll` is the squeezed `non_trading_poll`.
+/// after the loop. C-7 S2c: its `now` is the daemon's wall, never
+/// `Utc::now()`. `poll` is the squeezed `non_trading_poll`.
 fn c3a_poll_loop(poll: &str) -> Result<(), String> {
     let at = |needle: &str| poll.find(needle).ok_or(format!("`{needle}` not in {poll}"));
+    if !poll.contains("letnow=crate::wall::now();") || poll.contains("Utc::now()") {
+        return Err(format!("the poll's now is not the daemon's wall: {poll}"));
+    }
     let (biased, cancelled) = (at("biased;")?, at("shutdown.cancelled()=>break")?);
     let (cutover, ordinary) = (at("boundary_tick(")?, at("ordinary_tick(")?);
     let looped = at("loop{")?;
@@ -220,7 +224,7 @@ fn ps6_c3a_amendments_refuse_their_mutants() {
     let text = source("daemon.rs");
     let start = squeeze(&function(&text, "async fn start_epoch(&self,"));
     c3a_start_order(&start).unwrap();
-    let pending = "crate::boundary::write_pending(&pool,&accounting,Utc::now())";
+    let pending = "crate::boundary::write_pending(&pool,&accounting,crate::wall::now())";
     let owner = "non_trading_owner(pool,tenant_id,&start,client,clock)";
     let late =
         start
@@ -255,6 +259,14 @@ fn ps6_c3a_amendments_refuse_their_mutants() {
     );
     assert_ne!(early, raw);
     assert!(c3a_poll_loop(&early).is_err(), "the guard dropped before the loop survived");
+    // C-7 S2c: the poll's `now` back on the system clock.
+    let system = raw.replacen("letnow=crate::wall::now();", "letnow=Utc::now();", 1);
+    assert_ne!(system, raw);
+    assert!(c3a_poll_loop(&system).is_err(), "the poll off the wall survived");
+    let started =
+        start.replacen(pending, "crate::boundary::write_pending(&pool,&accounting,Utc::now())", 1);
+    assert_ne!(started, start);
+    assert!(c3a_start_order(&started).is_err(), "the start off the wall survived");
 }
 
 /// C-1b §4.1: the fixture evidence setter is a test-only definition in the

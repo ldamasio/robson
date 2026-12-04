@@ -1898,7 +1898,8 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
             // publication, the certificate and the owner's first venue
             // request. Either failing refuses the start, as `start_up`'s.
             if let Some((pool, accounting)) = self.boundary_owner().await {
-                let pending = crate::boundary::write_pending(&pool, &accounting, Utc::now());
+                let pending =
+                    crate::boundary::write_pending(&pool, &accounting, crate::wall::now());
                 crate::operation_observation::job(
                     crate::operation_observation::Job::BoundaryTick,
                     pending,
@@ -2223,7 +2224,7 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
                 _ = shutdown.cancelled() => break,
                 ticked = Box::pin(async {
                     interval.tick().await;
-                    let now = Utc::now();
+                    let now = crate::wall::now();
                     match &poll {
                         BoundaryPoll::Cutover => self.boundary_tick(now).await,
                         BoundaryPoll::Ordinary(ordinary) => self.ordinary_tick(now, ordinary).await,

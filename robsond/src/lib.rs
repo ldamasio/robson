@@ -90,6 +90,7 @@ mod stack_budget_tests;
 pub mod startup_recovery;
 pub mod stop;
 pub mod venue;
+mod wall;
 
 #[cfg(feature = "postgres")]
 mod balance_accounting;

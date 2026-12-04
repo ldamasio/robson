@@ -218,8 +218,28 @@ pub(super) fn wall_bracket(
 ) -> Result<RawClockCapture, ClockError> {
     wall_bracket_with(domain, epoch, |clock| match clock {
         ReadClock::Boottime => System.clock(),
-        ReadClock::Realtime => syscalls::realtime(),
+        ReadClock::Realtime => realtime(),
     })
+}
+
+/// The realtime clock; in a `crash-points` build, plus the harness's armed
+/// wall offset (C-7 S2b), so every capture's wall is on the offset wall while
+/// its boot ticks stay native.
+fn realtime() -> Result<(i64, i64), ClockError> {
+    let wall = syscalls::realtime()?;
+    #[cfg(feature = "crash-points")]
+    let wall = shifted(wall, crate::crash_points::wall_offset_ns())?;
+    Ok(wall)
+}
+
+/// `(seconds, nanoseconds)` moved by `offset_ns`, normalized.
+#[cfg(feature = "crash-points")]
+fn shifted((seconds, nanos): (i64, i64), offset_ns: i128) -> Result<(i64, i64), ClockError> {
+    const SECOND: i128 = 1_000_000_000;
+    let total = i128::from(seconds) * SECOND + i128::from(nanos) + offset_ns;
+    let seconds = i64::try_from(total.div_euclid(SECOND)).map_err(|_| ClockError::Range)?;
+    let nanos = i64::try_from(total.rem_euclid(SECOND)).map_err(|_| ClockError::Range)?;
+    Ok((seconds, nanos))
 }
 
 #[cfg(test)]
@@ -228,6 +248,41 @@ mod tests;
 #[cfg(test)]
 mod wall_tests {
     use super::*;
+
+    /// C-7 S2b: under an armed offset `d`, a capture's wall is the realtime
+    /// read plus `d`, both boot ticks are the native ones (inside a bracket of
+    /// direct reads) and the capture checks; unarmed, the wall is the
+    /// realtime read itself.
+    #[cfg(feature = "crash-points")]
+    #[test]
+    fn an_armed_offset_moves_the_wall_and_never_the_ticks() {
+        let domain = ClockDomain::new(uuid::Uuid::from_u128(3), 0, 0).unwrap();
+        let epoch = uuid::Uuid::from_u128(17);
+        let ns =
+            |(seconds, nanos): (i64, i64)| i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+        let wall = |raw: &RawClockCapture| {
+            i128::from(raw.wall_seconds) * 1_000_000_000 + i128::from(raw.wall_nanoseconds)
+        };
+        let day = 86_400 * 1_000_000_000_i128;
+        for offset in [59 * day + 123_456_789, -3 * day - 1, 0] {
+            let (boot_before, real_before) =
+                (ns(System.clock().unwrap()), ns(syscalls::realtime().unwrap()));
+            let raw = crate::crash_points::with_wall_offset(offset, || wall_bracket(domain, epoch))
+                .unwrap();
+            let (real_after, boot_after) =
+                (ns(syscalls::realtime().unwrap()), ns(System.clock().unwrap()));
+            raw.check().unwrap();
+            assert!(
+                real_before + offset <= wall(&raw) && wall(&raw) <= real_after + offset,
+                "{offset}"
+            );
+            assert!(boot_before <= raw.before_ns && raw.before_ns <= raw.after_ns, "{offset}");
+            assert!(raw.after_ns <= boot_after, "{offset}");
+        }
+        assert_eq!(shifted((5, 999_999_999), 1).unwrap(), (6, 0));
+        assert_eq!(shifted((5, 0), -1).unwrap(), (4, 999_999_999));
+        assert_eq!(shifted((i64::MAX, 999_999_999), 1), Err(ClockError::Range));
+    }
 
     #[test]
     fn bracket_retains_original_epoch_domain_wall_and_exact_ticks_in_order() {

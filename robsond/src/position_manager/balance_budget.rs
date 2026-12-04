@@ -216,7 +216,7 @@ impl<E: robson_exec::ExchangePort + 'static, S: robson_store::Store + 'static>
         if let Some(at) = *self.balance_clock.lock().unwrap_or_else(|e| e.into_inner()) {
             return at;
         }
-        Utc::now()
+        crate::wall::now()
     }
 
     #[cfg(test)]
