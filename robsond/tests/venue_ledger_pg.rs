@@ -982,13 +982,17 @@ async fn wire_statement_counts_match_the_counter_and_replay_contract(pool: PgPoo
 /// disposable database. Each must be declared only behind `#[cfg(test)]`,
 /// directly or through a test-only parent, so no production build compiles
 /// its call.
-const TEST_ONLY_ORDER_WRITERS: [&str; 2] = [
+const TEST_ONLY_ORDER_WRITERS: [&str; 3] = [
     // The prepared first-cancel bridge seeds the initialized fixture's order
     // through the real writer (declared in order_journal_transition.rs).
     "order_journal_transition_prepared.rs",
     // The physical recovery witness seeds its observed BUY order (declared in
     // the test-only order_journal_projected_pg_tests.rs).
     "order_journal_physical_recovery_pg_tests.rs",
+    // OS-E's entry outcome witness seeds its entry's native order (declared
+    // in order_journal_entry_pg_tests.rs, itself declared in the test-only
+    // order_journal_projected_pg_tests.rs).
+    "order_journal_entry_outcome_pg_tests.rs",
 ];
 
 /// Whether `file` (relative to `src`) is compiled only into tests: every
