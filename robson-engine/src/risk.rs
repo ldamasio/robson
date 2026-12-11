@@ -148,6 +148,12 @@ pub struct RiskContext {
     /// dormant rollout's `hwm_v1` behavior for compatibility.
     #[serde(default)]
     pub budget_model: MonthlyBudgetModel,
+    /// A balance account's reservation (ADR-0056 step 8l-8b1, DESIGN-r6
+    /// §4.1): the snapshot's legs' and pending approvals' latents summed
+    /// exactly and rounded up once. When set, [`Self::latent_risk_sum`] is
+    /// it; `None` (every position account) keeps the per-summary sum.
+    #[serde(default)]
+    pub reservation_override: Option<Decimal>,
 }
 
 impl RiskContext {
@@ -163,6 +169,7 @@ impl RiskContext {
             month_equity_net: Decimal::ZERO,
             month_peak_net: Decimal::ZERO,
             budget_model: MonthlyBudgetModel::default(),
+            reservation_override: None,
         }
     }
 
@@ -180,6 +187,7 @@ impl RiskContext {
             month_equity_net: Decimal::ZERO,
             month_peak_net: Decimal::ZERO,
             budget_model: MonthlyBudgetModel::default(),
+            reservation_override: None,
         }
     }
 
@@ -207,6 +215,7 @@ impl RiskContext {
             month_equity_net: monthly_realized_pnl + monthly_unrealized_pnl,
             month_peak_net: Decimal::ZERO,
             budget_model: MonthlyBudgetModel::default(),
+            reservation_override: None,
         }
     }
 
@@ -252,12 +261,19 @@ impl RiskContext {
             month_equity_net,
             month_peak_net,
             budget_model: MonthlyBudgetModel::default(),
+            reservation_override: None,
         }
     }
 
     /// Select the persisted monthly budget model for this snapshot.
     pub fn with_budget_model(mut self, budget_model: MonthlyBudgetModel) -> Self {
         self.budget_model = budget_model;
+        self
+    }
+
+    /// A balance account's conservative aggregate reservation (8l-8b1).
+    pub fn with_reservation_override(mut self, reservation: Decimal) -> Self {
+        self.reservation_override = Some(reservation);
         self
     }
 
@@ -283,6 +299,9 @@ impl RiskContext {
     /// For SHORT: max(0, (stop - entry) × qty)
     /// Unknown side contributes zero.
     pub fn latent_risk_sum(&self) -> Decimal {
+        if let Some(reservation) = self.reservation_override {
+            return reservation;
+        }
         self.open_positions
             .iter()
             .map(|p| {
@@ -581,6 +600,18 @@ impl Default for RiskGate {
 
 #[cfg(test)]
 mod tests {
+
+    /// ADR-0056 step 8l-8b1: a balance account's aggregate reservation is
+    /// the latent sum, whatever the summaries say; without it, the sum is
+    /// the summaries'.
+    #[test]
+    fn a_reservation_override_is_the_latent_sum() {
+        let context = RiskContext::new(dec!(1000));
+        assert_eq!(context.latent_risk_sum(), Decimal::ZERO);
+        assert_eq!(context.reservation_override, None);
+        let reserved = context.with_reservation_override(dec!(99.99700300000000000000000001));
+        assert_eq!(reserved.latent_risk_sum(), dec!(99.99700300000000000000000001));
+    }
     use rust_decimal_macros::dec;
 
     use super::*;

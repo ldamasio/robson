@@ -343,6 +343,52 @@ pub fn observe_cash_conclusion(outcome: &str) {
     CASH_CONCLUSIONS.with_label_values(&[outcome]).inc();
 }
 
+/// A balance account's budget denial or exhaustion that a final snapshot did
+/// not confirm for MonthlyHalt (ADR-0056 step 8l-8b1): a correction-only
+/// closure, another month, or an invalid read.
+pub static BALANCE_HALT_NOT_CONFIRMED: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
+    prometheus::register_int_counter!(
+        "robsond_balance_halt_not_confirmed_total",
+        "Balance MonthlyHalt evaluations a final snapshot did not confirm"
+    )
+    .expect("failed to register robsond_balance_halt_not_confirmed_total")
+});
+
+pub fn observe_balance_halt_not_confirmed() {
+    BALANCE_HALT_NOT_CONFIRMED.inc();
+}
+
+/// Engine capital syncs from balance snapshots by result (ADR-0056 step
+/// 8l-8c1): applied, stale, invalid, other_month, refused, failure.
+pub static ENGINE_CAPITAL_SYNC: LazyLock<CounterVec> = LazyLock::new(|| {
+    register_counter_vec!(
+        "robsond_engine_capital_sync_total",
+        "Engine capital syncs from balance snapshots by result",
+        &["result"]
+    )
+    .expect("failed to register robsond_engine_capital_sync_total")
+});
+
+pub fn observe_engine_capital_sync(result: &str) {
+    ENGINE_CAPITAL_SYNC.with_label_values(&[result]).inc();
+}
+
+/// Boundary publications healed by venue (ADR-0056 step 8p-6, C-3 §4): a
+/// reset or recalibration appended before a crash or a lost answer, applied
+/// by a later poll.
+pub static BOUNDARY_PUBLICATION_HEALS: LazyLock<CounterVec> = LazyLock::new(|| {
+    register_counter_vec!(
+        "robsond_boundary_publication_heals_total",
+        "Boundary publications applied by a later poll, by venue",
+        &["venue"]
+    )
+    .expect("failed to register robsond_boundary_publication_heals_total")
+});
+
+pub fn observe_boundary_publication_heal(venue: &str) {
+    BOUNDARY_PUBLICATION_HEALS.with_label_values(&[venue]).inc();
+}
+
 /// Re-anchors by direction (ADR-0056 step 8l-5); no production composition
 /// yet.
 pub static CASH_REANCHORS: LazyLock<CounterVec> = LazyLock::new(|| {

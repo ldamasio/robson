@@ -987,7 +987,12 @@ mod tests {
         pm.store().positions().save(&position).await.unwrap();
         assert!(pm
             .event_streams()
-            .suspend(&format!("position:{}", position.id), None, "injected")
+            .suspend(
+                pm.order_journal().gate(),
+                &format!("position:{}", position.id),
+                None,
+                "injected"
+            )
             .is_some());
 
         let report = run_startup_recovery(&pm, &pm.ohlcv_port()).await.unwrap();

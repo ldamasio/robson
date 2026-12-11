@@ -133,6 +133,17 @@ impl OperationGate {
     }
 }
 
+/// Test seam (8l-7b): hold the bound slot pending, or clear it, without
+/// evidence and without moving the generation.
+#[cfg(all(test, feature = "crash-points"))]
+impl OperationGate {
+    pub(crate) fn hold_pending_for_test(&self, pending: bool) {
+        if let Some(slot) = self.lock().pending_execution.as_mut() {
+            slot.pending = pending;
+        }
+    }
+}
+
 #[cfg(feature = "crash-points")]
 impl PendingExecutionOwner {
     /// Synchronously retain the exact newer observation before persistence.

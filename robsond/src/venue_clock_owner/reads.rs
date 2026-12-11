@@ -19,10 +19,21 @@ use robson_connectors::binance::spot::{
     PreparedSpotCommission, PreparedSpotRead, SpotCommission, SpotPreparedRead, SpotReadBody,
     SPOT_COMMISSION_BODY_CAP, SPOT_OPERATED_SYMBOL,
 };
+use robson_domain::Symbol;
+use robson_exec::{
+    balance_costs::{CostIdentity, EvidenceIdentity},
+    venue::{ExecutionCostEnvelope, FeeAssetPolicy, Holding, InventoryObservation},
+    venue_ledger::{ClockEvidence, ClockVerdict},
+};
+use rust_decimal::Decimal;
 use tokio::sync::{OwnedSemaphorePermit, TryAcquireError};
 
 use super::{commission::CommissionSigningTime, *};
-use crate::venue_budget::state::{PendingRead, ReadKind};
+use crate::{
+    balance_accounting::BalanceAccounting,
+    boundary::tick::BoundaryClock,
+    venue_budget::state::{PendingRead, ReadKind},
+};
 
 const REQUEST_BOUND: Duration = Duration::from_secs(10);
 const RECEIPT_LIMIT: Duration = Duration::from_secs(60);
@@ -459,6 +470,215 @@ impl SpotReads {
     }
 }
 
+/// C2's identity without its UID (C-1b §1.1): the tenant, venue and scope of
+/// the certificate's accounting context and the operated pair. The UID is
+/// added only by [`SpotReads::certificate_costs`], from the ACCOUNT receipt of
+/// the same report read; nothing configures one.
+#[derive(Debug, Clone)]
+pub(crate) struct CostContext {
+    tenant: Uuid,
+    venue: VenueId,
+    scope: String,
+    symbol: Symbol,
+}
+
+impl CostContext {
+    pub(crate) fn of(accounting: &BalanceAccounting, symbol: &Symbol) -> Self {
+        Self {
+            tenant: accounting.tenant_id,
+            venue: accounting.venue.clone(),
+            scope: accounting.account_scope.clone(),
+            symbol: symbol.clone(),
+        }
+    }
+}
+
+/// Where C2's envelope says its numbers come from.
+const CERTIFICATE_COST_SOURCE: &str = "binance:spot commission read (certificate C2)";
+
+/// A capture's own wall time.
+fn wall_time(capture: &RawClockCapture) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    chrono::DateTime::from_timestamp(capture.wall_seconds, capture.wall_nanoseconds)
+        .ok_or_else(|| "receipt_wall: not a representable time".to_string())
+}
+
+/// Root's §7.1 convention (`order_journal_clocked_history_pg_tests.rs`):
+/// from a sample's receive bracket to a later capture, the wall delta
+/// `wall_ms(mark) − wall_ms(receive)` and the boot-clock delta
+/// `(mark.after_ns − receive.after_ns) / 10⁶`, in milliseconds.
+pub(crate) fn clock_deltas(
+    receive: &RawClockCapture,
+    mark: &RawClockCapture,
+) -> Result<(i64, i64), String> {
+    let wall_ms = |x: &RawClockCapture| {
+        x.wall_seconds
+            .checked_mul(1_000)?
+            .checked_add(i64::from(x.wall_nanoseconds / 1_000_000))
+    };
+    let wall = wall_ms(mark).zip(wall_ms(receive)).and_then(|(m, r)| m.checked_sub(r));
+    let mono = mark.after_ns.checked_sub(receive.after_ns).map(|ns| ns / 1_000_000);
+    let mono = mono.and_then(|ms| i64::try_from(ms).ok());
+    wall.zip(mono).ok_or_else(|| "clock_deltas: out of range".to_string())
+}
+
+/// C5's bound from a sample's doubled uncertainty: u = ⌈u2 / 2⌉ (the
+/// account bound of 8k-2, computed here), never negative.
+fn half_up(u2: i128) -> Option<i128> {
+    Some(u2.checked_add(1)? / 2).filter(|u| *u >= 0)
+}
+
+impl SpotReads {
+    /// C2 (C-1b §1.1): the operated pair's commission read now (20, signed)
+    /// and validated by its candidate for `context` and `uid`, the UID of the
+    /// same report read's ACCOUNT receipt, as of that commission receipt's
+    /// own receive wall capture. The validated candidate's rates map to a
+    /// base-asset envelope with no gap (the gap is admission's): no receipt,
+    /// candidate or envelope builder leaves this call.
+    pub(crate) async fn certificate_costs(
+        &self,
+        context: &CostContext,
+        uid: u64,
+        deadline: Instant,
+    ) -> Result<ExecutionCostEnvelope, String> {
+        let (envelope, _, _) = self.certified_costs(context, uid, deadline).await?;
+        Ok(envelope)
+    }
+
+    /// [`Self::certificate_costs`] with the validated candidate's evidence
+    /// identity and the commission receipt's receive capture beside it: T3's
+    /// seam (its tests call it; production takes the envelope only).
+    async fn certified_costs(
+        &self,
+        context: &CostContext,
+        uid: u64,
+        deadline: Instant,
+    ) -> Result<(ExecutionCostEnvelope, EvidenceIdentity, RawClockCapture), String> {
+        let receipt = self.commission(deadline).await;
+        let receipt = receipt.map_err(|error| format!("commission_read: {error:?}"))?;
+        let identity = CostIdentity::new(
+            context.tenant,
+            context.venue.clone(),
+            context.scope.clone(),
+            uid,
+            context.symbol.clone(),
+        );
+        let identity = identity.map_err(|error| format!("cost_identity: {error}"))?;
+        let as_of = wall_time(&receipt.receive)?;
+        let ReadBody::Commission(commission) = &receipt.body else {
+            return Err("commission_body: not a commission".into());
+        };
+        let candidate = commission.cost_candidate(identity, as_of);
+        let candidate = candidate.map_err(|error| format!("commission_refused: {error}"))?;
+        let envelope = ExecutionCostEnvelope {
+            maker_bps: candidate.maker_bps(),
+            taker_bps: candidate.taker_bps(),
+            gap_bps: Decimal::ZERO,
+            fee_asset_policy: FeeAssetPolicy::Base,
+            funding: None,
+            as_of: candidate.evidence().as_of(),
+            source: CERTIFICATE_COST_SOURCE.into(),
+        };
+        Ok((envelope, candidate.evidence().clone(), receipt.receive))
+    }
+
+    /// C5 (C-1b §1): no request, the epoch's published sample judged on a
+    /// fresh capture; its bound u = ⌈u2 / 2⌉, refused unless it still fits.
+    pub(crate) fn clock_bound(&self) -> Result<Duration, String> {
+        let evidence = self.handle.clock_evidence();
+        let verdict = evidence.map_err(|error| format!("clock_evidence: {error:?}"))?;
+        if !verdict.valid {
+            return Err("clock_sample_invalid: the published sample no longer fits".into());
+        }
+        let u = half_up(verdict.u2).and_then(|u| u64::try_from(u).ok());
+        let u = u.ok_or_else(|| format!("clock_bound: u2 {} out of range", verdict.u2))?;
+        Ok(Duration::from_nanos(u))
+    }
+
+    /// Completion's clock (C-3a §1.6): no request, the published sample and
+    /// a fresh capture taken under one lock, the deltas from that sample's
+    /// receive bracket to the capture (Root's §7.1), the capture's wall as
+    /// the completion's instant. Any conversion failure is an error, never a
+    /// defaulted value.
+    pub(crate) fn boundary_clock(&self) -> Result<BoundaryClock, crate::boundary::Failure> {
+        let evidence = self.handle.boundary_evidence();
+        let evidence = evidence.map_err(|error| format!("boundary_evidence: {error:?}"))?;
+        let (wall_delta_ms, mono_delta_ms) = clock_deltas(&evidence.receive, &evidence.mark)?;
+        let verdict = if evidence.valid {
+            ClockVerdict::Valid
+        } else {
+            ClockVerdict::Invalid
+        };
+        Ok(BoundaryClock {
+            at: wall_time(&evidence.mark)?,
+            evidence: ClockEvidence {
+                sample_id: evidence.sample,
+                wall_delta_ms,
+                mono_delta_ms,
+                verdict,
+            },
+        })
+    }
+
+    /// The owner's closing signal, which every read here ends on: the stop
+    /// cancels it before it joins the reads (C-1b §4.2).
+    pub(crate) fn closing(&self) -> CancellationToken {
+        self.handle.cancel.clone()
+    }
+}
+
+/// The certificate's account (C1, C4, C10 and the UID; C-1b §1) from one
+/// inventory triple: the holdings with a non-zero component, as the Spot
+/// adapter's observation keeps them, the operated pair's open orders through
+/// the adapter's own conversion, the order lists counted, the account's
+/// identity as given, as of the ACCOUNT receipt's receive. A triple that is
+/// not ACCOUNT, open orders and order lists is no observation.
+pub(crate) fn inventory_observation(
+    receipts: &[ReadReceipt; 3],
+) -> Result<InventoryObservation, String> {
+    let [account, orders, lists] = receipts;
+    let (
+        ReadBody::Closed(SpotReadBody::Account(body)),
+        ReadBody::Closed(SpotReadBody::OpenOrders(open)),
+        ReadBody::Closed(SpotReadBody::OpenOrderLists(listed)),
+    ) = (&account.body, &orders.body, &lists.body)
+    else {
+        return Err("inventory_bodies: not the inventory triple".into());
+    };
+    let holdings = body
+        .balances
+        .iter()
+        .filter(|balance| !balance.free.is_zero() || !balance.locked.is_zero())
+        .map(|balance| {
+            let held = Holding {
+                free: balance.free,
+                locked: balance.locked,
+            };
+            (balance.asset.clone(), held)
+        })
+        .collect();
+    let open_orders = open.iter().map(|order| order.open_order_record());
+    let open_orders = open_orders.collect::<Result<Vec<_>, _>>();
+    let open_orders = open_orders.map_err(|error| format!("inventory_order: {error}"))?;
+    Ok(InventoryObservation {
+        holdings,
+        open_orders,
+        as_of: wall_time(&account.receive)?,
+        open_order_lists: listed.len(),
+        uid: body.uid.to_string(),
+        can_trade: body.can_trade,
+        account_type: body.account_type.clone(),
+        permissions: body.permissions.clone(),
+    })
+}
+
+/// C1's order types from one rules receipt; its parse is C3's (C-1b §1).
+pub(crate) fn order_types(receipt: &ReadReceipt) -> Result<Vec<String>, String> {
+    match &receipt.body {
+        ReadBody::Closed(SpotReadBody::Rules(rules)) => Ok(rules.order_types.clone()),
+        _ => Err("rules_body: not the operated pair's rules".into()),
+    }
+}
+
 /// 8p-4's boundary mark on this owner (5a): the closed kline's reservation,
 /// taken first under the budget lock with the 10 s bound, for the single read
 /// path to send on. Dropped unsent, its charge is refunded.
@@ -514,9 +734,49 @@ impl crate::boundary::mark::MarkVenue for SpotReads {
     }
 }
 
+/// Completion's clock for C-3a's composition (§1.5): this owner is the only
+/// production boundary reads.
+impl crate::boundary::tick::BoundaryReads for SpotReads {
+    fn boundary_clock(&self) -> Result<BoundaryClock, crate::boundary::Failure> {
+        SpotReads::boundary_clock(self)
+    }
+}
+
 #[cfg(all(test, feature = "crash-points"))]
 #[path = "reads_tests.rs"]
 mod tests;
 
+/// C-3a T9 (a): the delta convention on fixed captures.
+#[cfg(test)]
+mod clock_delta_tests {
+    use robson_exec::venue_clock::ClockDomain;
+
+    use super::*;
+
+    fn capture(wall_seconds: i64, wall_nanoseconds: u32, after_ns: i128) -> RawClockCapture {
+        RawClockCapture {
+            epoch: Uuid::from_u128(1),
+            wall_seconds,
+            wall_nanoseconds,
+            domain: ClockDomain::new(Uuid::from_u128(2), 0, 0).unwrap(),
+            before_ns: after_ns - 1_000,
+            after_ns,
+        }
+    }
+
+    #[test]
+    fn the_deltas_run_from_the_receive_bracket_to_the_capture() {
+        let receive = capture(100, 250_000_000, 5_000_000_000);
+        let mark = capture(101, 0, 5_749_000_000);
+        assert_eq!(clock_deltas(&receive, &mark), Ok((750, 749)));
+        // Truncated to whole milliseconds on each clock, never rounded.
+        let mark = capture(101, 999_999, 5_749_999_999);
+        assert_eq!(clock_deltas(&receive, &mark), Ok((750, 749)));
+        let overflow = capture(i64::MAX, 0, 5_000_000_000);
+        assert!(clock_deltas(&receive, &overflow).is_err());
+    }
+}
+
+
 #[cfg(all(test, feature = "crash-points", feature = "postgres"))]
-pub(crate) use tests::{CutoverRuntimeVenue, CutoverWire};
+pub(crate) use tests::{CertificateVenue, CutoverRuntimeVenue, CutoverWire};

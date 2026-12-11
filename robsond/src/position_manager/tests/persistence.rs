@@ -15,7 +15,12 @@ use super::*;
 fn suspend_leg(manager: &PositionManager<StubExchange, MemoryStore>, position_id: PositionId) {
     let row = manager
         .event_streams
-        .suspend(&format!("position:{position_id}"), None, "injected")
+        .suspend(
+            manager.executor.order_journal().gate(),
+            &format!("position:{position_id}"),
+            None,
+            "injected",
+        )
         .expect("not suspended yet");
     manager.executor.order_journal().record_suspension(row);
 }

@@ -497,7 +497,7 @@ async fn pre_certificate_boundary_resets_to_zero_once(pool: PgPool) {
     ));
     assert_eq!(pending.get(), 0.0);
     assert!(!owed(&pool, &daemon, january).await, "no certificate, no snapshot owed");
-    assert_eq!(version(&pool, tenant, STUB).await, 1, "the apply's bump");
+    assert_eq!(version(&pool, tenant, STUB).await, 2, "the append's and the apply's bumps");
 
     sqlx::query("UPDATE monthly_state SET realized_loss = 5 WHERE year = 2027 AND month = 1")
         .execute(&pool)
@@ -583,6 +583,19 @@ async fn traced<T>(proxy: &DbProxy, work: impl Future<Output = T>) -> (T, Vec<&'
             sql if sql.starts_with("UPDATE stream_state") => "stream",
             sql if sql.starts_with("SELECT event_id, tenant_id") => "fetch",
             sql if sql.starts_with("INSERT INTO monthly_state") => "monthly",
+            // C-3 §1.7: the zero reset's durable suspension clause S, and
+            // its apply's guarded write.
+            sql if sql
+                .starts_with("SELECT NOT EXISTS (SELECT 1 FROM public.stream_suspensions") =>
+            {
+                "suspended"
+            },
+            sql if sql.starts_with("WITH s AS (") => "monthly",
+            // C-3 §1.7 without accounting rows: the zero reset's append and
+            // apply wait for uncommitted suspensions before their clause.
+            sql if sql.starts_with("LOCK TABLE") && sql.contains("stream_suspensions") => {
+                "serialize"
+            },
             _ => "other",
         })
         .collect();
@@ -669,6 +682,10 @@ async fn each_boundary_transaction_sends_its_planned_statements(pool: PgPool) {
         "begin",
         "bounds",
         "key",
+        "bump",
+        "cas",
+        "serialize",
+        "suspended",
         "view",
         "seq",
         "idempotency",
@@ -681,14 +698,25 @@ async fn each_boundary_transaction_sends_its_planned_statements(pool: PgPool) {
         "key",
         "bump",
         "cas",
+        "serialize",
         "monthly",
         "commit"
     ]);
     let reset = zero_reset(&proxied, &uncertified, &streams, &journal, january);
     let (applied, shape) = traced(&proxy, reset).await;
     assert!(!applied.unwrap());
-    assert_eq!(shape, ["begin", "bounds", "key", "view", "rollback"]);
-    assert_eq!(version(&pool, uncertified.tenant_id, SPOT).await, 1);
+    assert_eq!(shape, [
+        "begin",
+        "bounds",
+        "key",
+        "bump",
+        "cas",
+        "serialize",
+        "suspended",
+        "view",
+        "rollback"
+    ]);
+    assert_eq!(version(&pool, uncertified.tenant_id, SPOT).await, 2);
 }
 
 /// A balance account's poll through the proxy: the partitions once per new
@@ -712,6 +740,9 @@ async fn a_balance_poll_creates_the_partitions_once_per_month(pool: PgPool) {
         "begin",
         "bounds",
         "key",
+        "bump",
+        "serialize",
+        "suspended",
         "view",
         "seq",
         "idempotency",
@@ -720,7 +751,14 @@ async fn a_balance_poll_creates_the_partitions_once_per_month(pool: PgPool) {
         "commit",
     ];
     let apply = [
-        "fetch", "begin", "bounds", "key", "bump", "monthly", "commit",
+        "fetch",
+        "begin",
+        "bounds",
+        "key",
+        "bump",
+        "serialize",
+        "monthly",
+        "commit",
     ];
     let partitions = ["event_partitions", "snapshot_partitions"];
     assert_eq!(shape, [&partitions[..], &pending[..], &reset[..], &apply[..]].concat());
@@ -907,7 +945,7 @@ async fn a_lost_apply_commit_retires_its_connection_raw(pool: PgPool) {
         month_row(&pool, 2027, 1).await,
         Some((Decimal::ZERO, Some(january), Decimal::ZERO))
     );
-    assert_eq!(version(&pool, tenant, SPOT).await, 1, "the apply committed once");
+    assert_eq!(version(&pool, tenant, SPOT).await, 2, "the append's bump, the apply's once");
     let refused = zero_reset(&pool, &accounting, &streams, &journal, january).await;
     assert!(refused.unwrap_err().to_string().contains("is suspended"));
     let restarted = EventStreams::default();
@@ -919,9 +957,10 @@ async fn a_lost_apply_commit_retires_its_connection_raw(pool: PgPool) {
 
 /// Two owners of one venue, as when a successor starts beside an older live
 /// process: the successor's start rotates the order-set generation in its own
-/// epoch, so every bump of the older owner, its zero reset's apply included,
-/// refuses (8l-4a's CAS) and only the successor applies the month's reset,
-/// once, the event appended by either owner but stored once.
+/// epoch, so every bump of the older owner refuses (8l-4a's CAS). Since C-3
+/// its zero reset's append takes the step too, so the older owner appends
+/// nothing and only the successor appends and applies the month's reset,
+/// once.
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
 async fn a_superseded_owner_applies_no_reset(pool: PgPool) {
@@ -972,8 +1011,11 @@ async fn a_superseded_owner_applies_no_reset(pool: PgPool) {
 
     let older_streams = EventStreams::default();
     let refused = zero_reset(&pool, &older, &older_streams, &journal, january).await;
-    assert!(refused.unwrap_err().to_string().contains("stale"), "the older owner's apply");
-    assert!(older_streams.is_suspended(key));
+    // C-3 §1.7: the append takes the accounting step first, so the older
+    // owner's CAS refuses before anything is appended or suspended.
+    assert!(refused.unwrap_err().to_string().contains("stale"), "the older owner's append");
+    assert!(!older_streams.is_suspended(key));
+    assert!(resets(&pool, tenant, 2027, 1).await.is_empty());
     assert_eq!(month_row(&pool, 2027, 1).await, None);
     assert_eq!(version(&pool, tenant, SPOT).await, 0);
 
@@ -985,7 +1027,7 @@ async fn a_superseded_owner_applies_no_reset(pool: PgPool) {
         month_row(&pool, 2027, 1).await,
         Some((Decimal::ZERO, Some(january), Decimal::ZERO))
     );
-    assert_eq!(version(&pool, tenant, SPOT).await, 1, "one apply, the successor's");
+    assert_eq!(version(&pool, tenant, SPOT).await, 2, "the successor's append and apply");
     assert!(!zero_reset(&pool, &successor, &streams, &journal, january).await.unwrap());
 }
 
@@ -1080,27 +1122,37 @@ async fn each_boundary_statement_counts_under_its_operation(pool: PgPool) {
     let streams = EventStreams::default();
     let journal = OrderJournal::unpersisted();
     let reset = zero_reset(&proxied, &uncertified, &streams, &journal, january);
-    let owners = [("boundary_zero_reset", 9), ("boundary_apply", 8)];
+    let owners = [("boundary_zero_reset", 13), ("boundary_apply", 9)];
     let (applied, jobs, shape) = observed(&proxy, &probe, &owners, reset).await;
     assert!(applied.unwrap());
-    assert_eq!(shape.len(), 17, "{shape:?}");
+    assert_eq!(shape.len(), 22, "{shape:?}");
     assert_eq!(jobs, [
-        ("boundary_zero_reset", kinds(&shape[..9]), 9, false, false, 1),
-        ("boundary_apply", kinds(&shape[9..]), 8, false, false, 1),
+        ("boundary_zero_reset", kinds(&shape[..13]), 13, false, false, 1),
+        ("boundary_apply", kinds(&shape[13..]), 9, false, false, 1),
     ]);
     let reset = zero_reset(&proxied, &uncertified, &streams, &journal, january);
-    let owners = [("boundary_zero_reset", 5)];
+    let owners = [("boundary_zero_reset", 9)];
     let (applied, jobs, shape) = observed(&proxy, &probe, &owners, reset).await;
     assert!(!applied.unwrap());
-    assert_eq!(shape, ["begin", "bounds", "key", "view", "rollback"]);
-    assert_eq!(jobs, [("boundary_zero_reset", [3, 1, 0, 1], 5, false, false, 1)]);
+    assert_eq!(shape, [
+        "begin",
+        "bounds",
+        "key",
+        "bump",
+        "cas",
+        "serialize",
+        "suspended",
+        "view",
+        "rollback"
+    ]);
+    assert_eq!(jobs, [("boundary_zero_reset", [7, 1, 0, 1], 9, false, false, 1)]);
     probe.release();
 }
 
 /// 8p-O: a balance account's poll counts each statement the proxy relays
 /// once: the tick's partitions, pending rows (six without a generation) and
 /// view (nine at a new month, scored eleven with its two nested operations),
-/// then the zero reset's append (nine) and apply (seven) under their own
+/// then the zero reset's append (twelve) and apply (eight) under their own
 /// roots; the next poll's tick seven.
 #[sqlx::test(migrations = "../migrations")]
 #[ignore = "requires DATABASE_URL"]
@@ -1115,18 +1167,18 @@ async fn a_balance_poll_counts_each_statement_under_its_operation(pool: PgPool) 
 
     let owners = [
         ("boundary_tick", 9),
-        ("boundary_zero_reset", 9),
-        ("boundary_apply", 7),
+        ("boundary_zero_reset", 12),
+        ("boundary_apply", 8),
     ];
     let poll = Box::pin(daemon.poll_month_boundary(january));
     let (polled, jobs, shape) = observed(&proxy, &probe, &owners, poll).await;
     assert!(polled.unwrap());
-    assert_eq!(shape.len(), 25, "{shape:?}");
+    assert_eq!(shape.len(), 29, "{shape:?}");
     assert_eq!(&shape[..2], ["event_partitions", "snapshot_partitions"]);
     assert_eq!(jobs, [
         ("boundary_tick", kinds(&shape[..9]), 11, false, false, 1),
-        ("boundary_zero_reset", kinds(&shape[9..18]), 9, false, false, 1),
-        ("boundary_apply", kinds(&shape[18..]), 7, false, false, 1),
+        ("boundary_zero_reset", kinds(&shape[9..21]), 12, false, false, 1),
+        ("boundary_apply", kinds(&shape[21..]), 8, false, false, 1),
     ]);
     let later = january + chrono::Duration::seconds(60);
     let poll = Box::pin(daemon.poll_month_boundary(later));
@@ -1208,12 +1260,15 @@ async fn a_stalled_apply_leaves_its_tick_incomplete(pool: PgPool) {
     assert!(streams.is_suspended(JANUARY_STREAM));
     assert_eq!(probe.take_jobs(), [
         ("boundary_tick", [0, 0, 0, 0], 2, false, true, 2),
-        ("boundary_zero_reset", [6, 1, 0, 1], 8, false, false, 1),
+        ("boundary_zero_reset", [9, 1, 0, 1], 11, false, false, 1),
         ("boundary_apply", [1, 0, 0, 0], 1, false, false, 2),
     ]);
     let append = |kind: u64| ("boundary_zero_reset", kind);
     assert_eq!(probe.take_events(), [
         append(2),
+        append(1),
+        append(1),
+        append(1),
         append(1),
         append(1),
         append(1),

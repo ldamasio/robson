@@ -1183,7 +1183,7 @@ async fn a_suspended_stream_or_a_completing_certificate_writes_nothing(pool: PgP
     let t = Tx2Rig::new(pool).await?;
     let run = t.run().await?;
     let key = rebuild(t.rig.tenant(), &run)?.stream_key;
-    ensure!(t.streams.suspend(&key, None, "a test's suspension").is_some());
+    ensure!(t.streams.suspend(t.journal.gate(), &key, None, "a test's suspension").is_some());
     let suspended = continue_run(t.ctx(), run.cutover_id).await;
     ensure!(
         matches!(&suspended, Err(Tx2Refusal::Suspended(k)) if *k == key),

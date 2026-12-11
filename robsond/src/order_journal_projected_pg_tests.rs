@@ -85,6 +85,7 @@ fn sell() -> JournalBatch {
             admission: None,
             handed_off: false,
             commit_bound: Duration::from_millis(500),
+            expected_version: None,
         }),
     }
 }

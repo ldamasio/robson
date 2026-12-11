@@ -218,6 +218,7 @@ fn context(
             },
             impaired_now: false,
             defined_now: true,
+            expected_now: Some(dec!(1805)),
             open_missing: false,
             missing_before_t: false,
             withdrawal_fence: false,

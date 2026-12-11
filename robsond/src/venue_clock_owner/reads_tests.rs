@@ -67,13 +67,19 @@ fn rig(url: String) -> Rig {
 impl Rig {
     /// A fresh sample of this epoch, published at the current generation.
     fn publish(&self, id: u128) {
+        self.publish_skewed(id, 0);
+    }
+
+    /// [`Self::publish`] with the venue's time `skew_ms` off the host's.
+    fn publish_skewed(&self, id: u128, skew_ms: i64) {
         let handle = &self.handle;
         let mut state = handle.state.lock().unwrap();
         let send = state.capture_native(&handle.clock, handle.epoch).unwrap();
         let receive = state.capture_native(&handle.clock, handle.epoch).unwrap();
         let received = receive.end_tick().unwrap();
-        let server_ms =
-            receive.wall_seconds * 1_000 + i64::from(receive.wall_nanoseconds / 1_000_000);
+        let server_ms = receive.wall_seconds * 1_000
+            + i64::from(receive.wall_nanoseconds / 1_000_000)
+            + skew_ms;
         let raw = RawClockSample {
             id: Uuid::from_u128(id),
             tenant: Uuid::from_u128(4),
@@ -86,6 +92,7 @@ impl Rig {
             id: raw.id,
             arithmetic: raw.arithmetic().unwrap(),
             u2: raw.numbers().unwrap().u2,
+            receive: raw.receive,
         };
         let generation = state.generation;
         state.publish(generation, sample, received).unwrap();
@@ -135,6 +142,13 @@ struct Wire {
     unserved: u64,
     used_weight: Option<u32>,
     serve_clock: bool,
+    /// C-1b: also serve the certificate's reads: a clean account (CUTOVER's,
+    /// unless `account` replaces it), the commission and C6's three signed
+    /// USD-M reads, each signed one only with the test key.
+    certificate: bool,
+    account: Option<String>,
+    /// The held requests whose connection the client closed, and when.
+    dropped: Vec<(String, std::time::Instant)>,
 }
 
 /// The fake Spot venue of these tests, one request per connection: the
@@ -186,6 +200,11 @@ impl Venue {
 
     fn report_used_weight(&self, used: Option<u32>) {
         self.wire().used_weight = used;
+    }
+
+    /// The held requests the client hung up on, with when.
+    fn dropped(&self) -> Vec<(String, std::time::Instant)> {
+        self.wire().dropped.clone()
     }
 
     /// Stop: the held requests are answered and every connection ends,
@@ -253,12 +272,21 @@ async fn exchange(
         let mut wire = wire.lock().unwrap();
         let (on, asked) = (path.to_owned(), query.to_owned());
         wire.seen.push(Seen { path: on, query: asked, signature });
+        let certificate = wire.certificate;
+        let account = wire.account.clone().unwrap_or_else(|| CUTOVER_ACCOUNT.to_owned());
         let served = match path {
-            "/api/v3/time" if wire.serve_clock => Some((false, "")),
-            "/api/v3/account" => Some((true, ACCOUNT)),
-            "/api/v3/openOrders" | "/api/v3/openOrderList" => Some((true, "[]")),
-            "/api/v3/exchangeInfo" => Some((false, EXCHANGE_INFO)),
-            "/api/v3/klines" => Some((false, "[]")),
+            "/api/v3/time" if wire.serve_clock => Some((false, String::new())),
+            "/api/v3/account" if certificate => Some((true, account)),
+            "/api/v3/account" => Some((true, ACCOUNT.to_owned())),
+            "/api/v3/openOrders" | "/api/v3/openOrderList" => Some((true, "[]".to_owned())),
+            "/api/v3/exchangeInfo" => Some((false, EXCHANGE_INFO.to_owned())),
+            "/api/v3/klines" => Some((false, "[]".to_owned())),
+            "/api/v3/account/commission" if certificate => Some((true, COMMISSION.to_owned())),
+            "/fapi/v2/positionRisk" | "/fapi/v1/openOrders" | "/fapi/v1/openAlgoOrders"
+                if certificate =>
+            {
+                Some((true, "[]".to_owned()))
+            },
             _ => None,
         };
         let held = wire.holds.iter().position(|on| on == path);
@@ -284,15 +312,25 @@ async fn exchange(
                 200,
                 format!(r#"{{"serverTime":{}}}"#, chrono::Utc::now().timestamp_millis()),
             )),
-            (Some((_, body)), None, None) => Some((200, body.to_owned())),
+            (Some((_, body)), None, None) => Some((200, body)),
         };
         (answer, wire.used_weight)
     };
     let (status, body) = match answer {
         Some(answer) => answer,
+        // Held: answered at shutdown, unless the client hangs up first.
         None => {
-            stop.cancelled().await;
-            (503, r#"{"code":-1007,"msg":"held until shutdown"}"#.to_owned())
+            let mut rest = [0_u8; 64];
+            tokio::select! {
+                _ = stop.cancelled() => {
+                    (503, r#"{"code":-1007,"msg":"held until shutdown"}"#.to_owned())
+                },
+                _ = socket.read(&mut rest) => {
+                    let closed = std::time::Instant::now();
+                    wire.lock().unwrap().dropped.push((path.to_owned(), closed));
+                    return;
+                },
+            }
         },
     };
     let usage = used.map_or_else(String::new, |used| format!("x-mbx-used-weight-1m: {used}\r\n"));
@@ -1134,4 +1172,431 @@ async fn a_deferred_budget_sends_no_mark_kline() {
     assert_eq!(owner.used(), (20, 1));
     assert_eq!(venue.requests().len(), 1);
     venue.shutdown().await.unwrap();
+}
+
+/// The loopback venue of the certificate's daemon tests (C-1b T4-T6): every
+/// read of the production evidence served on a clean account, TIME included;
+/// a held request is answered at shutdown unless the client hangs up first,
+/// which is recorded.
+#[cfg(feature = "postgres")]
+pub(crate) struct CertificateVenue(Venue);
+
+#[cfg(feature = "postgres")]
+impl CertificateVenue {
+    pub(crate) const KEY: &'static str = API_KEY;
+    pub(crate) const SECRET: &'static str = API_SECRET;
+    /// The clean account's UID.
+    pub(crate) const UID: &'static str = "354937868";
+
+    pub(crate) async fn start() -> Self {
+        let venue = venue().await;
+        venue.wire().serve_clock = true;
+        venue.wire().certificate = true;
+        Self(venue)
+    }
+
+    pub(crate) fn url(&self) -> String {
+        self.0.url()
+    }
+
+    pub(crate) fn observed_time(&self) -> bool {
+        self.0.requests().iter().any(|request| request.path == "/api/v3/time")
+    }
+
+    /// Each request's path and signature check, in order.
+    pub(crate) fn requests(&self) -> Vec<(String, Option<bool>)> {
+        self.0.requests().into_iter().map(|seen| (seen.path, seen.signature)).collect()
+    }
+
+    pub(crate) fn hold_next(&self, path: &str) {
+        self.0.hold_next(path);
+    }
+
+    /// C-3a: the next kline answered with B's minute at `start_ms`, closing
+    /// at `close`.
+    pub(crate) fn script_boundary_mark(&self, start_ms: i64, close: &str) {
+        let rows = serde_json::json!([[start_ms, "0", "0", "0", close, "0", start_ms + 59_999]]);
+        self.0.script_next("/api/v3/klines", 200, &rows.to_string());
+    }
+
+    /// Each request's path and query, in order.
+    pub(crate) fn queries(&self) -> Vec<(String, String)> {
+        self.0.requests().into_iter().map(|seen| (seen.path, seen.query)).collect()
+    }
+
+    pub(crate) fn held(&self) -> usize {
+        self.0.held()
+    }
+
+    pub(crate) fn dropped(&self) -> Vec<(String, std::time::Instant)> {
+        self.0.dropped()
+    }
+
+    pub(crate) fn unserved(&self) -> u64 {
+        self.0.unserved_total()
+    }
+
+    pub(crate) async fn shutdown(self) {
+        self.0.shutdown().await.unwrap();
+    }
+}
+
+/// C-1b: the certificate's production evidence on this owner and venue
+/// (C1b-DESIGN-r5 §1, §4 T1-T3): each fact read fresh from its own receipt,
+/// every read failure its field's `Err`, C2 bound to the call's own receipts.
+#[cfg(feature = "postgres")]
+mod certificate {
+    use std::collections::BTreeSet;
+
+    use chrono::Utc;
+    use robson_exec::venue::{AccountKind, FeeAssetPolicy, Holding};
+    use rust_decimal_macros::dec;
+
+    use super::*;
+    use crate::{
+        balance_accounting::{BalanceAccounting, GenerationCell},
+        cutover_certificate::CutoverEvidence as _,
+        cutover_evidence::{SpotCutoverEvidence, UsdmReadObserver},
+        cutover_report::{
+            evaluate,
+            tests::{green, symbol, CLEAN},
+            VenueFacts,
+        },
+    };
+
+    const FAPI: [&str; 3] = [
+        "/fapi/v2/positionRisk",
+        "/fapi/v1/openOrders",
+        "/fapi/v1/openAlgoOrders",
+    ];
+
+    fn accounting() -> BalanceAccounting {
+        let venue = VenueId::new(VenueId::BINANCE_SPOT);
+        let cell = GenerationCell::default();
+        BalanceAccounting::for_daemon(
+            AccountKind::BalanceAccount,
+            Uuid::from_u128(4),
+            &venue,
+            &cell,
+        )
+        .unwrap()
+    }
+
+    /// An open USD-M client on the configured key, bound to `url`.
+    fn observer(url: String, key: &str) -> Arc<dyn UsdmReadObserver> {
+        Arc::new(BinanceRestClient::with_harness_base_url(url, key.into(), API_SECRET.into()))
+    }
+
+    struct Certificate {
+        venue: Venue,
+        owner: Rig,
+        evidence: SpotCutoverEvidence,
+    }
+
+    /// The evidence on a fresh owner with a published sample, its observer
+    /// on the configured key, against a venue serving a clean account.
+    async fn certificate() -> Certificate {
+        let venue = venue().await;
+        venue.wire().certificate = true;
+        let owner = rig(venue.url());
+        owner.publish(1);
+        let usdm = Some(observer(venue.url(), API_KEY));
+        let evidence =
+            SpotCutoverEvidence::new(owner.reads.clone(), &accounting(), &symbol(), usdm);
+        Certificate { venue, owner, evidence }
+    }
+
+    /// The checks the facts fail, on green database evidence.
+    fn failing(facts: &VenueFacts) -> BTreeSet<&'static str> {
+        let (db, _) = green();
+        let report = evaluate(&db, facts, CLEAN, &symbol(), Utc::now());
+        report.checks.iter().filter(|(_, v)| !v.pass).map(|(id, _)| *id).collect()
+    }
+
+    fn paths(venue: &Venue) -> Vec<String> {
+        venue.requests().into_iter().map(|seen| seen.path).collect()
+    }
+
+    fn account_with(edit: impl FnOnce(&mut serde_json::Value)) -> String {
+        let mut account: serde_json::Value = serde_json::from_str(CUTOVER_ACCOUNT).unwrap();
+        edit(&mut account);
+        account.to_string()
+    }
+
+    /// T1: one `venue()` reads each fact from its own receipt (C1-C6 green
+    /// on a clean account), on 72 of the Spot budget (32 + 20 + 20; C5 is
+    /// the published sample, no request) and C6's three signed `/fapi` reads
+    /// on the configured key. A second call reads everything again: a
+    /// changed venue is seen in every fact. Another key is refused by the
+    /// venue, and the closed Spot client as the observer sends nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_production_evidence_reads_each_check_fresh() {
+        let t = certificate().await;
+        let first = t.evidence.venue().await;
+        assert_eq!(t.owner.used(), (72, 5), "the Spot weight of one report read");
+        let account = first.account.as_ref().unwrap();
+        assert_eq!(account.uid, "354937868");
+        assert_eq!(account.holdings, vec![("USDT".to_string(), Holding {
+            free: dec!(1800),
+            locked: dec!(5.12),
+        })]);
+        assert!(account.open_orders.is_empty() && account.open_order_lists == 0);
+        assert!(account.can_trade && account.account_type == "SPOT");
+        let types = first.order_types.as_ref().unwrap();
+        assert!(types.iter().any(|t| t == "STOP_LOSS") && types.iter().any(|t| t == "MARKET"));
+        assert_eq!(first.rules, Ok(()));
+        let costs = first.costs.as_ref().unwrap();
+        assert_eq!(
+            (costs.maker_bps, costs.taker_bps, costs.gap_bps),
+            (dec!(10), dec!(10), dec!(0))
+        );
+        assert_eq!((costs.fee_asset_policy, costs.funding.is_none()), (FeeAssetPolicy::Base, true));
+        assert!(
+            first.clock.as_ref().is_ok_and(|u| *u <= Duration::from_secs(1)),
+            "{:?}",
+            first.clock
+        );
+        assert_eq!(first.usdm, Ok([0, 0, 0]));
+        assert!(failing(&first).is_empty(), "{:?}", failing(&first));
+        let requests = t.venue.requests();
+        let seen: Vec<_> = requests.iter().map(|r| (r.path.as_str(), r.signature)).collect();
+        let signed = Some(true);
+        assert_eq!(seen, [
+            ("/api/v3/account", signed),
+            ("/api/v3/openOrders", signed),
+            ("/api/v3/openOrderList", signed),
+            ("/api/v3/exchangeInfo", None),
+            ("/api/v3/account/commission", signed),
+            (FAPI[0], signed),
+            (FAPI[1], signed),
+            (FAPI[2], signed),
+        ]);
+        assert_eq!(t.venue.unserved_total(), 0);
+
+        // Fresh again: a changed account, commission, rules and USD-M book.
+        t.venue.wire().account = Some(account_with(|a| {
+            a["uid"] = serde_json::json!(777);
+            a["balances"][1]["free"] = serde_json::json!("900.00000000");
+        }));
+        let doubled = COMMISSION.replace(r#""maker":"0.001""#, r#""maker":"0.002""#);
+        t.venue.script_next("/api/v3/account/commission", 200, &doubled);
+        let without = EXCHANGE_INFO.replace(r#""STOP_LOSS","#, "");
+        t.venue.script_next("/api/v3/exchangeInfo", 200, &without);
+        t.venue.script_next(FAPI[2], 200, "[{}]");
+        let second = t.evidence.venue().await;
+        assert_eq!(t.owner.used(), (144, 10));
+        assert_eq!(second.account.as_ref().unwrap().uid, "777");
+        assert!(!second.order_types.as_ref().unwrap().iter().any(|t| t == "STOP_LOSS"));
+        let again = second.costs.as_ref().unwrap();
+        assert_eq!(again.maker_bps, dec!(20));
+        assert!(again.as_of > costs.as_of);
+        assert_eq!(second.usdm, Ok([0, 0, 1]));
+        assert_eq!(failing(&second), BTreeSet::from(["c1", "c6"]));
+
+        // The observer on another key: the venue refuses its signature.
+        let other = SpotCutoverEvidence::new(
+            t.owner.reads.clone(),
+            &accounting(),
+            &symbol(),
+            Some(observer(t.venue.url(), "another-key")),
+        );
+        let refused = other.venue().await.usdm;
+        assert!(
+            refused.as_ref().is_err_and(|e| e.starts_with("usdm_read_failed")),
+            "{refused:?}"
+        );
+        let fapi = t.venue.requests().into_iter().filter(|r| r.path.starts_with("/fapi/"));
+        assert_eq!(fapi.map(|r| r.signature).collect::<Vec<_>>()[6..], [Some(false)]);
+        // The closed Spot client as the observer: refused before any send.
+        let sent = t.venue.requests_total();
+        let closed: Arc<dyn UsdmReadObserver> = t.owner.reads.client.clone();
+        let spot =
+            SpotCutoverEvidence::new(t.owner.reads.clone(), &accounting(), &symbol(), Some(closed));
+        let refused = spot.venue().await.usdm;
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(t.venue.requests_total(), sent + 5, "only the Spot reads were sent");
+        // No observer at all fails C6 by name.
+        let none = SpotCutoverEvidence::new(t.owner.reads.clone(), &accounting(), &symbol(), None);
+        assert_eq!(none.venue().await.usdm, Err("usdm_observer_missing".into()));
+        t.venue.shutdown().await.unwrap();
+    }
+
+    /// T2a: successful reads whose values fail exactly their check.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_failing_value_fails_exactly_its_check() {
+        let order =
+            include_str!("../../../robson-connectors/src/binance/spot/testdata/open_orders.json")
+                .replace("LTCBTC", "BTCUSDT");
+        let list = include_str!(
+            "../../../robson-connectors/src/binance/spot/testdata/open_order_list.json"
+        );
+        let margin = account_with(|a| a["accountType"] = serde_json::json!("MARGIN"));
+        let locked = account_with(|a| a["balances"][0]["locked"] = serde_json::json!("0.10000000"));
+        let without = EXCHANGE_INFO.replace(r#""STOP_LOSS","#, "");
+        let cases: [(&str, &str, String, &str); 6] = [
+            ("wrong account type", "/api/v3/account", margin, "c1"),
+            ("STOP_LOSS unlisted", "/api/v3/exchangeInfo", without, "c1"),
+            ("a BTC lock", "/api/v3/account", locked, "c4"),
+            ("an open BTCUSDT order", "/api/v3/openOrders", order, "c4"),
+            ("an open order list", "/api/v3/openOrderList", list.to_owned(), "c4"),
+            ("an open USD-M algo order", FAPI[2], "[{}]".to_owned(), "c6"),
+        ];
+        for (case, path, body, check) in cases {
+            let t = certificate().await;
+            t.venue.script_next(path, 200, &body);
+            let facts = t.evidence.venue().await;
+            assert_eq!(failing(&facts), BTreeSet::from([check]), "{case}");
+            assert_eq!(t.owner.used(), (72, 5), "{case}");
+            t.venue.shutdown().await.unwrap();
+        }
+    }
+
+    /// T2b: each read failure is its field's `Err`, never a value, and the
+    /// other fields are still read: the commission refused; a commission
+    /// whose two discount flags are both set (refused by the candidate's
+    /// validation, so no envelope); C2 after a failed ACCOUNT (no second
+    /// ACCOUNT, no commission); the triple failing after its ACCOUNT; the
+    /// rules unparsable; the clock sample invalid; the USD-M permission
+    /// missing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_read_failure_is_its_fields_error() {
+        let flags =
+            include_str!("../../../robson-connectors/src/binance/spot/testdata/commission.json");
+        // The commission refused, and a commission whose flags conflict.
+        for (body, status, prefix) in [
+            (COMMISSION, 400, "commission_read: Venue"),
+            (flags, 200, "commission_refused"),
+        ] {
+            let t = certificate().await;
+            t.venue.script_next("/api/v3/account/commission", status, body);
+            let facts = t.evidence.venue().await;
+            err_is(&facts.costs, prefix);
+            assert!(facts.account.is_ok() && facts.rules.is_ok() && facts.clock.is_ok());
+            assert_eq!(facts.usdm, Ok([0, 0, 0]));
+            assert_eq!(failing(&facts), BTreeSet::from(["c2"]));
+            t.venue.shutdown().await.unwrap();
+        }
+        // ACCOUNT refused: C2 depends on it and sends nothing more for it.
+        let t = certificate().await;
+        t.venue.script_next("/api/v3/account", 400, "{}");
+        let facts = t.evidence.venue().await;
+        err_is(&facts.account, "inventory: Venue");
+        err_is(&facts.costs, "c2_needs_the_account");
+        assert!(facts.rules.is_ok() && facts.clock.is_ok() && facts.usdm.is_ok());
+        assert_eq!(paths(&t.venue)[..2], ["/api/v3/account", "/api/v3/exchangeInfo"]);
+        assert_eq!(paths(&t.venue).len(), 5, "one ACCOUNT, the rules and C6 only");
+        assert_eq!(t.owner.used(), (40, 2));
+        t.venue.shutdown().await.unwrap();
+        // The triple failing after its ACCOUNT: no partial inventory.
+        let t = certificate().await;
+        t.venue.script_next("/api/v3/openOrders", 400, "{}");
+        let facts = t.evidence.venue().await;
+        err_is(&facts.account, "inventory: Venue");
+        err_is(&facts.costs, "c2_needs_the_account");
+        assert!(facts.rules.is_ok() && facts.usdm.is_ok());
+        let sent = paths(&t.venue);
+        assert_eq!(sent[..3], [
+            "/api/v3/account",
+            "/api/v3/openOrders",
+            "/api/v3/exchangeInfo"
+        ]);
+        assert!(!sent
+            .iter()
+            .any(|p| p == "/api/v3/account/commission" || p == "/api/v3/openOrderList"));
+        t.venue.shutdown().await.unwrap();
+        // The rules unparsable: C1's types and C3 fail, nothing else.
+        let t = certificate().await;
+        t.venue.script_next("/api/v3/exchangeInfo", 200, "{}");
+        let facts = t.evidence.venue().await;
+        err_is(&facts.order_types, "rules: Payload");
+        err_is(&facts.rules, "rules: Payload");
+        assert!(facts.account.is_ok() && facts.costs.is_ok() && facts.usdm.is_ok());
+        assert_eq!(failing(&facts), BTreeSet::from(["c1", "c3"]));
+        t.venue.shutdown().await.unwrap();
+        // The clock sample no longer fits: C5 fails, and every signed read
+        // with it; the unsigned rules and C6 are still read.
+        let t = certificate().await;
+        t.owner.publish_skewed(2, 30_000);
+        let facts = t.evidence.venue().await;
+        err_is(&facts.clock, "clock_sample_invalid");
+        assert!(facts.account.is_err() && facts.costs.is_err());
+        assert!(facts.rules.is_ok() && facts.usdm.is_ok());
+        t.venue.shutdown().await.unwrap();
+        // The USD-M key without its read permission names it.
+        let t = certificate().await;
+        let denied = r#"{"code":-2015,"msg":"Invalid API-key, IP, or permissions for action."}"#;
+        t.venue.script_next(FAPI[0], 401, denied);
+        let facts = t.evidence.venue().await;
+        err_is(&facts.usdm, "usdm_permission_missing");
+        assert!(facts.account.is_ok() && facts.costs.is_ok() && facts.clock.is_ok());
+        assert_eq!(failing(&facts), BTreeSet::from(["c6"]));
+        t.venue.shutdown().await.unwrap();
+    }
+
+    /// T2b: one 20 s deadline for the whole call. The rules are held to
+    /// their own 10 s bound; the held commission then ends at the call's
+    /// deadline, never 10 s after its own start, and C6 sends nothing past
+    /// it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_deadline_bounds_the_whole_report_read() {
+        let t = certificate().await;
+        t.venue.hold_next("/api/v3/exchangeInfo");
+        t.venue.hold_next("/api/v3/account/commission");
+        let began = Instant::now();
+        let facts = t.evidence.venue().await;
+        let took = began.elapsed();
+        assert!(
+            (Duration::from_millis(19_900)..Duration::from_millis(20_400)).contains(&took),
+            "{took:?}"
+        );
+        assert!(facts.account.is_ok() && facts.clock.is_ok());
+        err_is(&facts.rules, "rules: Expired");
+        err_is(&facts.costs, "commission_read: Expired");
+        err_is(&facts.usdm, "usdm_read_expired");
+        assert!(!paths(&t.venue).iter().any(|p| p.starts_with("/fapi/")), "C6 sent past it");
+        assert_eq!(t.venue.held(), 2);
+        t.venue.shutdown().await.unwrap();
+    }
+
+    fn err_is<T: std::fmt::Debug>(field: &Result<T, String>, prefix: &str) {
+        assert!(field.as_ref().is_err_and(|e| e.starts_with(prefix)), "{prefix}: {field:?}");
+    }
+
+    /// T3: C2's evidence identity is the call's own: its UID the ACCOUNT
+    /// receipt's (not a configured one), its `as_of` the commission
+    /// receipt's own receive wall capture, and the envelope carries it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn certificate_costs_bind_the_calls_own_receipts() {
+        const CONFIGURED_UID: u64 = 4242;
+        let t = certificate().await;
+        let triple = t.owner.reads.inventory(soon(15_000)).await.unwrap();
+        let observed = super::super::inventory_observation(&triple).unwrap();
+        let uid: u64 = observed.uid.parse().unwrap();
+        assert_ne!(uid, CONFIGURED_UID);
+        let context = super::super::CostContext::of(&accounting(), &symbol());
+        let (envelope, evidence, receive) =
+            t.owner.reads.certified_costs(&context, uid, soon(10_000)).await.unwrap();
+        assert_eq!(evidence.account().uid(), uid);
+        assert_eq!(evidence.account().tenant(), Uuid::from_u128(4));
+        assert_eq!(evidence.account().symbol(), &symbol());
+        let wall = chrono::DateTime::from_timestamp(receive.wall_seconds, receive.wall_nanoseconds);
+        assert_eq!(Some(evidence.as_of()), wall);
+        assert_eq!(envelope.as_of, evidence.as_of());
+        assert_eq!(envelope.fee_asset_policy, FeeAssetPolicy::Base);
+        assert_eq!(t.owner.used(), (52, 4));
+        t.venue.shutdown().await.unwrap();
+    }
+
+    /// C5's u = ⌈u2 / 2⌉ is the detector's account bound, computed here.
+    #[test]
+    fn the_clock_bound_is_the_detectors_account_bound() {
+        let values = (0..=2_000_002_i128).step_by(997).chain([0, 1, 2, 3, 999_999_999, i128::MAX]);
+        for u2 in values {
+            assert_eq!(
+                super::super::half_up(u2),
+                crate::balance_reconciliation::account_u(u2),
+                "{u2}"
+            );
+        }
+    }
 }

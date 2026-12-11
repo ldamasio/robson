@@ -96,6 +96,7 @@ fn batch(
             admission: None,
             handed_off: false,
             commit_bound: Duration::from_millis(500),
+            expected_version: None,
         }),
     }
 }
@@ -141,6 +142,15 @@ fn one(scope: &Scope, client: &str) -> anyhow::Result<(JournalBatch, ClockedInpu
     let batch = batch(Uuid::now_v7(), client, vec![attempt], wall);
     let input = clocked(scope, &batch, raw, budget);
     Ok((batch, input))
+}
+
+async fn spot_version(pool: &PgPool, tenant: Uuid) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT version FROM accounting_state WHERE tenant_id=$1 AND venue_id='binance:spot'",
+    )
+    .bind(tenant)
+    .fetch_one(pool)
+    .await?)
 }
 
 async fn intents(pool: &PgPool, intent: Uuid) -> anyhow::Result<i64> {
@@ -221,6 +231,46 @@ async fn one_native_attempt_round_trips_and_replays_without_a_new_charge(
             .fetch_one(&pool)
             .await?;
     ensure!(charges == 1, "replay adds no charge");
+    Ok(())
+}
+
+/// 8l-7a: the clocked route bumps from the batch's expected version too. A
+/// moved version refuses `Known` before any row, clock or charge is written;
+/// at the current version it lands.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires DATABASE_URL"]
+async fn the_clocked_route_bumps_only_from_the_expected_version(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let scope = scope(&pool).await?;
+    let backend = PgJournalBackend::new(&pool, scope.tenant);
+    let v = spot_version(&pool, scope.tenant).await?;
+    let (mut stale, input) = one(&scope, "j2b-stale")?;
+    if let Some(balance) = stale.balance.as_mut() {
+        balance.expected_version = Some(v - 1);
+    }
+    let refused = backend.commit_clocked(&stale, &input).await;
+    ensure!(
+        matches!(&refused, Err(CommitFailure::Known(why)) if why.contains("moved since the budget decision")),
+        "a moved version refuses: {refused:?}"
+    );
+    ensure!(spot_version(&pool, scope.tenant).await? == v, "nothing bumped");
+    ensure!(intents(&pool, stale.intent.intent_id).await? == 0, "no intent row");
+    let clocks: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM spot_intent_clock WHERE intent_id=$1")
+            .bind(stale.intent.intent_id)
+            .fetch_one(&pool)
+            .await?;
+    ensure!(clocks == 0, "no clock row");
+
+    let (mut current, input) = one(&scope, "j2b-current")?;
+    if let Some(balance) = current.balance.as_mut() {
+        balance.expected_version = Some(v);
+    }
+    let landed = backend.commit_clocked(&current, &input).await;
+    ensure!(landed.is_ok(), "at the current version it lands: {landed:?}");
+    ensure!(spot_version(&pool, scope.tenant).await? == v + 1);
+    ensure!(intents(&pool, current.intent.intent_id).await? == 1);
     Ok(())
 }
 

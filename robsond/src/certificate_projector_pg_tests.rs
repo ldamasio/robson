@@ -2076,7 +2076,18 @@ impl Guard {
         };
         // Only evidence that runs: the function's body opens at its first `{`.
         let body = start + text[start..].find('{').unwrap_or(0);
-        MARKERS
+        // Both kinds of evidence are read, never short-circuited, so a keying
+        // function called before a marker (`boundary::begin` before the
+        // accounting step's proof) is recorded as used and keeps its own
+        // body's check (C-3).
+        let keyed = self.called(&self.keying, f, from, at, |_, w| {
+            reaches_at(w)
+                && awaited(text, w)
+                    .and_then(|end| established(text, end, None))
+                    .is_some_and(|end| end <= at)
+                && !conditional(text, w)
+        });
+        let marked = MARKERS
             .iter()
             .flat_map(|m| seq(text, m, from, at).into_iter().map(move |p| (m, p)))
             .any(|(m, p)| {
@@ -2090,14 +2101,8 @@ impl Guard {
                             }
                         })
                         .is_some_and(|end| end <= at)
-            })
-            || self.called(&self.keying, f, from, at, |_, w| {
-                reaches_at(w)
-                    && awaited(text, w)
-                        .and_then(|end| established(text, end, None))
-                        .is_some_and(|end| end <= at)
-                    && !conditional(text, w)
-            })
+            });
+        marked || keyed
     }
 
     /// Whether the wrapper call of `e` at `w` takes the statement at `at` (in
@@ -5204,8 +5209,10 @@ fn every_production_input_writer_participates() {
     // Both transactional append entry points delegate to the same body;
     // those two delegation sites retain the caller's participation proof.
     // 8p adds the keyed completion context's row lock and the
-    // guarded first reset's append and monthly-state projection.
-    assert_eq!(sites, 74, "the reviewed inventory of input write sites changed");
+    // guarded first reset's append and monthly-state projection. 8l-7b adds
+    // the entry authorization's row lock, after the key.
+    // C-3 adds the boundary recalibration's guarded append.
+    assert_eq!(sites, 76, "the reviewed inventory of input write sites changed");
     // Every SQL file in the four crates that writes an input is one of those
     // sites: reached from production by a literal include.
     let roots = [

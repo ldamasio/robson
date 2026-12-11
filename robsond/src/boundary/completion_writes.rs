@@ -141,6 +141,13 @@ pub(crate) struct RevisionEvidence {
 /// of the snapshot's legs. A proof branch's id is required by its branch and
 /// refused by any other; `exclusions` is a JSON array of at most 64 entries.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "never constructed before 8j's lookups and carried legs"
+    )
+)]
 pub(crate) struct LegEvidence {
     pub(crate) position_id: PositionId,
     pub(crate) vwap: Option<Decimal>,

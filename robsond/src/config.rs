@@ -251,6 +251,9 @@ pub enum VenueSelection {
     BinanceUsdm,
     /// `stub`: the in-memory venue and feed, for tests.
     Stub,
+    /// `binance_spot`: Binance Spot on a balance account, started only as a
+    /// non-trading daemon (ADR-0056 step 8m-6): every venue mutation refused.
+    BinanceSpot,
 }
 
 impl VenueSelection {
@@ -262,14 +265,10 @@ impl VenueSelection {
             None => Ok(Self::Unset),
             Some("binance_usdm") => Ok(Self::BinanceUsdm),
             Some("stub") => Ok(Self::Stub),
-            Some("binance_spot") => Err(DaemonError::Config(
-                "ROBSON_VENUE=binance_spot is not available: the Binance spot venue ships with \
-                 ADR-0056 step 8. Refusing to start on any other venue."
-                    .to_string(),
-            )),
+            Some("binance_spot") => Ok(Self::BinanceSpot),
             Some(other) => Err(DaemonError::Config(format!(
-                "Unknown ROBSON_VENUE value: \"{other}\". Expected: binance_usdm, stub, or unset. \
-                 Refusing to start on any other venue."
+                "Unknown ROBSON_VENUE value: \"{other}\". Expected: binance_usdm, binance_spot, stub, \
+                 or unset. Refusing to start on any other venue."
             ))),
         }
     }
@@ -1006,8 +1005,11 @@ mod tests {
         );
         assert_eq!(VenueSelection::parse(Some("stub")).unwrap(), VenueSelection::Stub);
 
-        let spot = VenueSelection::parse(Some("binance_spot")).unwrap_err().to_string();
-        assert!(spot.contains("ROBSON_VENUE=binance_spot") && spot.contains("step 8"), "{spot}");
+        // ADR-0056 step 8m-6: a non-trading balance daemon, nothing else.
+        assert_eq!(
+            VenueSelection::parse(Some("binance_spot")).unwrap(),
+            VenueSelection::BinanceSpot
+        );
 
         // Exact names only: a typo or an empty value selects nothing.
         for unknown in [
@@ -1017,6 +1019,10 @@ mod tests {
             "binance:usdm",
             "binance_usdm ",
             "b3",
+            "binance_usdn",
+            "BINANCE_SPOT",
+            "binance:spot",
+            "binance_spot ",
         ] {
             let error = VenueSelection::parse(Some(unknown)).unwrap_err().to_string();
             assert!(error.contains("Unknown ROBSON_VENUE"), "{unknown:?}: {error}");
@@ -1026,7 +1032,7 @@ mod tests {
     #[test]
     fn startup_fails_closed_on_an_unavailable_venue() {
         let _lock = env_lock().lock().unwrap();
-        for value in ["binance_spot", "binance_usdn"] {
+        for value in ["binance_usdn", "BINANCE_SPOT"] {
             let _env = EnvGuard::new(&[
                 ("ROBSON_VENUE", Some(value)),
                 ("ROBSON_MARKET_DATA_SYMBOLS", Some("BTCUSDT")),

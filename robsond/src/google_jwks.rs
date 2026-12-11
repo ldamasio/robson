@@ -41,6 +41,17 @@ pub const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// availability and outbound-dependency risk on the auth hot path.
 const MIN_ON_DEMAND_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
+/// The certs URL: Google's; in a `crash-points` build, the harness's loopback
+/// JWKS when one is armed (C-7 S1; `arm_from_env` accepts it only on
+/// 127.0.0.1). A production build has no such read.
+fn certs_url() -> &'static str {
+    #[cfg(feature = "crash-points")]
+    if let Some(url) = robson_exec::crash_points::jwks_url() {
+        return url;
+    }
+    GOOGLE_CERTS_URL
+}
+
 #[derive(Debug, Deserialize)]
 struct GoogleJwk {
     kid: String,
@@ -171,7 +182,7 @@ impl GoogleJwksCache {
 
     async fn refresh(&self) -> Result<(), JwksError> {
         let resp: GoogleJwksResponse =
-            self.http.get(GOOGLE_CERTS_URL).send().await?.error_for_status()?.json().await?;
+            self.http.get(certs_url()).send().await?.error_for_status()?.json().await?;
 
         if resp.keys.is_empty() {
             return Err(JwksError::Parse("Google JWKS response had no keys".into()));
@@ -218,6 +229,32 @@ mod tests {
             err.to_string().contains("refresh attempt was under"),
             "expected the rate-limit error, got: {err}"
         );
+    }
+
+    /// C-7: the loopback JWKS fixture is the test key pair's public half,
+    /// parsed and built as `refresh` builds Google's: its key verifies a token
+    /// signed with `test_rsa_key.pem`. Unarmed, the certs URL is Google's.
+    #[test]
+    fn the_jwk_fixture_verifies_the_test_key_s_tokens() {
+        use jsonwebtoken::{Algorithm, EncodingKey, Header, Validation};
+        let fixture: GoogleJwksResponse =
+            serde_json::from_str(include_str!("testdata/test_rsa_key_pub.jwk.json")).unwrap();
+        let [jwk] = fixture.keys.as_slice() else {
+            panic!("one key");
+        };
+        assert_eq!(jwk.kid, "test-key-1");
+        let key = DecodingKey::from_rsa_components(&jwk.n, &jwk.e).unwrap();
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(jwk.kid.clone());
+        let signing =
+            EncodingKey::from_rsa_pem(include_bytes!("testdata/test_rsa_key.pem")).unwrap();
+        let claims = serde_json::json!({ "sub": "s", "aud": "a", "exp": 4_000_000_000_u64 });
+        let token = jsonwebtoken::encode(&header, &claims, &signing).unwrap();
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_audience(&["a"]);
+        let decoded = jsonwebtoken::decode::<serde_json::Value>(&token, &key, &validation).unwrap();
+        assert_eq!(decoded.claims["sub"], "s");
+        assert_eq!(certs_url(), GOOGLE_CERTS_URL);
     }
 
     #[tokio::test]

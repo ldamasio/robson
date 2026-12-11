@@ -216,15 +216,14 @@ impl PgJournalBackend {
             return refuse("admission is not supported");
         }
         match intent.kind {
-            // A linked Entry outcome can change a CANCEL mask through
-            // J.not_sent: separate maintenance coverage, refused here.
+            // OS-E: an Entry's outcome reaches the projection only through
+            // J.not_sent, which masks the CANCEL group of the entry's own
+            // native order; the pre-read and journal_entry.sql refuse that
+            // contradiction, and every other outcome changes nothing projected.
             IntentKind::Entry => {
                 let Some(admission) = &balance.admission else {
                     return refuse("entry without an admission");
                 };
-                if batch.outcome.is_some() {
-                    return refuse("entry outcome is not supported");
-                }
                 if admission.position_id.is_nil()
                     || intent.position_id != Some(admission.position_id)
                     || admission.symbol.trim().is_empty()
@@ -287,7 +286,7 @@ impl PgJournalBackend {
                 maintain_cancel_outcome(tx, generation, version, &batch.intent, pending, conflict)
                     .await
             },
-            (IntentKind::Entry, JournalPrior::Entry { birth }) => {
+            (IntentKind::Entry, JournalPrior::Entry { birth, outcome }) => {
                 let Some(admission) = batch.balance.as_ref().and_then(|b| b.admission.as_ref())
                 else {
                     return Err(CommitFailure::Known(
@@ -301,6 +300,7 @@ impl PgJournalBackend {
                     &batch.intent,
                     &admission.symbol,
                     birth,
+                    outcome,
                 )
                 .await
             },
@@ -455,16 +455,24 @@ impl PgJournalBackend {
             let admitted: bool = written.try_get("prior_admitted").map_err(known)?;
             let native: bool = written.try_get("prior_native").map_err(known)?;
             // A fresh birth, or the same current admission replayed. Any
-            // supersession, foreign leg or native edge is held for repair.
+            // supersession or foreign leg is held for repair. Without an
+            // outcome a native edge is held too; with one (OS-E) only the
+            // admission's replay may carry it, and a native edge only when
+            // the outcome is not a not_sent (a proven no-send the venue holds
+            // an order for is a contradiction).
             let birth = !found && !leg && !admitted;
             let replay = found && admitted && admission == Some(intent.intent_id);
-            if native || !(birth || replay) {
+            let refused = match &batch.outcome {
+                None => native || !(birth || replay),
+                Some(outcome) => !replay || (native && outcome.not_sent),
+            };
+            if refused {
                 return Err(CommitFailure::Known(
                     "order-set journal refused: entry is neither a fresh birth nor its replay"
                         .to_owned(),
                 ));
             }
-            JournalPrior::Entry { birth }
+            JournalPrior::Entry { birth, outcome: batch.outcome.is_some() }
         } else if projected {
             JournalPrior::Sell {
                 potential: written.try_get("prior_potential").map_err(known)?,
@@ -875,6 +883,15 @@ impl JournalBackend for PgJournalBackend {
 
     async fn check_balance_schema(&self, venue: &str, one_attempt: bool) -> Result<(), String> {
         self.probe_balance_schema(venue, one_attempt).await
+    }
+
+    async fn authorize_entry(
+        &self,
+        venue_id: &str,
+        expected: i64,
+        decide: &mut (dyn FnMut() -> bool + Send),
+    ) -> Result<(), String> {
+        self.authorize_balance_entry(venue_id, expected, decide).await
     }
 
     async fn attempt_states(

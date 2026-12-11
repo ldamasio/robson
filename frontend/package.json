@@ -23,7 +23,7 @@
     "@sveltejs/kit": "3.1.1",
     "@sveltejs/vite-plugin-svelte": "7.0.0",
     "@types/node": "22.19.15",
-    "eslint": "10.14.0",
+    "eslint": "10.16.0",
     "jsdom": "29.1.1",
     "prettier": "3.9.10",
     "prettier-plugin-svelte": "4.1.1",

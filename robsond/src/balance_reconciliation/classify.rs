@@ -37,7 +37,8 @@ pub(crate) fn consequence(finding: &Finding) -> Consequence {
 }
 
 /// The interval `[Σ G + W_pool, Σ (Q − consumed) + W_pool]` plus open entry
-/// claims `[0, requested]`. W_pool is 0 because no leg may be closed.
+/// claims `[0, requested]` (v16 §3.10). W_pool, the pair's written-off pool,
+/// is physical base valued at zero: both ends start at it.
 #[derive(Default)]
 struct Bounds {
     lower: Decimal,
@@ -247,11 +248,24 @@ fn judge(
         return Err(IncompleteReason::MalformedAccount);
     }
     let holdings = add(balance.free, balance.locked)?;
-    if pre.closed_legs != 0 {
+    // A closed leg counts only through its dust row (8l-6c writes both in one
+    // statement): without one, or with a dust row on an open leg, the ledger
+    // is broken and nothing is concluded.
+    if pre.unpooled_closed != 0 {
         return Err(IncompleteReason::ClosedLegWithoutWriteOff);
     }
+    if pre.pooled_open != 0 {
+        return Err(IncompleteReason::Malformed);
+    }
+    if pre.w_pool_unfit {
+        return Err(IncompleteReason::Unrepresentable);
+    }
 
-    let mut bounds = Bounds::default();
+    let mut bounds = Bounds {
+        lower: pre.w_pool,
+        upper: pre.w_pool,
+        ..Bounds::default()
+    };
     for row in &pre.legs {
         let admission = pre.intents.iter().find(|i| i.admission_of == Some(row.position_id));
         leg(scope, row, admission, &mut bounds)?;

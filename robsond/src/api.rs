@@ -66,6 +66,10 @@ use crate::{
 };
 
 #[cfg(feature = "postgres")]
+mod balance_month;
+#[cfg(feature = "postgres")]
+mod balance_status;
+#[cfg(feature = "postgres")]
 mod cash_reanchor;
 #[cfg(feature = "postgres")]
 mod cutover;
@@ -256,6 +260,26 @@ pub struct StatusResponse {
     /// configured (the ledger requires postgres).
     #[serde(default)]
     pub unmatched_income_count: usize,
+    /// A balance account's own fields (ADR-0056 step 8l-8b2); absent on a
+    /// position account, whose response is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_account: Option<BalanceAccountStatus>,
+}
+
+/// `/status`'s additive fields on a balance account (DESIGN-r6 §4.2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BalanceAccountStatus {
+    pub account_kind: String,
+    /// Whether `wallet_balance` is the ledger's `E(now)` (else 0, unknown).
+    pub wallet_balance_available: bool,
+    /// No futures positions exist to sync on a balance account.
+    pub exchange_sync: String,
+    /// The gross realized loss is not a balance account's budget input.
+    pub realized_loss_source: String,
+    pub halt_basis: Option<Decimal>,
+    pub withdrawal_fence: bool,
+    pub budget_closed_by_correction: bool,
+    pub snapshot_invalid_reasons: Vec<String>,
 }
 
 /// Historical monthly positions response.
@@ -271,6 +295,11 @@ pub struct MonthlyPositionsResponse {
     /// stream is suspended (ADR-0056 step 7), whatever a release did.
     #[serde(default)]
     pub capacity_invalid: bool,
+    /// A balance account's month before its certified activation, or with
+    /// none (ADR-0056 step 8l-8c2): no capacity is metered there. Absent
+    /// when false, so a position account's response is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncertified: bool,
 }
 
 /// Durable audit events for one UTC calendar day, newest first.
@@ -2076,6 +2105,41 @@ where
     E: ExchangePort + 'static,
     S: Store + 'static,
 {
+    // ADR-0056 step 8l-8c1: a balance account's refresh is a fresh snapshot
+    // and its sync, never a futures balance read.
+    #[cfg(feature = "postgres")]
+    {
+        let manager = state.position_manager.read().await;
+        if let Some(observed) = manager.observe_balance_capital().await {
+            use crate::position_manager::capital_owner::CapitalSync;
+            return match observed {
+                Ok(CapitalSync::Applied | CapitalSync::Stale) => (
+                    StatusCode::OK,
+                    Json(CapitalRefreshResponse { capital: manager.engine_capital() }),
+                )
+                    .into_response(),
+                Ok(other) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ErrorResponse {
+                        error: format!(
+                            "balance snapshot gave no capital ({}): engine capital unchanged",
+                            other.label()
+                        ),
+                    }),
+                )
+                    .into_response(),
+                Err(failure) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ErrorResponse {
+                        error: format!(
+                            "balance snapshot unanswered ({failure}): engine capital unchanged"
+                        ),
+                    }),
+                )
+                    .into_response(),
+            };
+        }
+    }
     if let Some(response) = account_operation_refusal(state.exchange.as_ref(), "capital refresh") {
         return response;
     }
@@ -2407,6 +2471,12 @@ where
     S: Store + 'static,
 {
     let manager = state.position_manager.read().await;
+    // ADR-0056 step 8l-8b2: a balance account's status reads its balance
+    // snapshot only; no futures balance, futures positions or legacy budget.
+    #[cfg(feature = "postgres")]
+    if let Some(accounting) = manager.balance_accounting() {
+        return Ok(Json(balance_status::balance_status(&state, &manager, &accounting).await?));
+    }
     let positions = manager.get_open_positions().await.map_err(|e| to_error_response(e))?;
     let pending_approvals = manager.get_pending_approvals().await;
     let now = chrono::Utc::now();
@@ -2533,6 +2603,7 @@ where
             || budget_snapshot.latent_risk_invalid,
         wallet_balance,
         unmatched_income_count,
+        balance_account: None,
     }))
 }
 
@@ -2547,6 +2618,16 @@ where
 {
     let requested = parse_month_query(query.month.as_deref())?;
     let manager = state.position_manager.read().await;
+    // ADR-0056 step 8l-8c2: a balance account's month view; its capacity is
+    // its snapshot's (the current month only), its audits one batched read;
+    // no legacy loss or monthly row is read.
+    #[cfg(feature = "postgres")]
+    if let Some(accounting) = manager.balance_accounting() {
+        return balance_month::month_view(&state, &manager, &accounting, requested)
+            .await
+            .map(Json)
+            .map_err(to_error_response);
+    }
     let positions = load_positions_for_month(&manager, requested, &state)
         .await
         .map_err(|e| to_error_response(e))?;
@@ -2579,6 +2660,7 @@ where
         occupied_slots,
         slot_cells_total,
         capacity_invalid,
+        uncertified: false,
     }))
 }
 
@@ -2693,7 +2775,20 @@ where
     // from the operated wallet.
     let capital = {
         let manager = state.position_manager.read().await;
-        manager.admission_capital_base(chrono::Utc::now()).await
+        // ADR-0056 step 8l-8c1: on a balance account the snapshot's
+        // effective basis, for the response and the 503 when invalid; the
+        // arm itself keeps the engine's capital (the capital owner's).
+        #[cfg(feature = "postgres")]
+        let balance = match manager.balance_accounting() {
+            Some(accounting) => Some(manager.arm_balance_basis(&accounting).await),
+            None => None,
+        };
+        #[cfg(not(feature = "postgres"))]
+        let balance = None;
+        match balance {
+            Some(basis) => basis,
+            None => manager.admission_capital_base(chrono::Utc::now()).await,
+        }
     };
     let capital = capital.map_err(|e| match e {
         DaemonError::AdmissionsClosed { .. } => to_error_response(e),
@@ -3449,6 +3544,34 @@ where
     E: ExchangePort + 'static,
     S: Store + 'static,
 {
+    let mut summary = position_summary_without_audit(manager, position).await;
+    apply_tech_stop_audit(&mut summary, manager.tech_stop_audit_for_position(position.id).await);
+    summary
+}
+
+/// A position's summary with its technical-stop audit.
+fn apply_tech_stop_audit(
+    summary: &mut PositionSummary,
+    audit: Option<crate::position_manager::TechStopAuditSummary>,
+) {
+    if let Some(audit) = audit {
+        summary.tech_stop_method = Some(audit.method);
+        summary.tech_stop_level_n = audit.level_n;
+        summary.tech_stop_confidence = Some(audit.confidence);
+    }
+}
+
+/// A position's summary at its live price, without its technical-stop audit
+/// (whose source is the caller's: one lookup per position, or 8l-8b2's
+/// batched read).
+async fn position_summary_without_audit<E, S>(
+    manager: &PositionManager<E, S>,
+    position: &Position,
+) -> PositionSummary
+where
+    E: ExchangePort + 'static,
+    S: Store + 'static,
+{
     let live_price = match &position.state {
         PositionState::Active { .. } | PositionState::Exiting { .. } => {
             // The tick path already holds the last market price per symbol;
@@ -3502,11 +3625,6 @@ where
         &engine,
         trading_rules.as_ref(),
     );
-    if let Some(audit) = manager.tech_stop_audit_for_position(position.id).await {
-        summary.tech_stop_method = Some(audit.method);
-        summary.tech_stop_level_n = audit.level_n;
-        summary.tech_stop_confidence = Some(audit.confidence);
-    }
     if matches!(position.state, PositionState::Armed) {
         if let Some(rejection) = manager.entry_exhaustion(position.id).await {
             summary.entry_status = Some("needs_operator_rearm".to_string());

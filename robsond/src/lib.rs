@@ -90,12 +90,16 @@ mod stack_budget_tests;
 pub mod startup_recovery;
 pub mod stop;
 pub mod venue;
+mod wall;
 
 #[cfg(feature = "postgres")]
 mod balance_accounting;
 // ADR-0056 step 8p-2: a balance-account daemon's month boundaries.
 #[cfg(feature = "postgres")]
 mod boundary;
+// ADR-0056 step 8l-8a2: the balance-account budget snapshot.
+#[cfg(feature = "postgres")]
+mod balance_snapshot;
 // ADR-0056 step 8m-3: the cutover report, read only; 8m-4 and 8m-6 call it.
 #[cfg(feature = "postgres")]
 pub mod budget_basis_alarm;
@@ -126,6 +130,10 @@ mod cutover_mode;
 #[cfg(feature = "postgres")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod cutover_certificate;
+// ADR-0056 C-1b: the certificate's production venue evidence, which only the
+// sealed Spot selection's evidence builder constructs (cutover mode only).
+#[cfg(feature = "postgres")]
+mod cutover_evidence;
 #[cfg(feature = "postgres")]
 pub mod db_session;
 #[cfg(feature = "postgres")]

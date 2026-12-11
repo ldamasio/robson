@@ -39,6 +39,7 @@
 pub mod balance_costs;
 pub mod balance_liability;
 pub mod balance_sizing;
+pub mod balance_valuation;
 pub mod boundary_carry;
 pub mod cancel;
 pub mod clock_records;
@@ -58,6 +59,7 @@ pub mod ports;
 pub mod quantize;
 pub mod request_budget;
 pub mod stub;
+pub mod trade_accounting;
 pub mod venue;
 pub mod venue_clock;
 pub mod venue_ledger;

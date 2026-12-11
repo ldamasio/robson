@@ -6,7 +6,9 @@
 //! [`conformance`], the venue conformance suite's inventory, coverage,
 //! `check` and scenarios; [`fake_spot_venue`], Binance spot's REST API over
 //! a book, on loopback; and [`dependency_check`], which proves from
-//! `cargo metadata` that only dev-dependency edges reach this crate.
+//! `cargo metadata` that only dev-dependency edges reach this crate;
+//! [`spot_rehearsal_venue`], C-7's loopback venue of the rehearsal through the
+//! real `robsond` binary.
 
 pub mod balance_stub;
 #[cfg(test)]
@@ -36,6 +38,7 @@ mod spot_evidence;
 mod spot_evidence_tests;
 #[cfg(test)]
 mod spot_mirror_tests;
+pub mod spot_rehearsal_venue;
 
 use anyhow::Result;
 pub use helpers::{

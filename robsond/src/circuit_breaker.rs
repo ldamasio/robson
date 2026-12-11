@@ -36,7 +36,7 @@
 //!   conservatively via `POST /monthly-halt` if they judge conditions unsafe.
 //! - **Thread-safe.** Inner `RwLock` allows reads from `&self` contexts.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike as _, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
@@ -145,6 +145,10 @@ pub struct CircuitBreaker {
     state: RwLock<State>,
 }
 
+/// The breaker's write lock, held by a test (8l-8b1).
+#[cfg(test)]
+pub(crate) struct HeldForTest<'a>(#[allow(dead_code)] tokio::sync::RwLockWriteGuard<'a, State>);
+
 impl Default for CircuitBreaker {
     fn default() -> Self {
         Self { state: RwLock::new(State::active()) }
@@ -188,6 +192,39 @@ impl CircuitBreaker {
         Some(())
     }
 
+    /// Trigger MonthlyHalt for a decision about `month` (ADR-0056 step
+    /// 8l-8b1): the clock's UTC month is compared **after** the write lock is
+    /// held, immediately before the mutation, so a boundary passed while
+    /// waiting for the lock latches nothing. `Ok` as [`Self::trigger_halt`].
+    pub async fn trigger_halt_in_month(
+        &self,
+        reason: String,
+        month: chrono::NaiveDate,
+        clock: &(dyn Fn() -> DateTime<Utc> + Send + Sync),
+    ) -> Result<Option<()>, String> {
+        let mut state = self.state.write().await;
+        let now = clock();
+        let current = now.date_naive().with_day(1).expect("a month has a first day");
+        if current != month {
+            return Err(format!("decided for {month}, the clock is in {current}"));
+        }
+        if state.state == HaltState::MonthlyHalt {
+            return Ok(None);
+        }
+        state.state = HaltState::MonthlyHalt;
+        state.reason = Some(reason);
+        state.triggered_at = Some(now);
+        crate::metrics::MONTHLY_HALT_ACTIVE.set(1.0);
+        Ok(Some(()))
+    }
+
+    /// Test seam (8l-8b1): hold the breaker's write lock, so a trigger
+    /// waits for it.
+    #[cfg(test)]
+    pub(crate) async fn hold_for_test(&self) -> HeldForTest<'_> {
+        HeldForTest(self.state.write().await)
+    }
+
     /// Reset to Active (operator action).
     ///
     /// Returns `Some(())` if the transition happened (was MonthlyHalt),
@@ -201,6 +238,30 @@ impl CircuitBreaker {
         crate::metrics::MONTHLY_HALT_ACTIVE.set(0.0);
         Some(())
     }
+
+    /// ADR-0056 step 8p-6 (8p PLAN-r3 §6.6): reset only a MonthlyHalt
+    /// latched before boundary `b`, checked under the write lock. A halt
+    /// latched at or after `b` is the new month's and is kept; one with no
+    /// trigger time is kept too, since nothing proves it is the old month's.
+    /// `Some(())` when it reset one.
+    pub async fn reset_latched_before(&self, b: DateTime<Utc>) -> Option<()> {
+        let mut state = self.state.write().await;
+        if state.state != HaltState::MonthlyHalt || !state.triggered_at.is_some_and(|at| at < b) {
+            return None;
+        }
+        *state = State::active();
+        crate::metrics::MONTHLY_HALT_ACTIVE.set(0.0);
+        Some(())
+    }
+
+    /// Test seam (8p-6): a halt latched at `at`.
+    #[cfg(test)]
+    pub(crate) async fn latch_for_test(&self, at: Option<DateTime<Utc>>) {
+        let mut state = self.state.write().await;
+        state.state = HaltState::MonthlyHalt;
+        state.reason = Some("test".into());
+        state.triggered_at = at;
+    }
 }
 
 // =============================================================================
@@ -209,6 +270,44 @@ impl CircuitBreaker {
 
 #[cfg(test)]
 mod tests {
+
+    /// ADR-0056 step 8l-8b1 (r3 P1-1): the month is compared after the write
+    /// lock is held. A trigger waiting on the lock while the boundary passes
+    /// latches nothing; checking before the lock would latch K's exhaustion in
+    /// K + 1.
+    #[tokio::test]
+    async fn a_month_bound_halt_checks_the_clock_after_its_lock() {
+        use std::sync::{Arc, Mutex};
+
+        let december = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let in_december: DateTime<Utc> = "2026-12-31T23:59:59Z".parse().unwrap();
+        let in_january: DateTime<Utc> = "2027-01-01T00:00:01Z".parse().unwrap();
+        let clock = Arc::new(Mutex::new(in_december));
+
+        let breaker = Arc::new(CircuitBreaker::default());
+        let held = breaker.state.write().await;
+        let waiting = {
+            let (breaker, clock) = (Arc::clone(&breaker), Arc::clone(&clock));
+            tokio::spawn(async move {
+                let now = move || *clock.lock().unwrap();
+                breaker.trigger_halt_in_month("K exhausted".into(), december, &now).await
+            })
+        };
+        // Let it reach the lock and wait there (a single-threaded runtime
+        // runs it until that await).
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        *clock.lock().unwrap() = in_january;
+        drop(held);
+        assert!(waiting.await.unwrap().is_err(), "the boundary passed while it waited");
+        assert!(!breaker.blocks_new_entries().await);
+
+        *clock.lock().unwrap() = in_december;
+        let now = || *clock.lock().unwrap();
+        assert_eq!(breaker.trigger_halt_in_month("K".into(), december, &now).await, Ok(Some(())));
+        assert!(breaker.blocks_new_entries().await);
+        assert_eq!(breaker.trigger_halt_in_month("K".into(), december, &now).await, Ok(None));
+    }
     use super::*;
 
     #[tokio::test]

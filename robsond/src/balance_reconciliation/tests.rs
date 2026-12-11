@@ -65,13 +65,7 @@ struct Built {
 impl Built {
     fn new() -> Self {
         Self {
-            pre: PreSnapshot {
-                version: 7,
-                closed_legs: 0,
-                legs: Vec::new(),
-                orders: Vec::new(),
-                intents: Vec::new(),
-            },
+            pre: PreSnapshot { version: 7, ..PreSnapshot::default() },
             listing: Listing::default(),
         }
     }
@@ -287,7 +281,7 @@ fn the_btc_balance_must_be_listed_exactly_once() {
 #[test]
 fn a_closed_leg_without_a_write_off_record_is_incomplete() {
     let mut built = Built::new();
-    built.pre.closed_legs = 1;
+    built.pre.unpooled_closed = 1;
     assert_eq!(
         built.classify(&btc(Decimal::ZERO, Decimal::ZERO)),
         Classification::Incomplete(IncompleteReason::ClosedLegWithoutWriteOff)
@@ -1258,6 +1252,17 @@ fn a_receipt_of_another_epoch_never_qualifies() {
     assert_eq!(read(&reversed), Err(UnqualifiedReason::Clock));
 }
 
+/// The ACCOUNT-only classification of `pre` with `btc` BTC held free, for
+/// the PG proofs: they name no spot type of their own (the connectors'
+/// inertness fence admits this file's lines only).
+pub(super) fn classify_btc_held(
+    scope: &ScanScope<'_>,
+    pre: &PreSnapshot,
+    btc: Decimal,
+) -> Classification {
+    classify_account(scope, pre, &account(&[("BTC", btc, Decimal::ZERO)]))
+}
+
 fn account_only(built: &Built, balances: &[(&str, Decimal, Decimal)]) -> Classification {
     let venue = venue();
     classify_account(&scan_scope(&venue), &built.pre, &account(balances))
@@ -1286,7 +1291,7 @@ fn account_only_classification_judges_the_base() {
         account_only(&built, &[]),
         Classification::Incomplete(IncompleteReason::MalformedAccount)
     );
-    built.pre.closed_legs = 1;
+    built.pre.unpooled_closed = 1;
     assert_eq!(
         account_only(&built, &[("BTC", dec!(0.995), Decimal::ZERO)]),
         Classification::Incomplete(IncompleteReason::ClosedLegWithoutWriteOff)
@@ -1351,4 +1356,123 @@ fn account_only_clean_requires_no_claims() {
             upper: dec!(0.5)
         }])
     );
+}
+
+/// v16 §3.10 with closed legs: W_pool, the pair's written-off pool, starts
+/// both ends of the expected base, in the full and the ACCOUNT-only
+/// classification alike (8l-6d1).
+#[test]
+fn the_written_off_pool_widens_both_ends() {
+    let w = dec!(0.00007989);
+    let mut built = Built::new();
+    built.partitioned(dec!(1), dec!(0.001), dec!(0.99), Decimal::ZERO);
+    built.pre.w_pool = w;
+    for held in [dec!(0.99) + w, dec!(0.995) + w, dec!(1) + w] {
+        assert_eq!(built.classify(&btc(held, Decimal::ZERO)), Classification::Clean, "{held}");
+        assert_eq!(account_only(&built, &[("BTC", held, Decimal::ZERO)]), Classification::Clean);
+    }
+    let low = dec!(0.99) + w - dec!(0.00000001);
+    for judged in [
+        built.classify(&btc(low, Decimal::ZERO)),
+        account_only(&built, &[("BTC", low, Decimal::ZERO)]),
+    ] {
+        assert_eq!(
+            judged,
+            Classification::Discrepancy(vec![Finding::BaseDeficit {
+                holdings: low,
+                lower: dec!(0.99) + w,
+            }])
+        );
+    }
+    let high = dec!(1) + w + dec!(0.00000001);
+    for judged in [
+        built.classify(&btc(high, Decimal::ZERO)),
+        account_only(&built, &[("BTC", high, Decimal::ZERO)]),
+    ] {
+        assert_eq!(
+            judged,
+            Classification::Discrepancy(vec![Finding::BaseExcess {
+                holdings: high,
+                upper: dec!(1) + w,
+            }])
+        );
+    }
+    // Only closed legs: holdings equal to W_pool are Clean, anything else is
+    // a deficit or an excess.
+    let mut closed = Built::new();
+    closed.pre.w_pool = w;
+    assert_eq!(closed.classify(&btc(w, Decimal::ZERO)), Classification::Clean);
+    assert!(matches!(
+        closed.classify(&btc(Decimal::ZERO, Decimal::ZERO)),
+        Classification::Discrepancy(f) if matches!(f[..], [Finding::BaseDeficit { .. }])
+    ));
+    assert!(matches!(
+        closed.classify(&btc(w + dec!(0.00000001), Decimal::ZERO)),
+        Classification::Discrepancy(f) if matches!(f[..], [Finding::BaseExcess { .. }])
+    ));
+}
+
+/// A closed leg without its dust row, a dust row on an open leg, and a pool
+/// no `Decimal` holds each conclude nothing, whatever the holdings.
+#[test]
+fn a_broken_pool_concludes_nothing() {
+    type Break = fn(&mut PreSnapshot);
+    let w = dec!(0.00007989);
+    let cases: [(Break, IncompleteReason); 3] = [
+        (|pre| pre.unpooled_closed = 1, IncompleteReason::ClosedLegWithoutWriteOff),
+        (|pre| pre.pooled_open = 1, IncompleteReason::Malformed),
+        (|pre| pre.w_pool_unfit = true, IncompleteReason::Unrepresentable),
+    ];
+    for (breaks, reason) in cases {
+        let mut built = Built::new();
+        built.pre.w_pool = w;
+        breaks(&mut built.pre);
+        assert_eq!(built.classify(&btc(w, Decimal::ZERO)), Classification::Incomplete(reason));
+        assert_eq!(
+            account_only(&built, &[("BTC", w, Decimal::ZERO)]),
+            Classification::Incomplete(reason)
+        );
+    }
+}
+
+/// `PreSnapshot::default()` is the proven-empty pool the non-trading capture
+/// builds (capture.rs): Clean at zero holdings in both classifications.
+#[test]
+fn the_default_snapshot_is_an_empty_pool() {
+    let built = Built::new();
+    assert_eq!(built.pre, PreSnapshot { version: 7, ..PreSnapshot::default() });
+    assert_eq!(built.classify(&btc(Decimal::ZERO, Decimal::ZERO)), Classification::Clean);
+    assert_eq!(
+        account_only(&built, &[("BTC", Decimal::ZERO, Decimal::ZERO)]),
+        Classification::Clean
+    );
+}
+
+/// W_pool is added exactly: a pool no `Decimal` can extend by an open leg's
+/// bounds concludes nothing.
+#[test]
+fn a_pool_that_overflows_the_bounds_concludes_nothing() {
+    let mut built = Built::new();
+    built.partitioned(dec!(1), dec!(0.001), dec!(0.99), Decimal::ZERO);
+    built.pre.w_pool = Decimal::MAX;
+    assert_eq!(
+        built.classify(&btc(Decimal::MAX, Decimal::ZERO)),
+        Classification::Incomplete(IncompleteReason::Unrepresentable)
+    );
+}
+
+/// The pool's dust join on the leg's full key: a dust row's key is its leg's
+/// position, unique, so dropping any other key column is equivalent on valid
+/// rows; its presence is the guard (8l-6d1, as 8l-6b's
+/// `cohort_facts_keep_their_scope_predicates`).
+#[test]
+fn the_pool_joins_dust_on_the_leg_key() {
+    let sql = include_str!("btc_partition.sql");
+    for predicate in [
+        "ON (d.position_id,d.tenant_id,d.venue_id,d.account_scope,d.symbol)",
+        "= (l.position_id,l.tenant_id,l.venue_id,l.account_scope,l.symbol)",
+        "(l.tenant_id,l.venue_id,l.account_scope,l.symbol)=($1,$2,$3,$8)",
+    ] {
+        assert!(sql.contains(predicate), "{predicate}");
+    }
 }

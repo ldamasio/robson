@@ -9,6 +9,9 @@ use super::*;
 
 const SYMBOL: &str = "BTCUSDT";
 
+#[path = "order_journal_entry_outcome_pg_tests.rs"]
+mod outcome;
+
 async fn arm(pool: &PgPool, g: &JournalGeneration) -> Result<JournalBatch> {
     let id = Uuid::now_v7();
     let position = Uuid::now_v7();
@@ -313,10 +316,14 @@ async fn projected_entry_rejects_unsupported_payload_and_preserves_exact_current
     Arc::make_mut(invalid.balance.as_mut().unwrap().admission.as_mut().unwrap()).position_id =
         Uuid::now_v7();
     ensure!(matches!(wire.commit(&invalid).await, Err(CommitFailure::Known(_))));
+    ensure!(proxy.query_trace().is_empty());
+    // OS-E: an Entry outcome is supported under the projection, so a birth
+    // carrying one is refused by the pre-read (not before SQL), with nothing
+    // written.
     invalid = j.clone();
     invalid.outcome = Some(OutcomeRow { not_sent: true, ..OutcomeRow::default() });
     ensure!(matches!(wire.commit(&invalid).await, Err(CommitFailure::Known(_))));
-    ensure!(proxy.query_trace().is_empty());
+    ensure!(!j_present(&pool, j.intent.intent_id).await? && fields(&pool, &g).await? == initial);
 
     insist(writer.commit(&j).await)?;
     let mut changed = j.clone();
@@ -429,6 +436,7 @@ async fn projected_entry_reads_both_original_hints_by_exact_default_plans(
         .bind(pos)
         .bind(SYMBOL)
         .bind(true)
+        .bind(false)
         .fetch_one(&mut *tx)
         .await?;
     let next: i64 = sqlx::query_scalar(
@@ -493,5 +501,82 @@ async fn projected_entry_closes_legacy_generation_even_without_hint_rows(
     let before = fields(&pool, &g).await?;
     ensure!(matches!(writer.commit(&j).await, Err(CommitFailure::Known(_))));
     ensure!(!j_present(&pool, j.intent.intent_id).await? && fields(&pool, &g).await? == before);
+    Ok(())
+}
+
+/// 8l-7b with the order-set projection installed, after OS-E: a balance
+/// entry's strict commit lands and is maintained; its authorization refuses
+/// (no pending-evidence owner is bound) and the entry is proven unsent at
+/// once; its `not_sent` outcome now lands under the projection (no native
+/// order), the retry set empties and the proven-unsent set retires it; the
+/// intent is durably `not_sent`.
+#[sqlx::test(migrations = "../migrations")]
+#[ignore = "requires isolated PostgreSQL DATABASE_URL"]
+async fn projected_entry_refusal_retires_once_its_not_sent_lands(pool: PgPool) -> Result<()> {
+    use chrono::Datelike as _;
+    use robson_exec::order_journal::{
+        EntryDecision, IntentSpec, OrderJournal, SendRefusal, DEFAULT_ACCOUNT_SCOPE,
+    };
+
+    // The clock source binding and the daily budget every Spot attempt row
+    // needs, as the other projected Entry tests prepare them.
+    let _clock = native_clock(&pool).await?;
+    let g = seed_generation_for(&pool, DEFAULT_ACCOUNT_SCOPE).await?;
+    sqlx::query("UPDATE spot_order_set_generation SET position_hints_complete = true WHERE generation_id = $1")
+        .bind(g.generation_id)
+        .execute(&pool)
+        .await?;
+    let template = arm(&pool, &g).await?;
+    let mut admission = template.balance.unwrap().admission.unwrap().as_ref().clone();
+    admission.decided_month = Utc::now().date_naive().with_day(1).unwrap();
+    let position = admission.position_id;
+    let version: i64 = sqlx::query_scalar(
+        "SELECT version FROM accounting_state WHERE tenant_id = $1 AND venue_id = 'binance:spot'",
+    )
+    .bind(g.tenant_id)
+    .fetch_one(&pool)
+    .await?;
+    let backend = PgJournalBackend::new(&pool, g.tenant_id)
+        .with_balance_account(true)
+        .with_order_set_projection(g.clone());
+    let journal = Arc::new(
+        OrderJournal::new(Arc::new(backend), &VenueId::new(VenueId::BINANCE_SPOT))
+            .with_balance_account(true)
+            .with_one_attempt_per_client_id(true),
+    );
+    let op = journal.begin_operation();
+    let intent = op
+        .scope(async {
+            let intent = journal
+                .open_balance_entry(
+                    IntentSpec {
+                        position_id: Some(position),
+                        kind: IntentKind::Entry,
+                        client_order_id: format!("os-e-{}", Uuid::now_v7().simple()),
+                        cancels_order_id: None,
+                        params: serde_json::json!({ "symbol": SYMBOL }),
+                    },
+                    admission,
+                    EntryDecision { version, generation: 0 },
+                )
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let refused = journal.authorize_entry_send(&intent).await;
+            ensure!(
+                matches!(&refused, Err(SendRefusal::NotSent(why)) if why.contains("pending-evidence owner")),
+                "{refused:?}"
+            );
+            ensure!(journal.proven_unsent() == [intent.intent_id()], "proven unsent at once");
+            journal.finish_failed(&intent).await;
+            ensure!(journal.retry_set_depth() == 0, "the not_sent outcome landed");
+            ensure!(journal.proven_unsent().is_empty(), "retired once durable");
+            Ok::<_, anyhow::Error>(intent)
+        })
+        .await?;
+    let (not_sent, outcome): (bool, Option<String>) =
+        sqlx::query_as("SELECT not_sent, venue_outcome FROM order_intents WHERE intent_id = $1")
+            .bind(intent.intent_id())
+            .fetch_one(&pool)
+            .await?;
+    ensure!(not_sent && outcome.is_none(), "durably not_sent");
     Ok(())
 }

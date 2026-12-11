@@ -595,6 +595,15 @@ impl GateState {
         self.invalidity = self.invalidity.wrapping_add(1);
     }
 
+    /// The invalidity marks, read in the caller's critical section (8l-7b's
+    /// entry authorization checks them with its ticket).
+    pub(crate) fn marks(&self) -> InvalidityMarks {
+        InvalidityMarks {
+            generation: self.invalidity,
+            pending: self.pending_evidence(),
+        }
+    }
+
     /// Whether an entry may start its send now. Anything else may in every
     /// phase.
     pub(crate) fn entry_send_allowed(&self) -> bool {
@@ -753,6 +762,46 @@ impl fmt::Debug for OperationGate {
     }
 }
 
+thread_local! {
+    /// Leaf locks under the gate this thread holds (ADR-0056 step 8l-8a1):
+    /// the gate's mutex is never taken under one. Leaves are sync and never
+    /// held across an await, so a thread-local count is exact.
+    #[cfg(debug_assertions)]
+    static LEAF_HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn leaf_held() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        LEAF_HELD.with(|held| held.get() > 0)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+/// Held beside a leaf lock taken inside the gate's critical section (the
+/// daemon's stream-suspension table, 8l-8a1): in debug builds it counts
+/// itself so the gate asserts the order gate → leaf, never the reverse.
+#[must_use]
+pub struct GateLeaf(());
+
+impl GateLeaf {
+    pub fn hold() -> Self {
+        #[cfg(debug_assertions)]
+        LEAF_HELD.with(|held| held.set(held.get() + 1));
+        Self(())
+    }
+}
+
+impl Drop for GateLeaf {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        LEAF_HELD.with(|held| held.set(held.get() - 1));
+    }
+}
+
 impl OperationGate {
     pub(crate) fn new(latch: Arc<AtomicBool>) -> Self {
         Self {
@@ -764,7 +813,43 @@ impl OperationGate {
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, GateState> {
+        // Lock order (v16 §3.16): accounting row, gate, journal memory. A
+        // gate taken under journal memory could invert it (8l-7).
+        debug_assert!(
+            !crate::order_journal::journal_memory_held(),
+            "lock order: the gate's mutex taken while holding a journal's memory"
+        );
+        debug_assert!(
+            !leaf_held(),
+            "lock order: the gate's mutex taken while holding a leaf under it"
+        );
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Run `register` in the gate's critical section and, when it reports a
+    /// registration, move the invalidity generation in that same section
+    /// (ADR-0056 step 8l-8a1, v16 §3.7.3 memory-first invalidity): a stream
+    /// suspended in memory and its generation move are one event, so no
+    /// reader holding the mutex sees one without the other. `register` takes
+    /// only leaf locks ([`GateLeaf`]) and never awaits.
+    pub fn register_in(&self, register: impl FnOnce() -> bool) -> bool {
+        let mut state = self.lock();
+        let registered = register();
+        if registered {
+            state.invalidate();
+        }
+        registered
+    }
+
+    /// Run `read` in the gate's critical section with the invalidity marks
+    /// (8l-8a2's snapshot capture and re-check): what `read` observes under
+    /// leaf locks is ordered against every [`register_in`](Self::register_in).
+    pub fn with_marks<T>(&self, read: impl FnOnce(InvalidityMarks) -> T) -> T {
+        let state = self.lock();
+        read(InvalidityMarks {
+            generation: state.invalidity,
+            pending: state.pending_evidence(),
+        })
     }
 
     /// Export what the gate counts through `observer`; the first one stays.
@@ -959,6 +1044,13 @@ impl OperationGate {
     }
 
     /// Refuse the ordinary class from now on.
+    /// Test seam (8l-7b): move the invalidity generation alone, with no
+    /// fence, latch or pending evidence.
+    #[cfg(all(test, feature = "crash-points"))]
+    pub(crate) fn invalidate_for_test(&self) {
+        self.lock().invalidate();
+    }
+
     pub fn begin_draining(&self) {
         let mut state = self.lock();
         state.phase = state.phase.max(Phase::Draining);

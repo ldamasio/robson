@@ -4,8 +4,9 @@ use super::*;
 
 /// PS-2a's non-trading budget bootstrap (its connection owner is allowed
 /// above), the budget it builds, PS-3's TIME owner on it and PS-5b's reads
-/// are composed only by the daemon's non-trading start (PS-6), which `main`
-/// does not build.
+/// are composed only by the daemon's non-trading start (PS-6). Since 8m-6
+/// `main` builds that daemon only through the factory's sealed
+/// `VenueFactory::spot_selection`, the one caller of its constructor.
 #[test]
 fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
     let sources = production_sources();
@@ -21,7 +22,7 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
         (".time_owner()", &[clock]),
         ("ClockOwner::non_trading(", &[daemon]),
         ("SpotReads::new(", &[daemon]),
-        ("non_trading_spot(", &[daemon]),
+        ("non_trading_spot(", &[daemon, "venue.rs"]),
     ] {
         let outside: BTreeSet<&str> = sources
             .iter()
@@ -31,6 +32,24 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
             .collect();
         assert!(outside.is_empty(), "{needle} reached from {outside:?}");
     }
+    // 8m-6, exact tokens checked apart: the constructor is defined only in
+    // the daemon and called once, by the sealed factory in `venue.rs`; the
+    // factory is called once, by `main`. No other file calls either.
+    let count = |needle: &str| -> Vec<(String, usize)> {
+        sources
+            .iter()
+            .map(|s| (s.file.clone(), s.text.matches(needle).count()))
+            .filter(|(_, n)| *n > 0)
+            .collect()
+    };
+    let once = |file: &str| vec![(file.to_string(), 1)];
+    assert_eq!(count("pub fn non_trading_spot("), once(daemon));
+    assert_eq!(count("Daemon::non_trading_spot("), once("venue.rs"));
+    assert_eq!(count("VenueFactory::spot_selection("), once("main.rs"));
+    assert_eq!(count("pub fn spot_selection("), once("venue.rs"));
+    let sealed = squeeze(&function(&source("venue.rs"), "pub fn spot_selection("));
+    assert!(sealed.contains("crate::Daemon::non_trading_spot("), "{sealed}");
+    assert_eq!(unclosed_spot_clients(&sealed), Vec::<String>::new(), "{sealed}");
     let owner = source("venue_clock_owner.rs");
     assert_eq!(owner.matches(".time_owner()").count(), 1, "{owner}");
     // PS-6's order, once each, in one function: the budget, the owner on it,
@@ -82,19 +101,23 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
     let service = at(&start, "CutoverCertificate::new(");
     assert!(labelled < evidence && evidence < mode && mode < context);
     assert!(context < composed && composed < service);
+    // C-3a §1.1: the pending rows, then the durable suspensions, after the
+    // label and before the certificate and the owner.
+    c3a_start_order(&start).unwrap();
 
-    // Non-trading starts publish their reads until the stop. The optional
-    // local certificate is the only reason for that branch to mount an API.
+    // Non-trading starts publish their reads until the stop and serve the
+    // API in every mode (8m-6); a certificate service, when built, is only an
+    // extension of that router.
     let run = squeeze(&function(&text, "pub async fn run_until("));
     let start = at(&run, "ifletSome(reads)=prepared_start.reads{");
     let trading = at(&run, "journal.acquire(OperationKind::Startup)");
     let non_trading = &run[start..trading];
     let sequence = [
         "self.spot_reads.send_replace(Some(reads));",
-        "ifletSome(certificate)=prepared_start.certificate{",
+        "letcertificate=prepared_start.certificate;",
         "self.start_api_server_until(shutdown.clone(),",
-        "router.layer(axum::Extension(certificate))",
-        "letstopped=stopping.await;self.spot_reads.send_replace(None);",
+        "Some(certificate)=>router.layer(axum::Extension(certificate)),None=>router,",
+        "asked.ask_by(tokio::time::Instant::now(),\"api_unavailable\");",
     ];
     assert!(
         sequence
@@ -107,11 +130,13 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
         "{non_trading}"
     );
     assert!(!non_trading.contains("self.serve("), "{non_trading}");
-    assert_eq!(text.matches("with_cutover_evidence(").count(), 1, "{text}");
+    // C-3a §1.2: then the boundary poll, inline, and only then the stop.
+    c3a_run_until_poll(non_trading).unwrap();
+    c3a_poll_loop(&squeeze(&function(&text, "async fn non_trading_poll("))).unwrap();
     assert_eq!(text.matches("CutoverCertificate::new(").count(), 1, "{text}");
-    assert!(sources
-        .iter()
-        .all(|site| { site.file == "daemon.rs" || !site.text.contains("with_cutover_evidence(") }));
+    let raw = fs::read_to_string(src().join(daemon)).unwrap();
+    evidence_fixture_is_test_only(&sources, &raw).unwrap();
+    usdm_observer_only_in_the_builder(&sources).unwrap();
     assert_eq!(text.matches(".send_replace(Some(").count(), 1, "{text}");
     // Its one connection inherits the pool's bounds and tightens them at
     // startup, before its first statement.
@@ -126,6 +151,237 @@ fn ps6_only_the_non_trading_start_composes_the_budget_owner_and_reads() {
         "{observe}"
     );
     assert!(observe.contains("letmutconnection=options.connect().await"), "{observe}");
+}
+
+/// C-3a §1.1, §3.1: in `start_epoch` (squeezed), the label, the pending rows,
+/// the durable suspensions, then the certificate's evidence and the owner.
+fn c3a_start_order(start: &str) -> Result<(), String> {
+    let at = |needle: &str| start.find(needle).ok_or(format!("`{needle}` not in {start}"));
+    let order = [
+        at("letmode=select_mode(self.order_journal.gate(),pool,")?,
+        at("crate::boundary::write_pending(&pool,&accounting,crate::wall::now())")?,
+        at(".load_stream_suspensions().await?")?,
+        at("match&self.cutover_evidence{")?,
+        at("non_trading_owner(pool,tenant_id,&start,client,clock)")?,
+    ];
+    if order.windows(2).all(|w| w[0] < w[1]) {
+        Ok(())
+    } else {
+        Err(format!("{order:?}: {start}"))
+    }
+}
+
+/// C-3a §1.2, §3.1: in `run_until`'s non-trading slice (squeezed), after the
+/// API: the poll's registration, the poll inline under `unless_stopped`, the
+/// stop's result, then the reads withdrawn; nothing spawned, served or
+/// started up there.
+fn c3a_run_until_poll(non_trading: &str) -> Result<(), String> {
+    let mut from = non_trading
+        .find("asked.ask_by(tokio::time::Instant::now(),\"api_unavailable\");")
+        .ok_or("no API branch")?;
+    for needle in [
+        ".register()",
+        "unless_stopped(self.non_trading_poll(",
+        "Ok(())=>stopping.await,",
+        "self.spot_reads.send_replace(None);",
+    ] {
+        from += non_trading[from..].find(needle).ok_or(format!("`{needle}` out of order"))?;
+    }
+    for refused in ["tokio::spawn(", "self.serve(", "self.start_up("] {
+        if non_trading.contains(refused) {
+            return Err(format!("{refused} in the non-trading slice: {non_trading}"));
+        }
+    }
+    Ok(())
+}
+
+/// C-3a §1.2, §3.1: the poll's loop selects the stop's cancellation first,
+/// before either tick, and its guard is dropped once, as its last statement,
+/// after the loop. C-7 S2c: its `now` is the daemon's wall, never
+/// `Utc::now()`. `poll` is the squeezed `non_trading_poll`.
+fn c3a_poll_loop(poll: &str) -> Result<(), String> {
+    let at = |needle: &str| poll.find(needle).ok_or(format!("`{needle}` not in {poll}"));
+    if !poll.contains("letnow=crate::wall::now();") || poll.contains("Utc::now()") {
+        return Err(format!("the poll's now is not the daemon's wall: {poll}"));
+    }
+    let (biased, cancelled) = (at("biased;")?, at("shutdown.cancelled()=>break")?);
+    let (cutover, ordinary) = (at("boundary_tick(")?, at("ordinary_tick(")?);
+    let looped = at("loop{")?;
+    if !(looped < biased && biased < cancelled && cancelled < cutover && cancelled < ordinary) {
+        return Err(format!("the cancellation arm does not come first: {poll}"));
+    }
+    if poll.matches("drop(retiring)").count() != 1 || !poll.ends_with("drop(retiring);}") {
+        return Err(format!("the guard is not dropped once, last: {poll}"));
+    }
+    Ok(())
+}
+
+/// The C-3a amendments keep their negative mutants: the pending rows after
+/// the owner; the poll after the stop's result, or spawned; the
+/// cancellation arm removed; the guard dropped before the loop.
+#[test]
+fn ps6_c3a_amendments_refuse_their_mutants() {
+    let text = source("daemon.rs");
+    let start = squeeze(&function(&text, "async fn start_epoch(&self,"));
+    c3a_start_order(&start).unwrap();
+    let pending = "crate::boundary::write_pending(&pool,&accounting,crate::wall::now())";
+    let owner = "non_trading_owner(pool,tenant_id,&start,client,clock)";
+    let late =
+        start
+            .replacen(pending, "pending()", 1)
+            .replacen(owner, &format!("{owner};{pending}"), 1);
+    assert!(c3a_start_order(&late).is_err(), "pending rows after the owner survived");
+
+    let run = squeeze(&function(&text, "pub async fn run_until("));
+    let begin = run.find("ifletSome(reads)=prepared_start.reads{").unwrap();
+    let end = run.find("journal.acquire(OperationKind::Startup)").unwrap();
+    let non_trading = &run[begin..end];
+    c3a_run_until_poll(non_trading).unwrap();
+    let poll = "unless_stopped(self.non_trading_poll(";
+    let after = non_trading.replacen(poll, "unless_stopped(self.other(", 1).replacen(
+        "Ok(())=>stopping.await,",
+        &format!("Ok(())=>stopping.await,{poll}"),
+        1,
+    );
+    assert!(c3a_run_until_poll(&after).is_err(), "the poll after the stop's result survived");
+    let spawned = non_trading.replacen(poll, "tokio::spawn(self.non_trading_poll(", 1);
+    assert!(c3a_run_until_poll(&spawned).is_err(), "a spawned poll survived");
+
+    let raw = squeeze(&function(&text, "async fn non_trading_poll("));
+    c3a_poll_loop(&raw).unwrap();
+    let unarmed = raw.replacen("_=shutdown.cancelled()=>break,ticked=", "ticked=", 1);
+    assert_ne!(unarmed, raw);
+    assert!(c3a_poll_loop(&unarmed).is_err(), "a loop without its cancellation arm survived");
+    let early = raw.replacen("drop(retiring);}", "}", 1).replacen(
+        "interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);loop{",
+        "interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);drop(retiring);loop{",
+        1,
+    );
+    assert_ne!(early, raw);
+    assert!(c3a_poll_loop(&early).is_err(), "the guard dropped before the loop survived");
+    // C-7 S2c: the poll's `now` back on the system clock.
+    let system = raw.replacen("letnow=crate::wall::now();", "letnow=Utc::now();", 1);
+    assert_ne!(system, raw);
+    assert!(c3a_poll_loop(&system).is_err(), "the poll off the wall survived");
+    let started =
+        start.replacen(pending, "crate::boundary::write_pending(&pool,&accounting,Utc::now())", 1);
+    assert_ne!(started, start);
+    assert!(c3a_start_order(&started).is_err(), "the start off the wall survived");
+}
+
+/// C-1b §4.1: the fixture evidence setter is a test-only definition in the
+/// daemon, once, and no production code calls it (`sources` are production
+/// code, `raw` the daemon's whole file).
+fn evidence_fixture_is_test_only(sources: &[Source], raw: &str) -> Result<(), String> {
+    let gated =
+        "#[cfg(all(test, feature = \"postgres\"))]\n    pub(crate) fn with_cutover_evidence(";
+    if raw.matches("fn with_cutover_evidence(").count() != 1 || !raw.contains(gated) {
+        return Err("with_cutover_evidence( is not one test-only definition".into());
+    }
+    let called: Vec<&str> = sources
+        .iter()
+        .filter(|s| s.text.contains("with_cutover_evidence("))
+        .map(|s| s.file.as_str())
+        .collect();
+    if !called.is_empty() {
+        return Err(format!("with_cutover_evidence( in production: {called:?}"));
+    }
+    Ok(())
+}
+
+/// C-1b §1.2, §4.1: C6's USD-M client (the recipe's `observer()`) is built
+/// only inside the sealed selection's evidence builder closure, which a start
+/// calls only in cutover mode; `UsdmReadObserver` is named only by the
+/// report, the evidence and that closure. The existing USD-M and Spot client
+/// sites are unchanged.
+fn usdm_observer_only_in_the_builder(sources: &[Source]) -> Result<(), String> {
+    let venue = sources.iter().find(|s| s.file == "venue.rs").ok_or("no venue.rs")?;
+    let sealed = squeeze(&function(&venue.text, "pub fn spot_selection("));
+    let opening = "letevidence:crate::daemon::CutoverEvidenceBuilder=Arc::new(move|reads,_epoch,\
+                   accounting,symbol|{";
+    let start = sealed.find(opening).ok_or_else(|| format!("no evidence builder: {sealed}"))?;
+    let end = start
+        + sealed[start..]
+            .find("});crate::Daemon::non_trading_spot(")
+            .ok_or_else(|| format!("the builder is not handed to the daemon: {sealed}"))?;
+    let closure = &sealed[start..end];
+    let built: Vec<(String, usize)> = sources
+        .iter()
+        .map(|s| (s.file.clone(), squeeze(&s.text).matches(".observer()").count()))
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    if built != [("venue.rs".to_string(), 1)] || closure.matches(".observer()").count() != 1 {
+        return Err(format!("the USD-M observer is built outside the builder: {built:?}"));
+    }
+    if !closure.contains(
+        "letobserver:Arc<dyncrate::cutover_evidence::UsdmReadObserver>=recipe.observer();",
+    ) || !sealed.ends_with(
+        "crate::Daemon::non_trading_spot(config,venue,feed,ohlcv,None,pool,client,Some(evidence),)}",
+    ) {
+        return Err(format!("not the builder's observer: {sealed}"));
+    }
+    let named: BTreeSet<&str> = sources
+        .iter()
+        .filter(|s| s.text.contains("UsdmReadObserver"))
+        .map(|s| s.file.as_str())
+        .collect();
+    let allowed = BTreeSet::from(["cutover_report.rs", "cutover_evidence.rs", "venue.rs"]);
+    if named != allowed || squeeze(&venue.text).matches("UsdmReadObserver").count() != 1 {
+        return Err(format!("UsdmReadObserver named by {named:?}"));
+    }
+    Ok(())
+}
+
+/// The C-1b amendments keep their negative mutants: a production call of
+/// the fixture setter, or the observer built eagerly in the factory body
+/// (or a second time), is found.
+#[test]
+fn ps6_c1b_amendments_refuse_their_mutants() {
+    let sources = production_sources();
+    let raw = fs::read_to_string(src().join("daemon.rs")).unwrap();
+    evidence_fixture_is_test_only(&sources, &raw).unwrap();
+    usdm_observer_only_in_the_builder(&sources).unwrap();
+    let with = |file: &str, edit: &dyn Fn(&str) -> String| -> Vec<Source> {
+        let mut mutated = sources.clone();
+        let site = mutated.iter_mut().find(|s| s.file == file).expect(file);
+        site.text = edit(&site.text);
+        mutated
+    };
+    let called = with("daemon.rs", &|text| {
+        format!("{text}\nfn f(d: D) {{ d.with_cutover_evidence(b); }}\n")
+    });
+    assert!(
+        evidence_fixture_is_test_only(&called, &raw).is_err(),
+        "a production call survived"
+    );
+    let ungated = raw.replace(
+        "#[cfg(all(test, feature = \"postgres\"))]\n    pub(crate) fn with_cutover_evidence(",
+        "#[cfg(feature = \"postgres\")]\n    pub(crate) fn with_cutover_evidence(",
+    );
+    assert!(
+        evidence_fixture_is_test_only(&sources, &ungated).is_err(),
+        "an ungated definition"
+    );
+    let eager = with("venue.rs", &|text| {
+        text.replacen(
+            "let recipe = UsdmRecipe::of(&config)?;",
+            "let recipe = UsdmRecipe::of(&config)?; let eager = recipe.observer();",
+            1,
+        )
+    });
+    assert!(usdm_observer_only_in_the_builder(&eager).is_err(), "an eager observer survived");
+    let elsewhere = with("daemon.rs", &|text| format!("{text}\nfn f(r: R) {{ r.observer(); }}\n"));
+    assert!(
+        usdm_observer_only_in_the_builder(&elsewhere).is_err(),
+        "a second observer survived"
+    );
+    let named = with("daemon.rs", &|text| {
+        format!("{text}\nuse crate::cutover_evidence::UsdmReadObserver;\n")
+    });
+    assert!(
+        usdm_observer_only_in_the_builder(&named).is_err(),
+        "another observer user survived"
+    );
 }
 
 /// Every squeezed call `needle…)` in `code`: its arguments, split at their
@@ -213,6 +469,11 @@ fn ps6_a_non_trading_daemon_is_closed_owned_and_never_trading() {
          let ohlcv = BinanceSpotOhlcv::new(client.clone())?;\n\
          Daemon::non_trading_spot(config, venue, feed, ohlcv, None, pool, client,)";
     assert_eq!(unclosed_spot_clients(accepted), Vec::<String>::new());
+    // 8m-6's real shape, in the factory's sealed constructor.
+    let built = "let venue = Arc::new(BinanceSpotAdapter::non_trading(Arc::clone(&client))?);\n\
+         let ohlcv = Arc::new(BinanceSpotOhlcv::new(Arc::clone(&client))?);\n\
+         crate::Daemon::non_trading_spot(config, venue, feed, ohlcv, None, pool, client)";
+    assert_eq!(unclosed_spot_clients(built), Vec::<String>::new());
     for refused in [
         "BinanceSpotAdapter::new(client)",
         "SpotRestReader::new(Arc::clone(&client))",
@@ -220,6 +481,11 @@ fn ps6_a_non_trading_daemon_is_closed_owned_and_never_trading() {
          Daemon::non_trading_spot(c, v, f, o, None, p, other)",
         "BinanceSpotAdapter::non_trading(closed); BinanceSpotOhlcv::new(Arc::new(open))",
         "BinanceSpotAdapter::non_trading(closed); Daemon::non_trading_spot(c, v, f, o, None, p)",
+        // The different-client mutants of the factory's shape.
+        "BinanceSpotAdapter::non_trading(Arc::clone(&client));\n\
+         crate::Daemon::non_trading_spot(config, venue, feed, ohlcv, None, pool, other)",
+        "BinanceSpotAdapter::non_trading(Arc::clone(&client));\n\
+         BinanceSpotOhlcv::new(Arc::clone(&other))",
     ] {
         assert!(!unclosed_spot_clients(refused).is_empty(), "{refused}");
     }

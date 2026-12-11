@@ -29,6 +29,10 @@ reason = "block-buffer 0.10.4 (caught panic inside a digest compress callback le
 id = "RUSTSEC-2026-0459"
 reason = "libsqlite3-sys 0.30.1 (bundled SQLite < 3.54.0 can return uninitialized page-cache memory when opening a crafted database with a sibling -wal file of a different page size): fix is 0.39.0, and no sqlx release accepts it — sqlx-sqlite 0.8.0 requires ^0.28.0, 0.8.1–0.8.6 require ^0.30.1 and 0.9.0 requires >=0.30.1, <0.38.0. Inclusion path: sqlx's optional sqlx-sqlite (listed by sqlx and sqlx-macros-core), which robson never enables — every crate uses sqlx with postgres only, so cargo tree -i libsqlite3-sys and -i sqlx-sqlite are empty on every target with --all-features, and no robson code opens a SQLite file. Re-evaluate when an sqlx release accepts libsqlite3-sys >= 0.39 or when any path compiles SQLite (sqlx's sqlite, sqlite-unbundled or all-databases features, or a new dependency or tool); remove this entry if sqlx drops the lockfile edge. (2026-11-09)"
 
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0620"
+reason = "curve25519-dalek 4.1.3 (scalar multiplication bug in the AVX-512 backend): fix is 5.1.0, a semver-major reachable only through ed25519-dalek 3 and jsonwebtoken 12, a separate upgrade of the operator login path. Precondition absent: in 4.0.0 to 4.1.3 that backend exists only in nightly builds (see the advisory), and robson builds on the pinned stable toolchain (rust-toolchain.toml and the Dockerfile builder); the serial, fiat and AVX2 backends are not affected. Inclusion path: jsonwebtoken rust_crypto -> ed25519-dalek, i.e. EdDSA support that robsond never exercises: the verifier is pinned to Algorithm::RS256 (robsond/src/auth.rs). Remove when jsonwebtoken moves to 12 or later; re-evaluate on any nightly build. (2026-12-11)"
+
 # --- frontend/pnpm-lock.yaml (scanned since 2026-11-03) ---
 
 [[IgnoredVulns]]
@@ -42,10 +46,6 @@ reason = "@sveltejs/kit < 3.0.0 (open redirect through enhanced form actions on 
 [[IgnoredVulns]]
 id = "GHSA-gcqx-w48m-w2h4"
 reason = "deepmerge 4.3.1 (prototype pollution via attacker-supplied source objects in mergeObject): no fixed release exists. Two inclusion paths: (1) svelte-i18n 4.0.1 at runtime, which merges only the locale dictionaries the app itself ships (src/lib/i18n/pt-BR.json and en.json, registered in src/lib/i18n/index.ts) — no user- or network-supplied object ever reaches it; (2) @sveltejs/vite-plugin-svelte 6.x at build time, merging the project's own Vite/Svelte config. Re-evaluate when deepmerge publishes a fix or svelte-i18n changes its merge dependency. (2026-11-03)"
-
-[[IgnoredVulns]]
-id = "GHSA-g3hv-75wg-m249"
-reason = "minimatch 3.1.5 (globparts amplification DoS with attacker-supplied patterns at optimizationLevel >= 2): the only fixed release is 11.0.1, a semver-major reachable only when eslint and @eslint/config-array/@eslint/eslintrc move off their ^3 edges (eslint 10 still pins ^10.2.6, also unfixed). Precondition absent: minimatch is pulled solely by eslint, a dev-only tool that is not part of the CI gates or the production image, and the only patterns it sees are the repository's own eslint config globs. Re-evaluate on eslint releases that bump minimatch to >= 11.0.1. (2026-11-03)"
 
 [[IgnoredVulns]]
 id = "GHSA-fc5q-39xc-vjpf"

@@ -60,14 +60,45 @@ pub enum Job {
     /// without a generation; a refusal rolls back after 7 (the guard's) or 8
     /// (`E(B)`'s), one fewer each without a generation.
     BoundaryFirstReset,
+    /// A balance account's capital observation (ADR-0056 step 8l-8c1): one
+    /// balance snapshot, 10 statements (the ledger's leg symbols, then the
+    /// snapshot's nine), whatever the legs.
+    CapitalObservation,
+    /// 8p-6's boundary recalibration append over a complete revision past
+    /// the month's publication (8p PLAN-r3 §6.6).
+    BoundaryRecal,
+    /// 8p-6's guarded recalibration apply with its receipt.
+    BoundaryRecalApply,
+    /// C-3a §1.5: the boundary mark's one kline submission (HTTP, 2).
+    BoundaryMark,
+    /// C-3a §1.5: month K's completion in an ordinary tick: the nested mark
+    /// and the completion transaction (12 statements without a generation
+    /// or a carried leg; 13 scored).
+    BoundaryCompletion,
+    /// C-3a §1.4: an ordinary tick's whole publication step: its view, the
+    /// nested append and apply, and a lost-ACK confirmation view.
+    BoundaryPublication,
 }
 /// The [`Job`]s' `operation` labels, in its order.
-const JOBS: [&str; 4] = [
+const JOBS: [&str; 10] = [
     "boundary_tick",
     "boundary_zero_reset",
     "boundary_apply",
     "boundary_first_reset",
+    "capital_observation",
+    "boundary_recal",
+    "boundary_recal_apply",
+    "boundary_mark",
+    "boundary_completion",
+    "boundary_publication",
 ];
+/// A job's observed operations and their summed work (count, sum), for the
+/// measured statement budgets of other modules' tests (C-3 §3).
+#[cfg(test)]
+pub(crate) fn job_work_for_test(job: Job) -> (u64, u64) {
+    let work = JOB_WORK.with_label_values(&[JOBS[job as usize]]);
+    (work.get_sample_count(), work.get_sample_sum() as u64)
+}
 /// Serializes the tests that run job roots, so each reads its own global
 /// deltas exactly.
 #[cfg(test)]

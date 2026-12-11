@@ -5,12 +5,14 @@
 //! Before any certificate, a month with neither a landed reset nor an
 //! activation row gets 8p's own reset at basis 0, under R2's guard and the
 //! month's command id. The futures-wallet reset never runs on such a daemon;
-//! completion and publication are 8p-5's and 8p-6's.
+//! completion and publication are 8p-5's and 8p-6's, composed by C-3a's
+//! ordinary tick ([`tick`]) on a non-trading Spot start.
 //!
 //! Each transaction here, the zero reset's apply included, runs within
 //! [`DEADLINE`] on a connection it owns; a late or failed one is dropped and
-//! its connection retired raw. The daemon's main loop is the only caller
-//! besides the startup, so the tick is single flight.
+//! its connection retired raw. The daemon's poll (its main loop's, or a
+//! non-trading start's inline poll) is the only caller besides the startups,
+//! so the tick is single flight.
 //!
 //! 8p-O: each statement attempt here is an `operation_io` span, counted under
 //! its operation's root: the tick's (the daemon's) or the zero reset's append
@@ -24,7 +26,7 @@ use robson_eventlog::{
     ActorType, EventEnvelope, EventLogError,
 };
 use robson_exec::order_journal::OrderJournal;
-use robson_projector::apply::apply_month_boundary_reset_on;
+use robson_projector::apply::{apply_month_boundary_reset_on, GuardedWrite};
 use rust_decimal::Decimal;
 use sha2::{Digest as _, Sha256};
 use sqlx::{Connection as _, PgExecutor, PgPool, Postgres, Transaction};
@@ -38,36 +40,23 @@ use crate::{
     operation_observation::{job, Job},
 };
 
-// 8p-4's mark and owner seams; 8p-5's completion takes their answers.
-#[cfg_attr(not(test), allow(dead_code, reason = "8p-5 is the first caller"))]
+// 8p-4's mark and owner seams; C-3a's ordinary tick takes the mark (the
+// owner's seam stays dormant until 8j, item by item).
 pub(crate) mod mark;
 // 8p-5's read-side context of a completion, read by its transaction.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "8p-5's completion is the first caller")
-)]
 pub(crate) mod context;
 // 8p-5's guarded writes of a completion, written by its transaction.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "8p-5's completion is the first caller")
-)]
 pub(crate) mod completion_writes;
-// 8p-5's completion transaction; the boundary tick calls it once the 5a
-// composition binds the mark venue, the owner and the gate.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the 5a composition binds its inputs")
-)]
+// 8p-5's completion transaction; C-3a's ordinary tick composes it.
 pub(crate) mod completion;
-
-// 8p-6's first reset over a complete revision; the boundary tick is its first
-// caller.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "8p-6's boundary tick is the first caller")
-)]
+// 8p-6's first reset over a complete revision, inside the publication.
 pub(crate) mod first_reset;
+// 8p-6's publication after the first reset (C-3): the recalibrations, their
+// guarded applies and receipts, the breaker reconciliation and engine
+// capital; C-3a's ordinary tick is the caller.
+pub(crate) mod publication;
+// C-3a §1.5: the completion composition an ordinary tick runs.
+pub(crate) mod tick;
 
 /// Why a boundary step wrote nothing (but after an unanswered `COMMIT`,
 /// which may have landed, PLAN-r3 §7.1); the next poll retries.
@@ -97,6 +86,20 @@ const VIEW: &str = "WITH m AS (SELECT EXISTS (SELECT 1 FROM public.monthly_state
     ($1, $2, 'certified') AND month < $3) AND NOT EXISTS (SELECT 1 FROM public.boundary_snapshots \
     WHERE (tenant_id, venue_id, month, state) = ($1, $2, $3, 'complete')) FROM m";
 
+/// C-3 §1.7's durable suspension clause S: no open `stream_suspensions` row
+/// of tenant $1's stream $2. Sent after the accounting step, which a
+/// suspension's writer also takes, so one committed by any process before
+/// the step is seen and one committed after it waits.
+/// C-3 §1.7 with no accounting row (before the first cutover creates it):
+/// the accounting step serializes nothing, so the zero reset waits for any
+/// uncommitted suspension insert (its `ROW EXCLUSIVE`) and holds back new
+/// ones until it ends; its next statement then sees what committed.
+pub(crate) const SUSPENSIONS_SERIALIZED: &str =
+    "LOCK TABLE public.stream_suspensions IN SHARE MODE";
+
+const OPEN: &str = "SELECT NOT EXISTS (SELECT 1 FROM public.stream_suspensions \
+    WHERE tenant_id = $1 AND stream_key = $2 AND cleared_at IS NULL)";
+
 /// The stored event, as the append path fetches it before its apply.
 const ENVELOPE: &str = "SELECT event_id, tenant_id, stream_key, seq, event_type, payload, \
     payload_schema_version, occurred_at, ingested_at, idempotency_key, trace_id, causation_id, \
@@ -117,6 +120,16 @@ pub(crate) fn command_id(name: &str) -> Uuid {
 /// `month_reset:binance_spot:YYYY-MM` on Binance Spot.
 pub(crate) fn reset_command_id(venue: &str, year: i32, month: u32) -> Uuid {
     command_id(&format!("month_reset:{}:{year:04}-{month:02}", venue.replace(':', "_")))
+}
+
+/// The command id of `venue`'s boundary recalibration of a month at
+/// revision `revision` (C-3 §1.2): `boundary_recal:binance_spot:YYYY-MM:<n>`
+/// on Binance Spot.
+pub(crate) fn recal_command_id(venue: &str, year: i32, month: u32, revision: i32) -> Uuid {
+    command_id(&format!(
+        "boundary_recal:{}:{year:04}-{month:02}:{revision}",
+        venue.replace(':', "_")
+    ))
 }
 
 /// One statement attempt's observation span: `kind` 1 a statement, 2
@@ -200,13 +213,16 @@ pub(crate) async fn write_pending(
 /// 8p's reset of `now`'s month at basis 0 and carried risk 0, if the month's
 /// view still finds it due in its append's own transaction (§6.2): under the
 /// month's stream lock, never on a suspended stream; `BEGIN`, the bounds, the
-/// key, the guard, the append with the month's command id, `COMMIT`. An event
+/// key, the accounting step, S (C-3 §1.7: no open durable suspension of the
+/// month's stream, whichever process wrote it), the guard, the append with
+/// the month's command id, `COMMIT`. An event
 /// already stored under that id, whose apply was lost, is not appended again
 /// but applied. The apply fetches the event and runs 8l-4b's accounting step
 /// and write (the projector's owned-connection entry, not PLAN-r3 §6.6's pooled
 /// apply) on one connection within the client deadline, so a late one, its
 /// `COMMIT` unanswered included, retires that connection raw; any failure
-/// suspends the stream and records it. Whether it applied one.
+/// suspends the stream and records it, but a write refused by S, which
+/// writes nothing and records no other suspension. Whether it applied one.
 pub(crate) async fn zero_reset(
     pool: &PgPool,
     accounting: &BalanceAccounting,
@@ -216,6 +232,7 @@ pub(crate) async fn zero_reset(
 ) -> Result<bool, Failure> {
     let (year, month) = (now.year(), now.month());
     let key = format!("{MONTH_STREAM_PREFIX}{year:04}-{month:02}");
+    let key_name = &key;
     let _stream = streams.lock(&key).await;
     if streams.is_suspended(&key) {
         return Err(format!("{key} is suspended").into());
@@ -234,7 +251,20 @@ pub(crate) async fn zero_reset(
             .with_command_id(reset_command_id(accounting.venue.as_str(), year, month));
     let append = bounded(async {
         let mut held = LedgerConnection::new(pool.acquire().await?);
-        let (mut tx, _key) = begin(&mut held).await?;
+        let (mut tx, token) = begin(&mut held).await?;
+        accounting.advance_participating(&mut tx, &token).await?;
+        sqlx::query(SUSPENSIONS_SERIALIZED).execute(&mut *tx).instrument(io(1)).await?;
+        let open: bool = sqlx::query_scalar(OPEN)
+            .bind(accounting.tenant_id)
+            .bind(key_name.as_str())
+            .fetch_one(&mut *tx)
+            .instrument(io(1))
+            .await?;
+        if !open {
+            tx.rollback().instrument(io(4)).await?;
+            held.finished = true;
+            return Err(first_reset::Refusal::Suspended(key_name.clone()).into());
+        }
         let appended = match read_month(&mut *tx, accounting, now).await?.0 {
             false => None,
             true => match append_event_tx(&mut tx, &key, None, stored).await {
@@ -260,14 +290,20 @@ pub(crate) async fn zero_reset(
         let fetch = sqlx::query_as::<_, EventEnvelope>(ENVELOPE).bind(event_id);
         let envelope = fetch.fetch_one(held.connection()).instrument(io(1)).await?;
         failed_seq = Some(envelope.seq);
-        apply_month_boundary_reset_on(held.connection(), &envelope, accounting).await?;
+        let written =
+            apply_month_boundary_reset_on(held.connection(), &envelope, accounting).await?;
         held.finished = true;
-        Ok::<_, Failure>(())
+        Ok::<_, Failure>(written)
     };
     let applied = job(Job::BoundaryApply, bounded(apply)).await;
+    if let Ok(GuardedWrite::Suspended) = applied {
+        // Another process's durable suspension: nothing written, nothing
+        // recorded again.
+        return Err(first_reset::Refusal::Suspended(key).into());
+    }
     if let Err(error) = applied {
         let message = format!("applying the month's reset {event_id}: {error}");
-        if let Some(suspension) = streams.suspend(&key, failed_seq, &message) {
+        if let Some(suspension) = streams.suspend(journal.gate(), &key, failed_seq, &message) {
             // The journal's retry loop writes it, uncounted: what the
             // enclosing operation caused is not all observed.
             io(7).in_scope(|| {});

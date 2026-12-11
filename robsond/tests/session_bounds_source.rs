@@ -224,6 +224,7 @@ fn module_declaration(line: &str) -> Option<&str> {
     name.bytes().all(is_ident).then_some(name)
 }
 
+#[derive(Clone)]
 struct Source {
     file: String,
     text: String,
@@ -744,8 +745,13 @@ fn every_mention_of_a_session_bound_is_a_known_one() {
     let mut expected: BTreeMap<String, Vec<String>> = [
         // The three Startup options, the self-check's read and its message.
         ("db_session.rs", [each("name"), each("read"), each("other")].concat()),
-        // The existing transaction-local bounds.
-        ("order_journal_balance.rs", each("set_config local")),
+        // The existing transaction-local bounds, and 8l-7b's authorization
+        // transaction's own (lock 200 ms, statement 500 ms, idle 1 s).
+        ("order_journal_balance.rs", {
+            let mut both = [each("set_config local"), each("set_config local")].concat();
+            both.sort();
+            both
+        }),
         ("order_journal_readiness.rs", each("set_config local")),
         ("venue_ledger_store.rs", each("set_config local")),
         // ADR-0056 step 8l-4: the ledger's bounds, first in the balance
@@ -1056,8 +1062,13 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // read-only cash statements, record_trades' one write, the
     // unattributed-fill invalidation (PLAN-r4 §6.10), 8l-3b's cash writer
     // (its context read and its checkpoint, discrepancy and sighting writes;
-    // PLAN-r4 §6.4), which has no production caller, and 8p-4's read-only
-    // leg-facts statement, which names dust_ledger only.
+    // PLAN-r4 §6.4), which has no production caller, 8p-4's read-only
+    // leg-facts statement, which names dust_ledger only, and 8l-6b's read-only
+    // cohort-net statement, which names dust_ledger only and has no
+    // production caller (8l-8 composes it), 8l-6d2's valuation statement (the
+    // same), and 8l-6c's dust close writer
+    // (its read-only context and its one write; PLAN-r4 §6.1), which has no
+    // production caller (8j's close path calls it).
     let tables = [
         "cash_anchors",
         "cash_checkpoints",
@@ -1096,6 +1107,19 @@ fn package5a_owners_stay_dormant_or_bounded() {
     ];
     // 8p-4's leg-facts statement, which has no production caller (below).
     let leg_facts_sql = "venue_ledger_store/leg_facts.sql";
+    // 8l-6b's cohort-net statement (PLAN-r4 §6.1), which has no production
+    // caller.
+    let cohort_sql = "venue_ledger_store/trade_accounting.sql";
+    // 8k-2's pre statement reads the written-off pool (8l-6d1), read-only,
+    // naming dust_ledger only.
+    let partition_sql = "balance_reconciliation/btc_partition.sql";
+    // 8l-6d2's open-leg valuation and written-off pools, read-only, naming
+    // dust_ledger only, with no production caller (8l-8 composes it).
+    let valuation_sql = "venue_ledger_store/valuation.sql";
+    let dust = [
+        "venue_ledger_store/dust/context.sql",
+        "venue_ledger_store/dust/write.sql",
+    ];
     // 8m-4's tx2b: the cutover anchor's insert (quote, no observation) and
     // its re-read, which has no production caller (8m-6).
     let tx2_rs = "cutover_tx/tx2.rs";
@@ -1105,6 +1129,9 @@ fn package5a_owners_stay_dormant_or_bounded() {
             &barrier,
             &trades,
             &leg_facts_sql,
+            &cohort_sql,
+            &partition_sql,
+            &valuation_sql,
             &tx2_rs,
             &completion,
             &completion_writes,
@@ -1113,6 +1140,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
         ])
         .chain(&writer)
         .chain(&reanchor_sql)
+        .chain(&dust)
         .map(|file| file.to_string())
         .collect();
     assert_eq!(named, expected);
@@ -1131,7 +1159,16 @@ fn package5a_owners_stay_dormant_or_bounded() {
         "cash_checkpoints",
         "cash_discrepancies"
     ]);
-    for file in cash_sql.iter().chain([&barrier, &writer[0], &reanchor_sql[0], &leg_facts_sql]) {
+    for file in cash_sql.iter().chain([
+        &barrier,
+        &writer[0],
+        &reanchor_sql[0],
+        &leg_facts_sql,
+        &cohort_sql,
+        &partition_sql,
+        &valuation_sql,
+        &dust[0],
+    ]) {
         let text = source(file);
         assert!(["INSERT", "UPDATE", "DELETE"].iter().all(|w| !text.contains(w)), "{file}");
     }
@@ -1140,6 +1177,25 @@ fn package5a_owners_stay_dormant_or_bounded() {
         .filter(|table| naming(table).contains(leg_facts_sql))
         .collect();
     assert_eq!(leg_facts, ["dust_ledger"]);
+    let cohort: Vec<&str> =
+        tables.into_iter().filter(|table| naming(table).contains(cohort_sql)).collect();
+    assert_eq!(cohort, ["dust_ledger"]);
+    // 8l-8a2: the balance snapshot composes the cohort net, the valuation,
+    // the cash state and the barrier in its one REPEATABLE READ read.
+    let snapshot = only("balance_snapshot.rs");
+    assert_eq!(outside("read_cohort_net", "venue_ledger_store/trade_accounting"), snapshot);
+    let dust_tables = |file: &str| {
+        tables
+            .into_iter()
+            .filter(|table| naming(table).contains(file))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(dust_tables(dust[0]), ["dust_ledger"]);
+    assert_eq!(dust_tables(partition_sql), ["dust_ledger"]);
+    assert_eq!(dust_tables(valuation_sql), ["dust_ledger"]);
+    assert_eq!(outside("read_valuation", "venue_ledger_store/valuation"), snapshot);
+    assert_eq!(dust_tables(dust[1]), ["dust_ledger"]);
+    assert_eq!(outside("DustWriter", "venue_ledger_store/dust"), none);
     assert_eq!(naming("INSERT INTO accounting_invalidations"), only(trades));
     // 8l-3a: E(t) and the cash predicates run on their caller's connection
     // and have no production caller yet (8l-3b, 8l-8, 8p, 8n).
@@ -1147,6 +1203,8 @@ fn package5a_owners_stay_dormant_or_bounded() {
         "boundary/context.rs",
         "boundary/validity.rs",
         "boundary/first_reset.rs",
+        "boundary/publication.rs",
+        "balance_snapshot.rs",
     ]
     .map(String::from)
     .into();
@@ -1176,6 +1234,11 @@ fn package5a_owners_stay_dormant_or_bounded() {
     let first_reset = "boundary/first_reset.rs";
     let reset_guard = "boundary/first_reset_guard.sql";
     let reset_view = "boundary/first_reset_view.sql";
+    // C-3: the publication after the first reset, its view and its guards.
+    let publication = "boundary/publication.rs";
+    let publication_view = "boundary/publication_view.sql";
+    let recal_guard = "boundary/recal_guard.sql";
+    let recal_apply_guard = "boundary/recal_apply_guard.sql";
     assert_eq!(
         naming("boundary_snapshots"),
         names(&[
@@ -1185,9 +1248,14 @@ fn package5a_owners_stay_dormant_or_bounded() {
             validity,
             first_reset,
             reset_guard,
-            reset_view
+            reset_view,
+            publication,
+            publication_view,
+            recal_guard,
+            recal_apply_guard
         ])
     );
+    // 8l-8c2: the balance month view reads the certified activation's month.
     assert_eq!(
         naming("activation_bases"),
         names(&[
@@ -1196,14 +1264,24 @@ fn package5a_owners_stay_dormant_or_bounded() {
             validity,
             tx2_rs,
             completion,
-            completion_writes
+            completion_writes,
+            "position_manager/balance_budget.rs"
         ])
     );
     assert_eq!(
         naming("boundary_snapshot_revisions"),
-        names(&[context, writes, validity, reset_guard, reset_view])
+        names(&[
+            context,
+            writes,
+            validity,
+            reset_guard,
+            reset_view,
+            publication_view,
+            recal_guard
+        ])
     );
-    assert_eq!(naming("boundary_carried_legs"), only(writes));
+    // 8l-8a2 (D2′): the balance snapshot only counts the month's carried legs.
+    assert_eq!(naming("boundary_carried_legs"), names(&[writes, "balance_snapshot.rs"]));
     assert_eq!(naming("boundary_reopenings"), none);
     assert_eq!(naming("write_completion("), names(&[completion, completion_writes]));
     assert_eq!(naming("write_snapshot_completion("), names(&[writes, boundary_completion]));
@@ -1217,7 +1295,12 @@ fn package5a_owners_stay_dormant_or_bounded() {
         .all(|x| !context_sql.contains(x)));
     assert_eq!(
         naming("digest.sql"),
-        names(&["boundary/validity.rs", boundary_completion, first_reset])
+        names(&[
+            "boundary/validity.rs",
+            boundary_completion,
+            first_reset,
+            publication
+        ])
     );
     assert_eq!(outside("boundary::completion", "boundary/"), none);
     let boundary = squeeze(&source("boundary.rs"));
@@ -1246,11 +1329,11 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // tx2, resume, abandonment and completion; it runs no statement of its
     // own: its endpoints take it as a router extension, which only the
     // daemon's cutover-mode composition adds, on the manager's own streams
-    // and PS's reads, and only with injected evidence. No production code
-    // implements that evidence or builds the report's venue facts (8m-7).
-    let report_users: BTreeSet<String> =
-        ["lib.rs", "cutover_tx.rs", tx2_rs, certificate].map(String::from).into();
-    assert_eq!(outside("cutover_report", "cutover_report"), report_users);
+    // and PS's reads, with the evidence its builder makes. C-1b: the one
+    // production evidence (`cutover_evidence.rs`) builds the venue facts
+    // through their constructor and implements the certificate's evidence
+    // trait; it is checked with the other C-1b amendments below.
+    c1b_certificate_fences(&sources).unwrap();
     let tx_users: BTreeSet<String> = ["lib.rs", certificate].map(String::from).into();
     assert_eq!(outside("cutover_tx", "cutover_tx"), tx_users);
     assert_eq!(
@@ -1263,15 +1346,10 @@ fn package5a_owners_stay_dormant_or_bounded() {
     assert_eq!(naming("exclude("), only(completion));
     assert_eq!(outside("write_completion(", "cutover_completion_writes"), only(completion));
     assert_eq!(outside("CompletionInput", "cutover_tx"), only(certificate));
-    assert_eq!(outside("cutover_certificate", "cutover_certificate"), {
-        ["lib.rs", "api/cutover.rs", "daemon.rs", "stop.rs"].map(String::from).into()
-    });
     assert_eq!(outside("CutoverCertificate", "cutover_certificate"), {
         ["api/cutover.rs", "daemon.rs", "stop.rs"].map(String::from).into()
     });
     assert_eq!(naming("CutoverCertificate {"), only(certificate));
-    assert_eq!(naming("CutoverEvidence for"), none);
-    assert_eq!(naming("VenueFacts {"), only("cutover_report.rs"));
     let service = squeeze(&source(certificate));
     assert!(!service.contains("sqlx::query"), "the service sends no statement of its own");
     let tx1 = squeeze(&source("cutover_tx.rs"));
@@ -1286,7 +1364,11 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // 8l-8, 8n).
     assert_eq!(
         outside("read_settlement", "venue_ledger_store/settlement.rs"),
-        names(&["boundary/context.rs", "boundary/validity.rs"])
+        names(&[
+            "boundary/context.rs",
+            "boundary/validity.rs",
+            "balance_snapshot.rs"
+        ])
     );
     // 8l-3b's context read embeds the barrier (one statement, PLAN-r4 §6.4)
     // and its final qualification reads the marks; the writer is dormant.
@@ -1298,10 +1380,16 @@ fn package5a_owners_stay_dormant_or_bounded() {
         writer_rs.iter().cloned().chain([commit.to_string()]).collect();
     assert_eq!(outside("SETTLEMENT_BARRIER", "venue_ledger_store/settlement.rs"), barrier_users);
     let capture = "balance_reconciliation/capture.rs".to_string();
+    // C-3a §1.5: the ordinary tick's composition reads them before the
+    // completion transaction (its `Attempt`), as completion's callers must.
     let marks = barrier_users
         .iter()
         .cloned()
-        .chain([capture, boundary_completion.to_string()])
+        .chain([
+            capture,
+            boundary_completion.to_string(),
+            "boundary/tick.rs".to_string(),
+        ])
         .collect::<BTreeSet<_>>();
     assert_eq!(naming("invalidity_marks"), marks);
     assert_eq!(naming(".pending_evidence("), none);
@@ -1330,10 +1418,28 @@ fn package5a_owners_stay_dormant_or_bounded() {
     .map(String::from)
     .into();
     assert_eq!(outside("projector_step(", "balance_accounting.rs"), steps);
-    assert_eq!(
-        naming("apply_capital_base_recalibration_participating("),
-        only("cutover_tx/tx2.rs")
-    );
+    // C-3: the boundary recalibration's guarded apply is the second keyed
+    // caller, on the connection it acquires itself: the key and its
+    // accounting step (refused without the accounting row) first, then the
+    // guard, the write, the receipt, the COMMIT.
+    let keyed: BTreeSet<String> =
+        ["boundary/publication.rs", "cutover_tx/tx2.rs"].map(String::from).into();
+    assert_eq!(naming("apply_capital_base_recalibration_participating("), keyed);
+    let recal = squeeze(&function(&source("boundary/publication.rs"), "async fn guarded_apply("));
+    let recal_at = |needle: &str| recal.find(needle).unwrap_or_else(|| panic!("{needle}: {recal}"));
+    let order = [
+        recal_at("letmutheld=LedgerConnection::new(pool.acquire().await?);"),
+        recal_at("let(muttx,key)=begin(&mutheld).await?;"),
+        recal_at(
+            "accounting.advance_participating(&muttx,&key).await?\
+             .ok_or(AccountingRefusal::NoAccountingRow)?;",
+        ),
+        recal_at("sqlx::query(APPLY_GUARD)"),
+        recal_at("apply_capital_base_recalibration_participating(&muttx,&key,envelope).await?;"),
+        recal_at("sqlx::query(RECEIPT)"),
+        recal_at("tx.commit()"),
+    ];
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}: {recal}");
     let apply = squeeze(&function(&source("cutover_tx/tx2.rs"), "async fn apply_tx("));
     assert!(
         apply.contains(
@@ -1371,7 +1477,7 @@ fn package5a_owners_stay_dormant_or_bounded() {
         zero_reset.contains(
             "letmutheld=LedgerConnection::new(pool.acquire().await?);letfetch=sqlx::query_as::<_,\
              EventEnvelope>(ENVELOPE).bind(event_id);letenvelope=fetch.fetch_one(held.connection())\
-             .instrument(io(1)).await?;failed_seq=Some(envelope.seq);\
+             .instrument(io(1)).await?;failed_seq=Some(envelope.seq);letwritten=\
              apply_month_boundary_reset_on(held.connection(),&envelope,accounting).await?;\
              held.finished=true;"
         ),
@@ -1382,13 +1488,23 @@ fn package5a_owners_stay_dormant_or_bounded() {
     // pending rows first. No production daemon is a balance account yet: the
     // factory refuses Spot and a Spot start needs a supervised handoff.
     // 5a: PS-5b's read owner implements 8p-4's mark venue (its boundary::
-    // names are the seam's trait and failure type); nothing calls the mark
-    // until 8p-5, and no other production text names the seam.
-    let users: BTreeSet<String> =
-        ["daemon.rs", "venue_clock_owner/reads.rs"].map(String::from).into();
+    // names are the seam's trait and failure type), and no other production
+    // text names the seam. C-3a: the ordinary tick's composition alone calls
+    // the mark (c3a_boundary_fences).
+    // 8l-8a2: the balance snapshot composes 8p-8's validity facts and its
+    // qualification, and reuses the boundary's span and reset id. 8l-8c1:
+    // the snapshot's leg-symbol lookup counts under the same span.
+    let users: BTreeSet<String> = [
+        "daemon.rs",
+        "venue_clock_owner/reads.rs",
+        "balance_snapshot.rs",
+        "position_manager/balance_budget.rs",
+    ]
+    .map(String::from)
+    .into();
     assert_eq!(outside("boundary::", "boundary.rs"), users);
     assert_eq!(outside("MarkVenue", "boundary/"), only("venue_clock_owner/reads.rs"));
-    assert_eq!(naming("mark::kline_at"), none);
+    c3a_boundary_fences(&sources).unwrap();
     assert!(daemon.contains(
         "==robson_exec::venue::AccountKind::BalanceAccount{returnself.boundary_tick(now).await;}"
     ));
@@ -1408,6 +1524,429 @@ fn package5a_owners_stay_dormant_or_bounded() {
     let reader = "venue_ledger_store/leg_facts.rs";
     assert_eq!(outside("read_leg_facts", reader), only(boundary_completion));
     assert_eq!(outside("LEG_FACTS", reader), none);
+}
+
+/// C-3a §3.1's amendments of T8, over `sources`: `Err` names the first that
+/// differs.
+/// - the mark is called only by the ordinary tick's composition;
+/// - `BoundaryReads` outside `boundary/` only where it is implemented, the read
+///   owner; the clock evidence it extracts named only by the clock handle and
+///   the read owner;
+/// - the mark and completion roots opened only by the composition, the
+///   publication root only by the daemon's ordinary tick;
+/// - the kline's submission instrumented as one HTTP attempt to `klines`.
+fn c3a_boundary_fences(sources: &[Source]) -> Result<(), String> {
+    let set = |files: &[&str]| files.iter().map(|file| file.to_string()).collect::<BTreeSet<_>>();
+    let naming = |needle: &str| -> BTreeSet<String> {
+        sources
+            .iter()
+            .filter(|s| s.text.contains(needle))
+            .map(|s| s.file.clone())
+            .collect()
+    };
+    let outside = |needle: &str, owner: &str| -> BTreeSet<String> {
+        naming(needle).into_iter().filter(|file| !file.starts_with(owner)).collect()
+    };
+    let (tick, reads) = ("boundary/tick.rs", "venue_clock_owner/reads.rs");
+    let expected = [
+        ("mark::kline_at", naming("mark::kline_at"), set(&[tick])),
+        ("BoundaryReads", outside("BoundaryReads", "boundary/"), set(&[reads])),
+        (
+            "boundary_evidence(",
+            naming("boundary_evidence("),
+            set(&["venue_clock_owner/on_demand.rs", reads]),
+        ),
+        ("Job::BoundaryMark", naming("Job::BoundaryMark"), set(&[tick])),
+        ("Job::BoundaryCompletion", naming("Job::BoundaryCompletion"), set(&[tick])),
+        (
+            "Job::BoundaryPublication",
+            naming("Job::BoundaryPublication"),
+            set(&["daemon.rs"]),
+        ),
+    ];
+    for (what, found, wanted) in expected {
+        if found != wanted {
+            return Err(format!("{what} named by {found:?}, not {wanted:?}"));
+        }
+    }
+    let mark = sources.iter().find(|s| s.file == "boundary/mark.rs").ok_or("no mark.rs")?;
+    let kline = squeeze(&function(&mark.text, "pub(crate) async fn kline_at("));
+    if !kline.contains("io_kind=5_u64,io_endpoint=8_u64") {
+        return Err(format!("the kline's submission is not one HTTP attempt: {kline}"));
+    }
+    Ok(())
+}
+
+/// C-3a §3.1: boundary.rs's six 8p module declarations carry no blanket
+/// dead-code allow (each dormant item has its own); `validity` keeps its.
+fn c3a_no_blanket_allow(boundary: &str) -> Result<(), String> {
+    for module in [
+        "mark",
+        "context",
+        "completion_writes",
+        "completion",
+        "first_reset",
+        "publication",
+        "validity",
+    ] {
+        let declaration = format!("pub(crate) mod {module};");
+        let at = boundary.find(&declaration).ok_or(format!("no {declaration}"))?;
+        let head = &boundary[..at];
+        let attributes = &head[head.rfind(";\n").map_or(0, |end| end + 2)..];
+        let allowed = attributes.contains("allow(dead_code");
+        if allowed != (module == "validity") {
+            return Err(format!("{declaration} allowed: {allowed}: {attributes}"));
+        }
+    }
+    Ok(())
+}
+
+/// Each C-3a amendment keeps its negative mutant: one more use where the
+/// amended fence does not allow it, the span removed, or a blanket allow
+/// re-added, is found.
+#[test]
+fn c3a_boundary_fences_refuse_their_mutants() {
+    let sources = production_sources();
+    c3a_boundary_fences(&sources).unwrap();
+    let boundary = fs::read_to_string(src().join("boundary.rs")).unwrap();
+    c3a_no_blanket_allow(&boundary).unwrap();
+    for (file, added, why) in [
+        (
+            "daemon.rs",
+            "let m = crate::boundary::mark::kline_at(r, k, t);",
+            "a mark from the daemon",
+        ),
+        (
+            "daemon.rs",
+            "impl crate::boundary::tick::BoundaryReads for Other {}",
+            "another boundary reads",
+        ),
+        ("daemon.rs", "let e = handle.boundary_evidence();", "the evidence elsewhere"),
+        (
+            "daemon.rs",
+            "job(Job::BoundaryCompletion, w)",
+            "a completion root in the daemon",
+        ),
+        ("daemon.rs", "job(Job::BoundaryMark, w)", "a mark root in the daemon"),
+        (
+            "boundary/tick.rs",
+            "job(Job::BoundaryPublication, w)",
+            "the publication root moved",
+        ),
+    ] {
+        let mut mutated = sources.clone();
+        let site = mutated.iter_mut().find(|s| s.file == file).expect(file);
+        site.text.push_str(&format!("\n{added}\n"));
+        assert!(c3a_boundary_fences(&mutated).is_err(), "{why} survived");
+    }
+    let mut unspanned = sources.clone();
+    let mark = unspanned.iter_mut().find(|s| s.file == "boundary/mark.rs").unwrap();
+    mark.text = mark.text.replace("io_endpoint = 8_u64", "io_endpoint = 9_u64");
+    assert!(c3a_boundary_fences(&unspanned).is_err(), "the span changed survived");
+    let allowed = boundary.replacen(
+        "pub(crate) mod mark;",
+        "#[cfg_attr(not(test), allow(dead_code, reason = \"x\"))]\npub(crate) mod mark;",
+        1,
+    );
+    assert!(c3a_no_blanket_allow(&allowed).is_err(), "a blanket allow survived");
+}
+
+/// C-1b's amendments of 8m-6's certificate fences (C1b-DESIGN-r5 §4.1),
+/// over `sources`: `Err` names the first set that differs.
+/// - `CutoverEvidence for`: exactly the production evidence's module;
+/// - `VenueFacts {` as a struct literal (an occurrence right after `->`, a
+///   return type, is skipped): only the report's module, where its constructor
+///   `VenueFacts::new` is;
+/// - the report's users gain `cutover_evidence.rs` (its facts' constructor,
+///   C6's observer trait), and so do the certificate's (the trait it
+///   implements);
+/// - the detector module's users are unchanged: C5's bound is computed in the
+///   read owner without naming it.
+fn c1b_certificate_fences(sources: &[Source]) -> Result<(), String> {
+    let set = |files: &[&str]| files.iter().map(|file| file.to_string()).collect::<BTreeSet<_>>();
+    let naming = |needle: &str| -> BTreeSet<String> {
+        sources
+            .iter()
+            .filter(|s| s.text.contains(needle))
+            .map(|s| s.file.clone())
+            .collect()
+    };
+    let outside = |needle: &str, owner: &str| -> BTreeSet<String> {
+        naming(needle).into_iter().filter(|file| !file.starts_with(owner)).collect()
+    };
+    let literals = |needle: &str| -> BTreeSet<String> {
+        let literal = |text: &str| {
+            text.match_indices(needle).any(|(at, _)| !text[..at].trim_end().ends_with("->"))
+        };
+        sources.iter().filter(|s| literal(&s.text)).map(|s| s.file.clone()).collect()
+    };
+    let evidence = "cutover_evidence.rs";
+    let expected = [
+        ("CutoverEvidence for", naming("CutoverEvidence for"), set(&[evidence])),
+        ("VenueFacts {", literals("VenueFacts {"), set(&["cutover_report.rs"])),
+        (
+            "cutover_report",
+            outside("cutover_report", "cutover_report"),
+            set(&[
+                "lib.rs",
+                "cutover_tx.rs",
+                "cutover_tx/tx2.rs",
+                "cutover_certificate.rs",
+                evidence,
+            ]),
+        ),
+        (
+            "cutover_certificate",
+            outside("cutover_certificate", "cutover_certificate"),
+            set(&["lib.rs", "api/cutover.rs", "daemon.rs", "stop.rs", evidence]),
+        ),
+        (
+            "balance_reconciliation",
+            outside("balance_reconciliation", "balance_reconciliation/"),
+            set(&[
+                "cutover_observation.rs",
+                "lib.rs",
+                "venue_ledger_store/cash/writer.rs",
+                "venue_ledger_store/cash/reanchor.rs",
+            ]),
+        ),
+    ];
+    for (what, found, wanted) in expected {
+        if found != wanted {
+            return Err(format!("{what} named by {found:?}, not {wanted:?}"));
+        }
+    }
+    // The constructor is the report's own; the evidence calls it.
+    let report = sources.iter().find(|s| s.file == "cutover_report.rs").map(|s| squeeze(&s.text));
+    if !report.is_some_and(|report| report.contains("pub(crate)fnnew(account:Result<")) {
+        return Err("VenueFacts::new is not the report's".into());
+    }
+    Ok(())
+}
+
+/// Each C-1b amendment keeps its negative mutant: one more use where the
+/// amended fence does not allow it is found.
+#[test]
+fn c1b_certificate_fences_refuse_their_mutants() {
+    let sources = production_sources();
+    c1b_certificate_fences(&sources).unwrap();
+    // The return type alone is no literal: the real evidence has one.
+    let evidence = source("cutover_evidence.rs");
+    assert!(squeeze(&evidence).contains("asyncfnvenue(&self)->VenueFacts{"), "{evidence}");
+    for (file, added, why) in [
+        ("daemon.rs", "impl CutoverEvidence for Other {}", "a second evidence impl"),
+        (
+            "cutover_evidence.rs",
+            "fn facts() -> VenueFacts { VenueFacts { account } }",
+            "a VenueFacts literal outside the report",
+        ),
+        ("daemon.rs", "let facts = crate::cutover_report::evaluate;", "a report use"),
+        (
+            "venue.rs",
+            "use crate::cutover_certificate::CutoverEvidence;",
+            "a certificate use",
+        ),
+        (
+            "venue_clock_owner/reads.rs",
+            "let u = crate::balance_reconciliation::account_u(u2);",
+            "the detector named by the read owner",
+        ),
+    ] {
+        let mut mutated = sources.clone();
+        let site = mutated.iter_mut().find(|s| s.file == file).expect(file);
+        site.text.push_str(&format!("\n{added}\n"));
+        assert!(c1b_certificate_fences(&mutated).is_err(), "{why} survived");
+    }
+}
+
+/// `text` (production code) without its `#[cfg(feature = "crash-points")]`
+/// items and statements: what a production build compiles.
+fn without_crash_points(text: &str) -> String {
+    let mut out = String::new();
+    let (mut cursor, mut offset) = (0, 0);
+    for line in text.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        if start >= cursor && squeeze(line).starts_with("#[cfg(feature=\"crash-points\")]") {
+            out.push_str(&text[cursor..start]);
+            cursor = item_end(text, start);
+        }
+    }
+    out.push_str(&text[cursor.min(text.len())..]);
+    out
+}
+
+/// C-7: robson-exec's production files (comments and `#[cfg(test)]` items
+/// removed), each named `robson-exec/src/<path>`; its test files aside.
+fn exec_sources() -> Vec<Source> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../robson-exec/src");
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    files.sort();
+    files
+        .into_iter()
+        .filter(|path| !path.file_name().unwrap().to_string_lossy().ends_with("tests.rs"))
+        .map(|path| Source {
+            file: format!("robson-exec/src/{}", path.strip_prefix(&root).unwrap().display()),
+            text: production(&fs::read_to_string(&path).unwrap()),
+        })
+        .collect()
+}
+
+/// C-7-DESIGN-r2 §2 and r1 §2.1, over `robsond` and `robson-exec`: `Err`
+/// names the first rule that differs.
+/// - S1: the JWKS URL's environment is named only by the crash harness, and its
+///   armed value is read only by the JWKS cache, under the feature;
+/// - S2a/b/c: the wall offset is read only by the harness that arms it, the
+///   native clock's realtime read and the daemon's wall, each under the
+///   feature, and the harness module itself exists only with the feature;
+/// - S2c: the daemon's wall has exactly three call sites, the balance budget's
+///   clock and the non-trading start's and poll's `now`, so certification
+///   (`cutover_*`) never names it.
+fn c7_seam_fences(robsond: &[Source], exec: &[Source]) -> Result<(), String> {
+    let set = |files: &[&str]| files.iter().map(|file| file.to_string()).collect::<BTreeSet<_>>();
+    let all: Vec<&Source> = robsond.iter().chain(exec).collect();
+    let naming = |needle: &str| -> BTreeSet<String> {
+        all.iter().filter(|s| s.text.contains(needle)).map(|s| s.file.clone()).collect()
+    };
+    let text = |file: &str| -> Result<&str, String> {
+        all.iter()
+            .find(|s| s.file == file)
+            .map(|s| s.text.as_str())
+            .ok_or(format!("{file} is not production code"))
+    };
+    let harness = "robson-exec/src/crash_points.rs";
+    let native = "robson-exec/src/venue_clock/native.rs";
+    let (jwks, wall, budget) = ("google_jwks.rs", "wall.rs", "position_manager/balance_budget.rs");
+    let expected = [
+        ("JWKS_URL_ENV", set(&[harness])),
+        ("WALL_OFFSET_ENV", set(&[harness])),
+        ("crash_points::jwks_url(", set(&[jwks])),
+        ("wall_offset_ns(", set(&[harness, native, wall])),
+        ("wall::now(", set(&["daemon.rs", budget])),
+    ];
+    for (needle, wanted) in expected {
+        let found = naming(needle);
+        if found != wanted {
+            return Err(format!("{needle} named by {found:?}, not {wanted:?}"));
+        }
+    }
+    for file in [jwks, native, wall] {
+        let built = without_crash_points(text(file)?);
+        if built.contains("crash_points::") {
+            return Err(format!("{file} reads the harness outside the feature: {built}"));
+        }
+    }
+    let lib = squeeze(text("robson-exec/src/lib.rs")?);
+    if !lib.contains("#[cfg(feature=\"crash-points\")]pubmodcrash_points;") {
+        return Err("robson-exec's harness module is not feature-gated".into());
+    }
+    let counts = [("daemon.rs", 2), (budget, 1)];
+    for (file, count) in counts {
+        let found = text(file)?.matches("crate::wall::now()").count();
+        if found != count {
+            return Err(format!("{file} reads the wall {found} times, not {count}"));
+        }
+    }
+    let clock = squeeze(&function(text(budget)?, "pub(crate) fn balance_now("));
+    if !clock.ends_with("crate::wall::now()}") {
+        return Err(format!("balance_now is not on the wall: {clock}"));
+    }
+    if !squeeze(text(wall)?).contains("pub(crate)fnnow()->DateTime<Utc>{letnow=Utc::now();") {
+        return Err("the wall is not the system's plus the offset".into());
+    }
+    let poll = squeeze(&function(text("daemon.rs")?, "async fn non_trading_poll("));
+    if !poll.contains("letnow=crate::wall::now();") {
+        return Err(format!("the poll's now is not the wall: {poll}"));
+    }
+    Ok(())
+}
+
+/// Each C-7 seam fence keeps its negative mutant: the feature gate removed,
+/// a use elsewhere, a fourth wall reader, or a reader back on `Utc::now()`.
+#[test]
+fn c7_seam_fences_refuse_their_mutants() {
+    let (robsond, exec) = (production_sources(), exec_sources());
+    c7_seam_fences(&robsond, &exec).unwrap();
+    let gate = "#[cfg(feature = \"crash-points\")]";
+    // (file, replaced, by): `replaced` empty appends `by` to the file.
+    let cases = [
+        ("google_jwks.rs", gate, "", "the JWKS read ungated"),
+        ("wall.rs", gate, "", "the wall's offset ungated"),
+        ("robson-exec/src/venue_clock/native.rs", gate, "", "the realtime offset ungated"),
+        (
+            "daemon.rs",
+            "",
+            "let u = robson_exec::crash_points::jwks_url();",
+            "a JWKS read in the daemon",
+        ),
+        (
+            "google_jwks.rs",
+            "",
+            "let e = std::env::var(JWKS_URL_ENV);",
+            "the JWKS env read by the cache",
+        ),
+        (
+            "daemon.rs",
+            "",
+            "let d = robson_exec::crash_points::wall_offset_ns();",
+            "an offset reader in the daemon",
+        ),
+        (
+            "cutover_certificate.rs",
+            "",
+            "let now = crate::wall::now();",
+            "certification on the wall",
+        ),
+        ("daemon.rs", "", "let now = crate::wall::now();", "a fourth wall reader"),
+        (
+            "position_manager/balance_budget.rs",
+            "crate::wall::now()\n",
+            "Utc::now()\n",
+            "balance_now off the wall",
+        ),
+        (
+            "daemon.rs",
+            "let now = crate::wall::now();",
+            "let now = Utc::now();",
+            "the poll off the wall",
+        ),
+        (
+            "robson-exec/src/lib.rs",
+            "#[cfg(feature = \"crash-points\")]\npub mod crash_points;",
+            "pub mod crash_points;",
+            "an ungated harness module",
+        ),
+    ];
+    for (file, replaced, by, why) in cases {
+        let (mut robsond, mut exec) = (robsond.clone(), exec.clone());
+        let site = robsond.iter_mut().chain(exec.iter_mut()).find(|s| s.file == file).expect(file);
+        let edited = match replaced {
+            "" => format!("{}\n{by}\n", site.text),
+            _ => site.text.replacen(replaced, by, 1),
+        };
+        assert_ne!(edited, site.text, "{why}: the mutant applies");
+        site.text = edited;
+        assert!(c7_seam_fences(&robsond, &exec).is_err(), "{why} survived");
+    }
+}
+
+#[test]
+fn the_crash_points_strip_removes_gated_items_and_statements() {
+    let text = "fn f() {\n    let a = 1;\n    #[cfg(feature = \"crash-points\")]\n    let a = a + x::y(\n        2,\n    );\n    \
+                #[cfg(feature = \"crash-points\")]\n    if let Some(u) = z() {\n        return u;\n    }\n    a\n}\n\
+                #[cfg(feature = \"crash-points\")]\nfn g() -> u8 { 1 }\nfn h() {}\n";
+    assert_eq!(squeeze(&without_crash_points(text)), "fnf(){leta=1;a}fnh(){}");
 }
 
 #[cfg(all(test, feature = "postgres"))]

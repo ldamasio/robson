@@ -3,7 +3,10 @@
 -- $1..$6 are the exact ExpectedGeneration, $7 the bound venue UID and $8 the
 -- exact operated pair. No row means the scope, UID, generation or epoch is
 -- not current. Amounts stay NUMERIC per row: every sum is the caller's exact
--- Rust arithmetic, never a decoded SQL aggregate.
+-- Rust arithmetic, never a decoded SQL aggregate, with one exception
+-- (ADR-0056 step 8l-6d1): W_pool, the pair's written-off pool. Closed legs
+-- only accumulate, so listing them would pass the 65-row cap; the NUMERIC
+-- sum is exact and is decoded only when ledger_amount_fits holds it.
 WITH g AS MATERIALIZED (
     SELECT g.accounting_version
     FROM public.spot_order_set_generation g
@@ -27,6 +30,35 @@ WITH g AS MATERIALIZED (
       AND EXISTS (SELECT 1 FROM g)
 ), open_legs AS MATERIALIZED (
     SELECT * FROM legs WHERE closed_at IS NULL
+), pooled AS MATERIALIZED (
+    -- Each leg of the pair with its dust row, on the leg's full key, and
+    -- whether it is proven never to have executed (8l-6b's rule): no
+    -- partition, nothing consumed, exactly one entry order of its current
+    -- admission, every order of the leg terminal with nothing executed, and
+    -- no booked fill.
+    SELECT l.closed_at IS NOT NULL AS closed, d.position_id IS NOT NULL AS has_dust, d.pooled,
+           l.gross_qty IS NULL AND l.consumed_cum = 0
+           AND (SELECT count(*) FROM public.venue_orders o
+                WHERE (o.tenant_id,o.venue_id,o.account_scope,o.symbol,o.position_id,o.owner)
+                    = (l.tenant_id,l.venue_id,l.account_scope,l.symbol,l.position_id,'leg')
+                  AND o.kind='entry' AND o.intent_id=l.admission_intent_id) = 1
+           AND NOT EXISTS (SELECT 1 FROM public.venue_orders o
+                WHERE (o.tenant_id,o.venue_id,o.account_scope,o.symbol,o.position_id,o.owner)
+                    = (l.tenant_id,l.venue_id,l.account_scope,l.symbol,l.position_id,'leg')
+                  AND (o.phase<>'terminal' OR o.executed_cum<>0
+                       OR EXISTS (SELECT 1 FROM public.order_fills t
+                                  WHERE (t.venue_id,t.account_scope,t.symbol,t.exchange_order_id,t.tenant_id)
+                                      = (o.venue_id,o.account_scope,o.symbol,o.exchange_order_id,o.tenant_id))))
+               AS never_executed
+    FROM legs l
+    LEFT JOIN public.dust_ledger d
+      ON (d.position_id,d.tenant_id,d.venue_id,d.account_scope,d.symbol)
+       = (l.position_id,l.tenant_id,l.venue_id,l.account_scope,l.symbol)
+), pool AS MATERIALIZED (
+    SELECT (SELECT coalesce(sum(p.pooled),0) FROM pooled p WHERE p.closed) AS w_pool,
+           (SELECT count(*) FROM pooled p WHERE p.closed AND NOT p.has_dust AND NOT p.never_executed)
+               AS unpooled_closed,
+           (SELECT count(*) FROM pooled p WHERE NOT p.closed AND p.has_dust) AS pooled_open
 ), intents AS MATERIALIZED (
     -- Candidates: open-ended entry, protection, exit and sweep intents; cancels
     -- with no definite outcome; and every open leg's current admission intent.
@@ -42,6 +74,19 @@ WITH g AS MATERIALIZED (
             AND (j.venue_outcome IS NULL OR j.venue_outcome='success'))
         OR (j.kind='cancel'
             AND NOT j.not_sent AND j.disposition_kind IS NULL AND j.venue_outcome IS NULL))
+      -- 8l-6d1: an entry, protection or exit intent whose one linked order
+      -- passes the classifier's exact ledger linkage and is terminal is
+      -- accepted by it with no effect (classify.rs intent()); it leaves the
+      -- rows, so histories of closed legs never reach the cap. Any other
+      -- linkage, phase or kind stays and is judged.
+      AND NOT (ol.position_id IS NULL AND j.position_id IS NOT NULL
+               AND j.kind IN ('entry','protection','exit')
+               AND EXISTS (SELECT 1 FROM public.venue_orders o
+                           WHERE o.intent_id=j.intent_id AND o.owner='leg' AND o.phase='terminal'
+                             AND o.kind = CASE j.kind WHEN 'entry' THEN 'entry' WHEN 'protection' THEN 'stop'
+                                                      ELSE 'sell' END
+                             AND (o.tenant_id,o.venue_id,o.account_scope,o.client_order_id,o.position_id)
+                               = (j.tenant_id,j.venue_id,j.account_scope,j.client_order_id,j.position_id)))
 )
 SELECT 0 AS rank, 'header'::text AS kind, g.accounting_version AS version,
        (SELECT count(*) FROM legs WHERE closed_at IS NOT NULL) AS closed_legs,
@@ -58,8 +103,12 @@ SELECT 0 AS rank, 'header'::text AS kind, g.accounting_version AS version,
        NULL::text AS o_owner, NULL::text AS o_kind, NULL::uuid AS o_position,
        NULL::uuid AS o_tenant, NULL::text AS o_venue, NULL::text AS o_scope,
        NULL::text AS o_client, NULL::text AS o_phase, NULL::numeric AS o_executed,
-       NULL::text AS o_order_id
+       NULL::text AS o_order_id,
+       pool.unpooled_closed, pool.pooled_open,
+       CASE WHEN ledger_amount_fits(pool.w_pool) THEN pool.w_pool END AS w_pool,
+       ledger_amount_fits(pool.w_pool) AS w_pool_fits
 FROM g
+CROSS JOIN pool
 UNION ALL
 -- One row per open leg of the operated pair, with its entry-order count and
 -- the current admission's requested quantity.
@@ -70,7 +119,8 @@ SELECT 1, 'leg', g.accounting_version, NULL,
        e.entry_orders, e.entry_linked, ad.requested_qty,
        NULL, NULL, NULL, NULL, NULL,
        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-       NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+       NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+       NULL, NULL, NULL, NULL
 FROM g
 CROSS JOIN open_legs l
 CROSS JOIN LATERAL (
@@ -91,7 +141,8 @@ SELECT 2, 'order', g.accounting_version, NULL,
        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
        o.exchange_order_id, o.kind, o.phase, o.orig_qty, o.executed_cum,
        o.intent_id, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-       NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+       NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+       NULL, NULL, NULL, NULL
 FROM g
 CROSS JOIN open_legs l
 JOIN public.venue_orders o
@@ -108,7 +159,19 @@ SELECT 3, 'intent', g.accounting_version, NULL,
        NULL, NULL, NULL, NULL, NULL,
        j.intent_id, j.kind, j.not_sent, j.venue_outcome, j.disposition_kind,
        j.uncertain_at, j.client_order_id, j.admission_of,
-       CASE WHEN j.kind='cancel' AND j.venue_outcome IS NULL THEN coalesce((
+       pf.proof,
+       o.owner, o.kind, o.position_id, o.tenant_id, o.venue_id, o.account_scope,
+       o.client_order_id, o.phase, o.executed_cum, o.exchange_order_id,
+       NULL, NULL, NULL, NULL
+FROM g
+CROSS JOIN intents j
+LEFT JOIN public.venue_orders o ON o.intent_id=j.intent_id
+CROSS JOIN LATERAL (
+    -- The accepted exact terminal-target proof of an uncertain cancel
+    -- (journal_cancel_outcome.sql); a cancel it proves is accepted with no
+    -- effect (classify.rs intent()) and leaves the rows (8l-6d1), unless it is
+    -- an open leg's admission, which the leg's own judgement reads.
+    SELECT CASE WHEN j.kind='cancel' AND j.venue_outcome IS NULL THEN coalesce((
            SELECT t_o.owner = 'leg'
               AND (t_o.tenant_id, t_o.position_id) = (j.tenant_id, j.position_id)
               AND t_o.phase = 'terminal'
@@ -125,12 +188,9 @@ SELECT 3, 'intent', g.accounting_version, NULL,
            JOIN public.order_intents t ON t.intent_id = t_o.intent_id
            WHERE (bl.position_id, bl.tenant_id, bl.venue_id, bl.account_scope)
                = (j.position_id, j.tenant_id, j.venue_id, j.account_scope)
-       ), false) END,
-       o.owner, o.kind, o.position_id, o.tenant_id, o.venue_id, o.account_scope,
-       o.client_order_id, o.phase, o.executed_cum, o.exchange_order_id
-FROM g
-CROSS JOIN intents j
-LEFT JOIN public.venue_orders o ON o.intent_id=j.intent_id
+       ), false) END AS proof
+) pf
+WHERE j.admission_of IS NOT NULL OR pf.proof IS NOT TRUE
 ORDER BY 1, 5, 16, 21
 -- PRE_ROW_CAP + 1 (8k-3a): at most 65 rows are returned; the header ranks
 -- first, so the limit never drops it, and a 65th row is refused as Cap

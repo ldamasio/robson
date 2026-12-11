@@ -71,15 +71,16 @@ async fn balance_income_constructs_no_worker_even_with_a_configured_pool() {
 }
 
 #[tokio::test]
-async fn daemon_capital_initialization_refuses_balance_before_read_or_manager_lock() {
+/// ADR-0056 step 8l-8c1: a balance account's startup capital is its balance
+/// snapshot, read through the manager (its read lock); with no balance
+/// accounting composed it refuses at once, before any venue read.
+async fn daemon_capital_initialization_refuses_balance_before_read() {
     let venue = Arc::new(WorkerVenue::new(AccountKind::BalanceAccount, true));
     let daemon = daemon(venue.clone());
-    let held = daemon.position_manager.write().await;
-    let before = held.configured_capital();
+    let before = daemon.position_manager.read().await.configured_capital();
     immediately(daemon.initialize_capital()).await;
-    assert_eq!(held.configured_capital(), before);
+    assert_eq!(daemon.position_manager.read().await.configured_capital(), before);
     assert_eq!(venue.requests(), 0);
-    drop(held);
 
     let venue = Arc::new(WorkerVenue::new(AccountKind::PositionAccount, true));
     let daemon = self::daemon(venue.clone());

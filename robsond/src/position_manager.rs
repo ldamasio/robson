@@ -19,8 +19,17 @@
 //! Shutdown → CancellationToken.cancel() → all detectors exit
 //! ```
 
+// The producers' consumers are 8o's composition (BasisInput) and 8l-7b's
+// journal (EntryDecision); until they land only tests call them.
+#[cfg(feature = "postgres")]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod admission_snapshot;
+#[cfg(feature = "postgres")]
+pub(crate) mod balance_budget;
 #[cfg(test)]
 mod capability_tests;
+#[cfg(feature = "postgres")]
+pub(crate) mod capital_owner;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -252,6 +261,55 @@ pub struct PositionManager<E: ExchangePort + 'static, S: Store + 'static> {
     /// passed by the append path's apply and the startup stream repair.
     #[cfg(feature = "postgres")]
     balance_accounting: Option<crate::balance_accounting::BalanceAccounting>,
+    /// The capital owner's stamp (ADR-0056 step 8l-8c1): the last applied
+    /// balance snapshot's `(month, version)`, held across the engine lock by
+    /// every capital write on a balance account.
+    #[cfg(feature = "postgres")]
+    capital_stamp: std::sync::Mutex<Option<(chrono::NaiveDate, i64)>>,
+    /// A capital observation the price tick's throttle slot asked for, which
+    /// the daemon runs in its own task.
+    #[cfg(feature = "postgres")]
+    capital_observation_due: std::sync::atomic::AtomicBool,
+    /// Test seams (8l-8b1): the balance budget's clock, and a pause between
+    /// the automatic MonthlyHalt's two snapshots.
+    #[cfg(all(test, feature = "postgres"))]
+    balance_clock: std::sync::Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    #[cfg(all(test, feature = "postgres"))]
+    balance_halt_seam: std::sync::Mutex<Option<balance_budget::HaltSeam>>,
+    /// Test seam (8l-8c1): a delay, then an action, between the snapshot's
+    /// symbol lookup and its statements.
+    #[cfg(all(test, feature = "postgres"))]
+    snapshot_symbols_seam: std::sync::Mutex<Option<capital_owner::SymbolsSeam>>,
+}
+
+/// The balance snapshot an admission's risk context came from (ADR-0056 step
+/// 8l-8b1): its month binds the MonthlyHalt confirmation and, in 8l-8c, the
+/// producers. Never present on a position account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BalanceAdmission {
+    /// The producers' value (8l-8c2): present when the snapshot is valid and
+    /// of a bound account.
+    #[cfg(feature = "postgres")]
+    pub(crate) producer: Option<admission_snapshot::AdmissionSnapshot>,
+    pub(crate) month: chrono::NaiveDate,
+    pub(crate) version: i64,
+    pub(crate) generation: u64,
+    /// S₁'s halt basis was exhausted by its own figures.
+    pub(crate) halt_exhausted: bool,
+    /// S₁'s effective basis was corrected below its halt basis.
+    pub(crate) corrected: bool,
+}
+
+/// What the admission path's MonthlyDrawdown latch did (ADR-0056 step 8l-8b1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LatchOutcome {
+    /// MonthlyHalt latched, with the reason recorded on the halt.
+    Latched(String),
+    /// Already in MonthlyHalt: nothing changed.
+    AlreadyHalted,
+    /// A balance account's final snapshot did not confirm it: the denial is
+    /// reclassified as `check`.
+    NotConfirmed { check: String, why: String },
 }
 
 /// Persisted monthly risk state from `monthly_state` table.
@@ -1115,7 +1173,17 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
             #[cfg(feature = "postgres")]
             event_log_tenant_id: None,
             #[cfg(feature = "postgres")]
+            capital_stamp: std::sync::Mutex::new(None),
+            #[cfg(feature = "postgres")]
+            capital_observation_due: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "postgres")]
             balance_accounting: None,
+            #[cfg(all(test, feature = "postgres"))]
+            balance_clock: std::sync::Mutex::new(None),
+            #[cfg(all(test, feature = "postgres"))]
+            balance_halt_seam: std::sync::Mutex::new(None),
+            #[cfg(all(test, feature = "postgres"))]
+            snapshot_symbols_seam: std::sync::Mutex::new(None),
         }
     }
 
@@ -1440,8 +1508,9 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
                 Ok(())
             },
             Err((failed_seq, message)) => {
+                let journal = self.executor.order_journal();
                 if let Some(suspension) =
-                    self.event_streams.suspend(&stream_key, failed_seq, &message)
+                    self.event_streams.suspend(journal.gate(), &stream_key, failed_seq, &message)
                 {
                     error!(
                         %stream_key,
@@ -1450,7 +1519,7 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
                         "Event stream suspended: it takes no more appends in this process, and \
                          admissions are closed until a restart (ADR-0056 step 7)"
                     );
-                    self.executor.order_journal().record_suspension(suspension);
+                    journal.record_suspension(suspension);
                 }
                 Err(DaemonError::EventLog(message))
             },
@@ -2181,45 +2250,47 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
     }
 
     fn pending_approval_to_summary(record: &PendingApprovalRecord) -> PositionSummary {
+        Self::pending_summary(&record.position, &record.proposed)
+    }
+
+    fn pending_summary(position: &Position, proposed: &ProposedTrade) -> PositionSummary {
         // Pending approvals reserve latent risk using proposed entry/quantity and
         // armed position's initial technical stop. If missing, log warning and use
         // zero-risk values.
-        let initial_stop = record
-            .position
+        let initial_stop = position
             .tech_stop_distance
             .as_ref()
             .map(|ts| ts.initial_stop.as_decimal())
             .unwrap_or_else(|| {
                 tracing::warn!(
-                    position_id = %record.position.id,
+                    position_id = %position.id,
                     "Pending approval has no tech_stop_distance; latent risk defaults to zero"
                 );
-                record.proposed.entry_price // fallback: stop at entry → zero
-                                            // risk
+                proposed.entry_price // fallback: stop at entry → zero
+                                     // risk
             });
 
-        let current_stop = if record.position.stop_policy == StopPolicy::ExecutableSpan {
-            record
-                .position
+        let current_stop = if position.stop_policy == StopPolicy::ExecutableSpan {
+            position
                 .initial_executable_stop
                 .map(|stop| stop.as_decimal())
                 .unwrap_or(initial_stop)
         } else {
             initial_stop
         };
-        let cost_priced_latent_risk = (record.position.stop_policy == StopPolicy::ExecutableSpan
-            && record.proposed.planned_risk > Decimal::ZERO)
-            .then_some(record.proposed.planned_risk);
+        let cost_priced_latent_risk = (position.stop_policy == StopPolicy::ExecutableSpan
+            && proposed.planned_risk > Decimal::ZERO)
+            .then_some(proposed.planned_risk);
 
         PositionSummary {
-            position_id: record.position.id,
-            symbol: record.proposed.symbol.clone(),
-            side: record.proposed.side.clone(),
-            notional_value: record.proposed.notional_value,
-            initial_margin: record.proposed.initial_margin,
+            position_id: position.id,
+            symbol: proposed.symbol.clone(),
+            side: proposed.side.clone(),
+            notional_value: proposed.notional_value,
+            initial_margin: proposed.initial_margin,
             unrealized_pnl: Decimal::ZERO,
-            entry_price: record.proposed.entry_price,
-            quantity: record.proposed.quantity,
+            entry_price: proposed.entry_price,
+            quantity: proposed.quantity,
             current_stop,
             cost_priced_latent_risk,
         }
@@ -2295,6 +2366,23 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
     /// snapshot exactly; with them, admission is a conservative strict
     /// superset by design.
     async fn build_risk_context(&self) -> DaemonResult<RiskContext> {
+        Ok(self.build_admission_context().await?.0)
+    }
+
+    /// The admission's risk context and, on a balance account, the snapshot
+    /// it came from (ADR-0056 step 8l-8b1): a balance account reads only its
+    /// balance snapshot.
+    async fn build_admission_context(
+        &self,
+    ) -> DaemonResult<(RiskContext, Option<BalanceAdmission>)> {
+        #[cfg(feature = "postgres")]
+        if let Some(accounting) = self.balance_accounting.clone() {
+            return self.balance_risk_context(&accounting).await;
+        }
+        Ok((self.build_position_risk_context().await?, None))
+    }
+
+    async fn build_position_risk_context(&self) -> DaemonResult<RiskContext> {
         let now = chrono::Utc::now();
         let (budget, active_positions, resolved_risk, latent_risk_failures) =
             self.canonical_budget_snapshot_with_positions(now).await?;
@@ -3372,8 +3460,17 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
         // change cannot move a live stop.
         let stop_buffer_bps_at_arm = risk_config.stop_buffer_bps();
 
-        // Update engine with operator-supplied capital before any sizing.
-        {
+        // Update engine with operator-supplied capital before any sizing. On
+        // a balance account the capital owner keeps the engine's capital
+        // (ADR-0056 step 8l-8c1): an arm never writes a basis.
+        #[cfg(feature = "postgres")]
+        let balance_owned = self.balance_accounting.is_some();
+        #[cfg(not(feature = "postgres"))]
+        let balance_owned = false;
+        if balance_owned {
+            #[cfg(feature = "postgres")]
+            self.apply_arm_config_keeping_capital(risk_config);
+        } else {
             let mut engine = self.engine.lock().unwrap();
             let capital = risk_config.capital();
             let risk_pct = risk_config.risk_per_trade_pct();
@@ -3632,6 +3729,41 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
     /// Follow-up required: Entering positions cannot be cancelled yet (exchange
     /// cancel-order logic not implemented). They will remain in Entering state
     /// until the order fills or the exchange session expires.
+    /// The admission path's MonthlyDrawdown latch: on a balance account only
+    /// a final snapshot of the decision's month, exhausted on the halt basis,
+    /// latches it (ADR-0056 step 8l-8b1); elsewhere as before.
+    async fn latch_monthly_drawdown(
+        &self,
+        admission: Option<BalanceAdmission>,
+        reason: String,
+    ) -> LatchOutcome {
+        #[cfg(feature = "postgres")]
+        if let Some(accounting) = self.balance_accounting.clone() {
+            return self.latch_balance_halt(&accounting, admission, reason).await;
+        }
+        let _ = admission;
+        match self.circuit_breaker.trigger_halt(reason.clone()).await {
+            Some(()) => LatchOutcome::Latched(reason),
+            None => LatchOutcome::AlreadyHalted,
+        }
+    }
+
+    /// A MonthlyDrawdown denial a balance account's final snapshot did not
+    /// confirm (8l-8b1): the recorded denial takes the classification
+    /// (`budget_closed_by_correction` or `halt_not_confirmed`), audited as a
+    /// reclassification of the risk check's own `denied` transition.
+    async fn reclassify_denial(&self, query: &mut ExecutionQuery, check: &str, why: String) {
+        if let QueryState::Denied { reason, .. } = &query.state {
+            query.state = QueryState::Denied {
+                check: check.to_string(),
+                reason: format!("{reason}; {why}"),
+            };
+            if let Err(error) = self.record_query_transition(query, "denial_reclassified").await {
+                warn!(%error, query_id = %query.id, "the denial's reclassification was not recorded");
+            }
+        }
+    }
+
     pub async fn trigger_monthly_halt(&self, reason: String) -> DaemonResult<Vec<PositionId>> {
         warn!(%reason, "MonthlyHalt triggered — closing all positions");
 
@@ -3675,6 +3807,12 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
         // Skip if already halted
         if self.circuit_breaker.blocks_new_entries().await {
             return false;
+        }
+        // ADR-0056 step 8l-8b1: a balance account's halt reads its balance
+        // snapshot on the halt basis, never the position-account budget.
+        #[cfg(feature = "postgres")]
+        if let Some(accounting) = self.balance_accounting.clone() {
+            return self.evaluate_balance_halt(&accounting).await;
         }
 
         let (snapshot, local_risk_open, _, latent_risk_failures) = match self
@@ -4504,7 +4642,7 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
         // Denial (CheckRiskError::Denied) is a governed outcome — return Ok(()).
         // InvalidState (CheckRiskError::InvalidState) is an operational error —
         // propagate.
-        let risk_context = match self.build_risk_context().await {
+        let (risk_context, admission) = match self.build_admission_context().await {
             Ok(ctx) => ctx,
             Err(e) => {
                 let err_str = format!("{}", e);
@@ -4557,11 +4695,22 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
                 //    MonthlyHalt is already set, no new entries can proceed
                 //    (circuit_breaker.blocks_new_entries() == true).
                 // 3. Close all open positions via panic_close_all().
-                if let QueryState::Denied { ref check, ref reason } = query.state {
-                    if check == "monthly_drawdown" {
-                        let reason_str = reason.clone();
-                        if let Some(()) =
-                            self.circuit_breaker.trigger_halt(reason_str.clone()).await
+                let drawdown = match &query.state {
+                    QueryState::Denied { check, reason } if check == "monthly_drawdown" => {
+                        Some(reason.clone())
+                    },
+                    _ => None,
+                };
+                if let Some(reason_str) = drawdown {
+                    let latched = match self.latch_monthly_drawdown(admission, reason_str).await {
+                        LatchOutcome::Latched(reason) => Some(reason),
+                        LatchOutcome::AlreadyHalted => None,
+                        LatchOutcome::NotConfirmed { check, why } => {
+                            self.reclassify_denial(&mut query, &check, why).await;
+                            None
+                        },
+                    };
+                    if let Some(reason_str) = latched {
                         {
                             warn!(
                                 %position_id,
@@ -4827,7 +4976,23 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
             return Err(err);
         }
 
-        let risk_context = self.build_risk_context().await?;
+        // ADR-0056 step 8l-8b1: a refusal here (the withdrawal fence, the
+        // correction closure, a snapshot error) comes after the approval left
+        // the queue, so it is recorded and the detector re-armed, never lost.
+        let (risk_context, admission) = match self.build_admission_context().await {
+            Ok(context) => context,
+            Err(error) => {
+                record.query.fail(error.to_string(), "awaiting_approval".to_string());
+                self.record_query_failure(&record.query).await?;
+                self.rearm_detector_after_governed_block(
+                    current_position.id,
+                    &current_position,
+                    "admission refused at approval",
+                )
+                .await;
+                return Err(error);
+            },
+        };
         if let Err(error) = self
             .validate_entry_quantity_for_exchange(&current_position.symbol, &record.proposed)
             .await
@@ -4857,11 +5022,22 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
                 //    MonthlyHalt is already set, no new entries can proceed
                 //    (circuit_breaker.blocks_new_entries() == true).
                 // 3. Close all open positions via panic_close_all().
-                if let QueryState::Denied { ref check, ref reason } = record.query.state {
-                    if check == "monthly_drawdown" {
-                        let reason_str = reason.clone();
-                        if let Some(()) =
-                            self.circuit_breaker.trigger_halt(reason_str.clone()).await
+                let drawdown = match &record.query.state {
+                    QueryState::Denied { check, reason } if check == "monthly_drawdown" => {
+                        Some(reason.clone())
+                    },
+                    _ => None,
+                };
+                if let Some(reason_str) = drawdown {
+                    let latched = match self.latch_monthly_drawdown(admission, reason_str).await {
+                        LatchOutcome::Latched(reason) => Some(reason),
+                        LatchOutcome::AlreadyHalted => None,
+                        LatchOutcome::NotConfirmed { check, why } => {
+                            self.reclassify_denial(&mut record.query, &check, why).await;
+                            None
+                        },
+                    };
+                    if let Some(reason_str) = latched {
                         {
                             warn!(
                                 query_id = %query_id,
@@ -5451,6 +5627,16 @@ impl<E: ExchangePort + 'static, S: Store + 'static> PositionManager<E, S> {
             }
         };
         if should_refresh_peak {
+            // On a balance account the slot asks for a capital observation
+            // (ADR-0056 step 8l-8c1), run in its own task; no peak exists
+            // there and the legacy budget reader is never called.
+            #[cfg(feature = "postgres")]
+            if self.balance_accounting.is_some() {
+                self.request_capital_observation();
+            } else {
+                self.canonical_budget_snapshot(chrono::Utc::now()).await?;
+            }
+            #[cfg(not(feature = "postgres"))]
             self.canonical_budget_snapshot(chrono::Utc::now()).await?;
         }
         crate::metrics::CYCLES.with_label_values(&["success"]).inc();
@@ -13817,8 +14003,8 @@ mod tests {
     // =========================================================================
 
     /// Helper: save a closed position with realized PnL in the current month.
-    async fn save_closed_position_with_pnl(
-        manager: &Arc<PositionManager<StubExchange, MemoryStore>>,
+    pub(super) async fn save_closed_position_with_pnl(
+        manager: &PositionManager<StubExchange, MemoryStore>,
         realized_pnl: Decimal,
     ) -> Position {
         save_closed_position_with_pnl_and_reason(
@@ -13830,7 +14016,7 @@ mod tests {
     }
 
     async fn save_closed_position_with_pnl_and_reason(
-        manager: &Arc<PositionManager<StubExchange, MemoryStore>>,
+        manager: &PositionManager<StubExchange, MemoryStore>,
         realized_pnl: Decimal,
         exit_reason: robson_domain::ExitReason,
     ) -> Position {

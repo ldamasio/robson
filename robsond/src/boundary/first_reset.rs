@@ -38,16 +38,24 @@ use robson_eventlog::{
     append::append_event_tx, certificate::Participating, ActorType, EventEnvelope, EventLogError,
 };
 use robson_exec::order_journal::OrderJournal;
-use robson_projector::{apply::apply_first_boundary_reset_on, error::ProjectionError};
+use robson_projector::{
+    apply::{apply_first_boundary_reset_on, GuardedWrite},
+    error::ProjectionError,
+};
 use rust_decimal::Decimal;
 use sqlx::{postgres::PgRow, PgPool, Postgres, Row as _, Transaction};
 use tracing::Instrument as _;
 use uuid::Uuid;
 
-use super::{begin, bounded, io, reset_command_id, Failure, ENVELOPE};
+// The test-only standalone first reset (C-3a §3.2) names these.
+#[cfg(test)]
+use super::reset_command_id;
+use super::{begin, bounded, io, Failure, ENVELOPE};
+#[cfg(test)]
+use crate::event_streams::MONTH_STREAM_PREFIX;
 use crate::{
-    balance_accounting::BalanceAccounting,
-    event_streams::{EventStreams, MONTH_STREAM_PREFIX},
+    balance_accounting::{AccountingRefusal, BalanceAccounting},
+    event_streams::EventStreams,
     ledger_connection::LedgerConnection,
     operation_observation::{job, Job},
     venue_ledger_store::{
@@ -68,7 +76,9 @@ const GUARD: &str = concat!(
             l.anchor_id, l.anchor_as_of, l.quote_b, l.downside_total, l.d_fills, l.d_flows, l.d_legs,
             d.fills AS observed_fills, d.flows AS observed_flows, d.legs AS observed_legs,
             (SELECT m.boundary_reset_at FROM public.monthly_state m
-             WHERE (m.year, m.month) = ($4, $5)) AS month_reset_at
+             WHERE (m.year, m.month) = ($4, $5)) AS month_reset_at,
+            NOT EXISTS (SELECT 1 FROM public.stream_suspensions u
+             WHERE u.tenant_id = $1 AND u.stream_key = $6 AND u.cleared_at IS NULL) AS unsuspended
      FROM locked l CROSS JOIN boundary_digest d",
 );
 
@@ -138,6 +148,9 @@ pub(crate) enum Refusal {
 }
 
 /// What a call found and did, under the month's stream lock.
+/// Test-only with [`first_reset`] (C-3a §3.2): production composes
+/// `publication::publish`.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
     /// No reset is owed yet: no snapshot row, or one pending or reopened
@@ -151,6 +164,7 @@ pub(crate) enum Outcome {
     Reflected,
 }
 
+#[cfg(test)]
 impl Outcome {
     /// The month's first reset is applied: the later breaker reconciliation
     /// and broadcast read this, whichever path applied it.
@@ -261,6 +275,8 @@ pub(crate) struct GuardRow {
     pub(crate) stored: Option<(i64, i64, i64)>,
     pub(crate) observed: (i64, i64, i64),
     pub(crate) month_reset_at: Option<DateTime<Utc>>,
+    /// C-3 §1.7's S: no open durable suspension of the month's stream.
+    pub(crate) unsuspended: bool,
 }
 
 impl GuardRow {
@@ -285,6 +301,7 @@ impl GuardRow {
                 row.try_get("observed_legs")?,
             ),
             month_reset_at: row.try_get("month_reset_at")?,
+            unsuspended: row.try_get("unsuspended")?,
         })
     }
 }
@@ -361,7 +378,9 @@ pub(crate) fn qualify_cash(approved: &Approved, cash: &CashState) -> Result<(), 
 /// Month `month`'s first reset, appended, healed or found carried, under its
 /// stream lock; `assets` are the venue rules' exact commission assets, as
 /// `E(B)` takes them. `now` is the reset's timestamp, kept to the
-/// microsecond the database stores.
+/// microsecond the database stores. Test-only (C-3a §3.2): production
+/// composes `publication::publish`, which appends and applies this reset.
+#[cfg(test)]
 pub(crate) async fn first_reset(
     pool: &PgPool,
     accounting: &BalanceAccounting,
@@ -409,7 +428,7 @@ pub(crate) async fn first_reset(
 }
 
 /// B, the first instant of `month`.
-fn boundary(month: NaiveDate) -> Result<DateTime<Utc>, Refusal> {
+pub(crate) fn boundary(month: NaiveDate) -> Result<DateTime<Utc>, Refusal> {
     let first = month.with_day(1) == Some(month);
     first
         .then(|| month.and_time(NaiveTime::MIN).and_utc())
@@ -470,7 +489,12 @@ async fn append_transaction(
 ) -> Result<Uuid, Failure> {
     let mut held = LedgerConnection::new(pool.acquire().await?);
     let (mut tx, key) = begin(&mut held).await?;
-    accounting.advance_participating(&mut tx, &key).await?;
+    // A certified month has its accounting row (the cutover wrote it):
+    // without it the step would serialize nothing.
+    accounting
+        .advance_participating(&mut tx, &key)
+        .await?
+        .ok_or(AccountingRefusal::NoAccountingRow)?;
     let decided = guarded_append(&mut tx, &key, accounting, reset).await?;
     match decided {
         Ok(_) => tx.commit().instrument(io(3)).await?,
@@ -499,10 +523,15 @@ async fn guarded_append(
         .bind(reset.month)
         .bind(year as i16)
         .bind(number as i16)
+        .bind(reset.stream)
         .fetch_all(&mut **tx)
         .instrument(io(1))
         .await?;
     let rows = rows.iter().map(GuardRow::decode).collect::<Result<Vec<_>, _>>()?;
+    if rows.iter().any(|row| !row.unsuspended) {
+        // C-3 §1.7: another process's durable suspension, after the step.
+        return Ok(Err(Refusal::Suspended(reset.stream.to_string())));
+    }
     let approved = match qualify_guard(&rows, reset.revision) {
         Ok(approved) => approved,
         Err(refusal) => return Ok(Err(refusal)),
@@ -578,10 +607,11 @@ pub(crate) async fn apply(
         let written =
             apply_first_boundary_reset_on(held.connection(), &envelope, accounting).await?;
         held.finished = true;
-        Ok::<_, Failure>(if written {
-            Ok(())
-        } else {
-            Err(Refusal::Foreign)
+        Ok::<_, Failure>(match written {
+            GuardedWrite::Written => Ok(()),
+            GuardedWrite::ResetLanded => Err(Refusal::Foreign),
+            // C-3 §1.7: a durable suspension is never another writer's reset.
+            GuardedWrite::Suspended => Err(Refusal::Suspended(stream.to_string())),
         })
     };
     match job(Job::BoundaryApply, bounded(work)).await {
@@ -601,7 +631,8 @@ pub(crate) async fn apply(
                 }
                 return Err(message.into());
             }
-            if let Some(suspension) = streams.suspend(stream, failed_seq, &message) {
+            if let Some(suspension) = streams.suspend(journal.gate(), stream, failed_seq, &message)
+            {
                 // The journal's retry loop writes it, uncounted, as 8p-2's.
                 io(7).in_scope(|| {});
                 journal.record_suspension(suspension);
@@ -625,4 +656,4 @@ fn apply_may_have_committed(error: &(dyn std::error::Error + 'static)) -> bool {
 
 #[cfg(test)]
 #[path = "first_reset_tests.rs"]
-mod tests;
+pub(in crate::boundary) mod tests;

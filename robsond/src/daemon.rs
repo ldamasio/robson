@@ -139,12 +139,15 @@ pub struct Daemon<E: Venue + 'static, S: Store + 'static> {
     #[cfg(feature = "postgres")]
     spot_reads: tokio::sync::watch::Sender<Option<crate::venue_clock_owner::reads::SpotReads>>,
     /// The cutover certificate's venue evidence on a cutover-mode start's
-    /// reads (8m-7, PLAN §6.1): injected only by a fixture; `None` keeps the
-    /// cutover API absent on every production daemon.
+    /// reads (8m-7, PLAN §6.1; C-1b): the sealed Spot selection's production
+    /// builder, or a fixture's in tests; `None` keeps the cutover API absent.
     #[cfg(feature = "postgres")]
     cutover_evidence: Option<CutoverEvidenceBuilder>,
     #[cfg(all(test, feature = "postgres"))]
     cutover_test_api: Option<(GoogleAuthConfig, tokio::sync::watch::Sender<Option<SocketAddr>>)>,
+    /// C-3a's test seams on a non-trading start's boundary poll.
+    #[cfg(all(test, feature = "postgres"))]
+    poll_seams: PollSeams,
     /// Bounds of the two-phase stop.
     stop_timings: StopTimings,
 }
@@ -285,19 +288,75 @@ struct PreparedStart {
     /// (PS-6); `None` on every other start.
     #[cfg(feature = "postgres")]
     reads: Option<crate::venue_clock_owner::reads::SpotReads>,
-    /// A cutover-mode start's certificate service (8m-7), only when evidence
-    /// was injected; `None` on every other start.
+    /// A cutover-mode start's certificate service (8m-7), only when the
+    /// daemon has an evidence builder (C-1b: the sealed Spot selection's);
+    /// `None` on every other start.
     #[cfg(feature = "postgres")]
     certificate: Option<Arc<crate::cutover_certificate::CutoverCertificate>>,
+    /// A non-trading start's boundary poll by its mode (C-3a §1.1); `None`
+    /// on every other start.
+    #[cfg(feature = "postgres")]
+    poll: Option<BoundaryPoll>,
+}
+
+/// A non-trading start's boundary poll by its mode (C-3a §1.1, §1.3, §1.4).
+#[cfg(feature = "postgres")]
+enum BoundaryPoll {
+    /// No certified run: 8p-2's tick, the uncertified month's zero reset.
+    Cutover,
+    /// A certified run: month K's completion, its publication, the breaker
+    /// reconciliation and engine capital, on the start's reads.
+    Ordinary(OrdinaryPoll<crate::venue_clock_owner::reads::SpotReads>),
+}
+
+/// An ordinary poll's process state: its reads, the operated pair as the
+/// commission assets of completion and publication (Root's §7.5), and the
+/// breaker reconciliation, once per process.
+#[cfg(feature = "postgres")]
+pub(crate) struct OrdinaryPoll<R> {
+    reads: R,
+    assets: (String, String, String),
+    reconciliation: crate::boundary::publication::Reconciliation,
+}
+
+#[cfg(feature = "postgres")]
+impl<R> OrdinaryPoll<R> {
+    pub(crate) fn new(reads: R, pair: &Symbol) -> Self {
+        Self {
+            reads,
+            assets: (pair.as_pair(), pair.base().to_string(), pair.quote().to_string()),
+            reconciliation: crate::boundary::publication::Reconciliation::default(),
+        }
+    }
+}
+
+/// C-3a's test seams on a non-trading start's poll: a shorter interval, and
+/// a hook run after its loop exits and before its retirement.
+#[cfg(all(test, feature = "postgres"))]
+#[derive(Default)]
+pub(crate) struct PollSeams {
+    pub(crate) interval: Option<Duration>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) after_loop: Option<
+        Box<
+            dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                + Send
+                + Sync,
+        >,
+    >,
 }
 
 /// The cutover certificate's venue evidence, built on a cutover-mode start's
-/// budgeted reads and its epoch (8m-7). Only a fixture supplies one.
+/// budgeted reads, its epoch, and the accounting context and operated pair
+/// its certificate runs on (8m-7; C-1b §2). Production's is the sealed Spot
+/// selection's; a fixture may supply one in tests.
 #[cfg(feature = "postgres")]
 pub(crate) type CutoverEvidenceBuilder = Arc<
     dyn Fn(
             crate::venue_clock_owner::reads::SpotReads,
             uuid::Uuid,
+            &crate::balance_accounting::BalanceAccounting,
+            &Symbol,
         ) -> Arc<dyn crate::cutover_certificate::CutoverEvidence>
         + Send
         + Sync,
@@ -387,6 +446,30 @@ async fn select_mode(
         return Err(refused("no read-only refusal to label".into()));
     }
     Ok(read)
+}
+
+/// The head of a balance account's tick (C-3a §1.3, §1.4 a to c): the
+/// partitions at a new month, the pending rows, then the month's view:
+/// whether 8p's zero reset is due, whether the month's reset landed, and
+/// whether its snapshot is owed.
+#[cfg(feature = "postgres")]
+async fn tick_head(
+    pool: &sqlx::PgPool,
+    accounting: &crate::balance_accounting::BalanceAccounting,
+    now: DateTime<Utc>,
+    new_month: bool,
+) -> Result<(bool, bool, bool), crate::boundary::Failure> {
+    use tracing::Instrument as _;
+
+    use crate::boundary::io;
+    if new_month {
+        let events = sqlx::query("SELECT create_event_log_partitions(3)").execute(pool);
+        events.instrument(io(1)).await?;
+        let snapshots = sqlx::query("SELECT create_snapshot_partitions(3)").execute(pool);
+        snapshots.instrument(io(1)).await?;
+    }
+    crate::boundary::write_pending(pool, accounting, now).await?;
+    crate::boundary::read_month(pool, accounting, now).await
 }
 
 /// Keep writing what did not land, and publish the journal's gauges.
@@ -497,6 +580,8 @@ impl Daemon<StubExchange, MemoryStore> {
             cutover_evidence: None,
             #[cfg(all(test, feature = "postgres"))]
             cutover_test_api: None,
+            #[cfg(all(test, feature = "postgres"))]
+            poll_seams: PollSeams::default(),
             stop_timings: StopTimings::default(),
         }
     }
@@ -584,6 +669,8 @@ impl Daemon<StubExchange, MemoryStore> {
             cutover_evidence: None,
             #[cfg(all(test, feature = "postgres"))]
             cutover_test_api: None,
+            #[cfg(all(test, feature = "postgres"))]
+            poll_seams: PollSeams::default(),
             stop_timings: StopTimings::default(),
         })
     }
@@ -696,6 +783,8 @@ impl Daemon<StubExchange, MemoryStore> {
             cutover_evidence: None,
             #[cfg(all(test, feature = "postgres"))]
             cutover_test_api: None,
+            #[cfg(all(test, feature = "postgres"))]
+            poll_seams: PollSeams::default(),
             stop_timings: StopTimings::default(),
         }
     }
@@ -782,6 +871,8 @@ impl<E: Venue + 'static> Daemon<E, MemoryStore> {
             cutover_evidence: None,
             #[cfg(all(test, feature = "postgres"))]
             cutover_test_api: None,
+            #[cfg(all(test, feature = "postgres"))]
+            poll_seams: PollSeams::default(),
             stop_timings: StopTimings::default(),
         }
     }
@@ -817,8 +908,16 @@ impl<E: Venue + 'static> Daemon<E, MemoryStore> {
     /// Its journal refuses every batch and its gate every mutation, from
     /// before the journal is shared. Its start inserts a balance account's
     /// epoch, then composes its budget, its TIME owner and its budgeted reads
-    /// (PS-6), and runs neither the trading startup nor its workers.
+    /// (PS-6), and runs neither the trading startup nor its workers. A
+    /// cutover-mode start builds its certificate's evidence with `evidence`
+    /// (C-1b: the sealed selection's production builder); without one the
+    /// cutover API answers 503.
     #[cfg(feature = "postgres")]
+    #[allow(
+        private_interfaces,
+        clippy::too_many_arguments,
+        reason = "called only by the crate's sealed Spot selection"
+    )]
     pub fn non_trading_spot(
         config: Config,
         venue: Arc<E>,
@@ -827,6 +926,7 @@ impl<E: Venue + 'static> Daemon<E, MemoryStore> {
         projection_recovery: Option<Arc<dyn ProjectionRecovery>>,
         pg_pool: Arc<sqlx::PgPool>,
         client: Arc<robson_connectors::BinanceRestClient>,
+        evidence: Option<CutoverEvidenceBuilder>,
     ) -> DaemonResult<Self> {
         if venue.id().as_str() != robson_exec::venue::VenueId::BINANCE_SPOT
             || venue.capabilities().account_kind != robson_exec::venue::AccountKind::BalanceAccount
@@ -839,7 +939,7 @@ impl<E: Venue + 'static> Daemon<E, MemoryStore> {
         let clock = robson_exec::venue_clock::NativeClock::initialize().map_err(|error| {
             DaemonError::Config(format!("Spot non-trading clock refused: {error:?}"))
         })?;
-        let daemon = Self::assemble_with_recovery(
+        let mut daemon = Self::assemble_with_recovery(
             config,
             venue,
             market_data,
@@ -849,6 +949,7 @@ impl<E: Venue + 'static> Daemon<E, MemoryStore> {
             None,
             Some((client, Arc::new(clock))),
         );
+        daemon.cutover_evidence = evidence;
         match daemon.order_journal.gate().read_only() {
             Some(robson_exec::gate::ReadOnlyReason::NonTrading) => Ok(daemon),
             _ => Err(DaemonError::Config("Non-trading refusal not set".into())),
@@ -1028,6 +1129,8 @@ impl<E: Venue + 'static> Daemon<E, MemoryStore> {
             cutover_evidence: None,
             #[cfg(all(test, feature = "postgres"))]
             cutover_test_api: None,
+            #[cfg(all(test, feature = "postgres"))]
+            poll_seams: PollSeams::default(),
             stop_timings: StopTimings::default(),
         }
     }
@@ -1050,6 +1153,13 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
         self.spot_reads.borrow().clone()
     }
 
+    /// The daemon's order journal, for tests outside this module (its gate's
+    /// refusal, its fence).
+    #[cfg(test)]
+    pub(crate) fn order_journal_for_test(&self) -> &Arc<OrderJournal> {
+        &self.order_journal
+    }
+
     /// Where a test sees [`Self::spot_reads`] published and withdrawn: an
     /// event, never a poll.
     #[cfg(all(test, feature = "postgres"))]
@@ -1060,10 +1170,9 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
     }
 
     /// Serve the cutover certificate on a cutover-mode non-trading start, its
-    /// venue evidence built by `build` on that start's reads (8m-7). Only a
-    /// fixture calls this; without it the cutover API stays absent.
-    #[cfg(feature = "postgres")]
-    #[allow(dead_code, reason = "only fixture evidence enables the cutover API")]
+    /// venue evidence built by `build` on that start's reads (8m-7): a test
+    /// fixture's, in place of the sealed selection's production builder.
+    #[cfg(all(test, feature = "postgres"))]
     pub(crate) fn with_cutover_evidence(mut self, build: CutoverEvidenceBuilder) -> Self {
         self.cutover_evidence = Some(build);
         self
@@ -1167,6 +1276,13 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
     /// Best-effort: logs a warning on failure and continues with the
     /// placeholder so the daemon can still start during exchange outages.
     async fn initialize_capital(&self) {
+        // ADR-0056 step 8l-8c1: a balance account's capital is its balance
+        // snapshot's effective basis, never an exchange read; it is read
+        // after the stream repair (`initialize_balance_capital`).
+        #[cfg(feature = "postgres")]
+        if self.position_manager.read().await.balance_accounting().is_some() {
+            return;
+        }
         match crate::api::refresh_capital_from_exchange(&self.exchange, &self.position_manager)
             .await
         {
@@ -1180,6 +1296,23 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
                      Position sizing may be incorrect until the first arm request."
                 );
             },
+        }
+    }
+
+    /// A balance account's engine capital at startup (ADR-0056 step 8l-8c1):
+    /// one snapshot and its sync, once the streams earlier processes left
+    /// suspended are loaded and repaired. Best-effort: an invalid or
+    /// unanswered snapshot leaves the placeholder until the first capital
+    /// observation.
+    #[cfg(feature = "postgres")]
+    async fn initialize_balance_capital(&self) {
+        let manager = self.position_manager.read().await;
+        if let Some(Ok(result)) = manager.observe_balance_capital().await {
+            info!(
+                result = result.label(),
+                capital = %manager.engine_capital(),
+                "Engine capital from the balance snapshot at startup"
+            );
         }
     }
 
@@ -1228,8 +1361,15 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
             prepared = Box::pin(self.prepare_start(&journal, &stop)) => prepared?,
         };
 
+        // A non-trading start's API asks the stop itself when it cannot serve.
+        #[cfg(feature = "postgres")]
+        let stop_asker = stop.clone();
         // The stop runs beside everything below from here on. It cancels the
         // detectors through their token, never through the manager lock.
+        // C-3a §1.2: a non-trading start's boundary poll joins the stop as a
+        // participant; it never registers on any other start.
+        #[cfg(feature = "postgres")]
+        let poll_participant = Arc::new(crate::stop::PollParticipant::new(stop.clone()));
         let mut stopping = {
             let detectors = self.position_manager.read().await.detector_shutdown_token();
             let closing = shutdown.clone();
@@ -1245,6 +1385,7 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
                 prepared_start.marker,
                 prepared_start.clock,
                 prepared_start.certificate.clone(),
+                Some(Arc::clone(&poll_participant)),
                 self.stop_timings,
             ));
             #[cfg(not(feature = "postgres"))]
@@ -1263,35 +1404,52 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
         // refuses every mutation and its client every unbudgeted request. Its
         // reads are published until the stop, which owns its TIME owner and
         // joins the reads' slots, has its result.
-        // 8m-7: a cutover-mode start given fixture evidence also serves its
-        // certificate on the API until the stop's Closing. The stop joins
-        // that worker before the final journal flush.
+        // 8m-6: it serves the API in every mode, so the health probes, the
+        // GETs and F's recovery answer; the route policy refuses the rest by
+        // the gate's read-only reason. 8m-7: a cutover-mode start given its
+        // evidence also serves its certificate until the stop's Closing (the
+        // stop joins that worker before the final journal flush); without it
+        // the certificate routes answer 503.
         #[cfg(feature = "postgres")]
         if let Some(reads) = prepared_start.reads {
             self.spot_reads.send_replace(Some(reads));
-            if let Some(certificate) = prepared_start.certificate {
-                let asked = certificate.stop.clone();
-                let serving = self.start_api_server_until(shutdown.clone(), move |router| {
-                    router.layer(axum::Extension(certificate))
+            let asked = stop_asker.clone();
+            let certificate = prepared_start.certificate;
+            let serving =
+                self.start_api_server_until(shutdown.clone(), move |router| match certificate {
+                    Some(certificate) => router.layer(axum::Extension(certificate)),
+                    None => router,
                 });
-                match unless_stopped(serving, &mut stopping).await {
-                    Ok(Ok(addr)) => info!(%addr, "Cutover API listening"),
-                    // Nothing serves: the stop alone ends the start.
-                    Ok(Err(error)) => {
-                        error!(%error, "Cutover API not served; stopping");
-                        asked.ask_by(tokio::time::Instant::now(), "cutover_api_unavailable");
-                    },
-                    Err(stopped) => {
-                        self.spot_reads.send_replace(None);
-                        let report = stopped.map_err(|error| {
-                            DaemonError::Config(format!("The stop task ended abnormally: {error}"))
-                        })?;
-                        let _ = tokio::time::timeout_at(report.deadline, self.shutdown()).await;
-                        return Ok(());
-                    },
-                }
+            match unless_stopped(serving, &mut stopping).await {
+                Ok(Ok(addr)) => info!(%addr, "Non-trading API listening"),
+                // Nothing serves: the stop alone ends the start.
+                Ok(Err(error)) => {
+                    error!(%error, "Non-trading API not served; stopping");
+                    asked.ask_by(tokio::time::Instant::now(), "api_unavailable");
+                },
+                Err(stopped) => {
+                    self.spot_reads.send_replace(None);
+                    let report = stopped.map_err(|error| {
+                        DaemonError::Config(format!("The stop task ended abnormally: {error}"))
+                    })?;
+                    let _ = tokio::time::timeout_at(report.deadline, self.shutdown()).await;
+                    return Ok(());
+                },
             }
-            let stopped = stopping.await;
+            // C-3a §1.2: the boundary poll, inline, only once registered
+            // before the stop is asked; the stop joins its retirement before
+            // its final flush and marker.
+            let polled = match (prepared_start.poll, poll_participant.register()) {
+                (Some(poll), Some(retiring)) => {
+                    unless_stopped(self.non_trading_poll(&shutdown, poll, retiring), &mut stopping)
+                        .await
+                },
+                _ => Ok(()),
+            };
+            let stopped = match polled {
+                Ok(()) => stopping.await,
+                Err(stopped) => stopped,
+            };
             self.spot_reads.send_replace(None);
             let report = stopped.map_err(|error| {
                 DaemonError::Config(format!("The stop task ended abnormally: {error}"))
@@ -1409,6 +1567,10 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
                 );
             }
         }
+        // 0b. A balance account's capital from its snapshot (ADR-0056 step
+        // 8l-8c1), on the repaired streams.
+        #[cfg(feature = "postgres")]
+        self.initialize_balance_capital().await;
 
         // 1. Rebuild store from event log (crash recovery)
         self.rebuild_store().await?;
@@ -1679,6 +1841,7 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
                 clock: None,
                 reads: None,
                 certificate: None,
+                poll: None,
             });
         };
         let spot = self.exchange.id().as_str() == robson_exec::venue::VenueId::BINANCE_SPOT;
@@ -1730,6 +1893,23 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
             .await?;
             let label = mode.gate_reason().as_str();
             crate::metrics::REFUSED_MUTATIONS.with_label_values(&[label]);
+            // C-3a §1.1 (8m §6.9 step 3): the pending rows of every crossed
+            // boundary, then the durable suspensions into memory, before any
+            // publication, the certificate and the owner's first venue
+            // request. Either failing refuses the start, as `start_up`'s.
+            if let Some((pool, accounting)) = self.boundary_owner().await {
+                let pending =
+                    crate::boundary::write_pending(&pool, &accounting, crate::wall::now());
+                crate::operation_observation::job(
+                    crate::operation_observation::Job::BoundaryTick,
+                    pending,
+                )
+                .await
+                .map_err(|error| DaemonError::MonthBoundaryDeferred {
+                    reason: error.to_string(),
+                })?;
+            }
+            self.position_manager.read().await.load_stream_suspensions().await?;
             // 8m-7: the certificate's context, checked before the owner
             // spawns, so its refusal spawns nothing either.
             let cutover = match &self.cutover_evidence {
@@ -1738,11 +1918,28 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
                 },
                 _ => None,
             };
+            // C-3a §1.1: an ordinary poll's operated pair, refused before the
+            // owner as the certificate's context is.
+            let ordinary = match &mode {
+                crate::cutover_mode::ModeRead::Certified { .. } => {
+                    let refused = |reason: &str| {
+                        DaemonError::Config(format!("Spot boundary poll refused: {reason}"))
+                    };
+                    Some(self.operated_pair().map_err(refused)?)
+                },
+                crate::cutover_mode::ModeRead::Cutover { .. } => None,
+            };
             let (clock, reads) = non_trading_owner(pool, tenant_id, &start, client, clock).await?;
+            let poll = match ordinary {
+                Some(pair) => BoundaryPoll::Ordinary(OrdinaryPoll::new(reads.clone(), &pair)),
+                None => BoundaryPoll::Cutover,
+            };
             // Nothing below can fail: the service is built on the same
-            // streams, journal, gate and epoch the daemon runs on.
+            // streams, journal, gate and epoch the daemon runs on, its
+            // evidence on the same reads, accounting context and pair.
             let certificate = match cutover {
                 Some((build, (accounting, symbol, streams))) => {
+                    let evidence = build(reads.clone(), start.epoch.epoch_id, &accounting, &symbol);
                     let certificate =
                         Arc::new(crate::cutover_certificate::CutoverCertificate::new(
                             (**pool).clone(),
@@ -1751,7 +1948,7 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
                             symbol,
                             Arc::clone(&self.order_journal),
                             streams,
-                            build(reads.clone(), start.epoch.epoch_id),
+                            evidence,
                             stop.clone(),
                         ));
                     Some(certificate)
@@ -1763,6 +1960,7 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
                 clock: Some(clock),
                 reads: Some(reads),
                 certificate,
+                poll: Some(poll),
             });
         }
         let marker: Box<dyn StopMarker> = Box::new(epoch_marker);
@@ -1779,6 +1977,7 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
             clock: None,
             reads: None,
             certificate: None,
+            poll: None,
         })
     }
 
@@ -1826,11 +2025,18 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
         {
             return Err(refused("accounting context out of scope"));
         }
-        let [symbol] = self.config.market_data.symbols.as_slice() else {
-            return Err(refused("not exactly one configured symbol"));
-        };
-        let symbol = Symbol::from_pair(symbol).map_err(|_| refused("unparsable symbol"))?;
+        let symbol = self.operated_pair().map_err(refused)?;
         Ok((accounting, symbol, streams))
+    }
+
+    /// The one operated pair (8m-7's rule, C-3a §1.1): exactly one configured
+    /// symbol, parsed.
+    #[cfg(feature = "postgres")]
+    fn operated_pair(&self) -> Result<Symbol, &'static str> {
+        let [symbol] = self.config.market_data.symbols.as_slice() else {
+            return Err("not exactly one configured symbol");
+        };
+        Symbol::from_pair(symbol).map_err(|_| "unparsable symbol")
     }
 
     /// ADR-0056 step 8p-2: a balance account's boundary poll (8p PLAN-r3
@@ -1844,23 +2050,14 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
         let Some((pool, accounting)) = self.boundary_owner().await else {
             return Ok(false);
         };
-        use tracing::Instrument as _;
-
-        use crate::{boundary::io, operation_observation::Job};
+        use crate::operation_observation::Job;
         let current_month = (now.year(), now.month());
         let new_month = *self.last_month_check.read().await != current_month;
         // 8p-O: every statement of the tick but the zero reset's (its own
         // operations) counts under the tick's root.
         let ticked = crate::operation_observation::job(Job::BoundaryTick, async {
-            if new_month {
-                let events = sqlx::query("SELECT create_event_log_partitions(3)").execute(&*pool);
-                events.instrument(io(1)).await?;
-                let snapshots = sqlx::query("SELECT create_snapshot_partitions(3)").execute(&*pool);
-                snapshots.instrument(io(1)).await?;
-            }
-            crate::boundary::write_pending(&pool, &accounting, now).await?;
             let (zero_due, mut landed, owed) =
-                crate::boundary::read_month(&*pool, &accounting, now).await?;
+                tick_head(&pool, &accounting, now, new_month).await?;
             if zero_due {
                 let manager = self.position_manager.read().await;
                 let (streams, journal) = (manager.event_streams(), &self.order_journal);
@@ -1895,6 +2092,155 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
     #[cfg(not(feature = "postgres"))]
     async fn boundary_tick(&self, _now: DateTime<Utc>) -> DaemonResult<bool> {
         Ok(false)
+    }
+
+    /// C-3a §1.4: a certified balance account's ordinary tick, one
+    /// `boundary_tick` root. Month K is `now`'s, B its first instant: (a)
+    /// the partitions at a new month, (b) the pending rows, (c) the month's
+    /// view, whose zero reset is never due here; (d) when K is owed and
+    /// `now` ≥ B + 60 s, K's completion on the poll's reads (its own root);
+    /// (e) K's publication (its own root: the reset or recalibration append
+    /// and apply, and their confirmation views); (f) the breaker
+    /// reconciliation and its one broadcast; (g) engine capital, on every
+    /// tick, whatever (a) to (f) returned; (h) the gauges. A refusal or error
+    /// at (a) to (c) skips to (g); at (d) it is kept and (e) still runs; at
+    /// (e) it skips (f). The first kept error is the tick's, after (g).
+    #[cfg(feature = "postgres")]
+    async fn ordinary_tick<R: crate::boundary::tick::CompleteCurrent>(
+        &self,
+        now: DateTime<Utc>,
+        poll: &OrdinaryPoll<R>,
+    ) -> DaemonResult<bool> {
+        use crate::{
+            boundary::publication::{publish, sync_engine_capital},
+            operation_observation::{job, Job},
+            venue_ledger_store::settlement::CommissionAssets,
+        };
+        let Some((pool, accounting)) = self.boundary_owner().await else {
+            return Ok(false);
+        };
+        let month = now.date_naive().with_day(1).expect("every month has a first day");
+        let b = month.and_time(chrono::NaiveTime::MIN).and_utc();
+        let current_month = (now.year(), now.month());
+        let new_month = *self.last_month_check.read().await != current_month;
+        let (symbol, base, quote) = &poll.assets;
+        let assets = [CommissionAssets { symbol, base, quote }];
+        let gate = self.order_journal.gate();
+        let ticked = job(Job::BoundaryTick, async {
+            let mut kept: Option<crate::boundary::Failure> = None;
+            let mut state = (false, false, false, false);
+            match tick_head(&pool, &accounting, now, new_month).await {
+                Err(error) => kept = Some(error),
+                Ok((_, landed, owed)) => {
+                    state = (landed, owed, false, false);
+                    if owed && now >= b + chrono::TimeDelta::seconds(60) {
+                        let completion =
+                            poll.reads.complete_current(&pool, &accounting, gate, month, &assets);
+                        match Box::pin(completion).await {
+                            Ok(_) => state.2 = true,
+                            Err(error) => kept = Some(error),
+                        }
+                    }
+                    let streams = self.position_manager.read().await.shared_event_streams();
+                    let journal = &self.order_journal;
+                    let publication = Box::pin(publish(
+                        &pool,
+                        &accounting,
+                        &streams,
+                        journal,
+                        month,
+                        now,
+                        &assets,
+                    ));
+                    match job(Job::BoundaryPublication, publication).await {
+                        Ok(publication) => {
+                            state.3 = publication.outcome.applied();
+                            let breaker = self.position_manager.read().await.circuit_breaker();
+                            let reconciled =
+                                poll.reconciliation.reconcile(&breaker, month, now, &publication);
+                            if let Some(event) = reconciled.await {
+                                info!(
+                                    year = now.year(),
+                                    month = now.month(),
+                                    "Month boundary published"
+                                );
+                                self.event_bus.send(event);
+                            }
+                        },
+                        Err(error) => {
+                            kept.get_or_insert(error);
+                        },
+                    }
+                },
+            }
+            // (g): every tick; a failed observation is logged by its owner.
+            {
+                let manager = self.position_manager.read().await;
+                let _ = Box::pin(sync_engine_capital(&manager)).await;
+            }
+            match kept {
+                Some(error) => Err(error),
+                None => Ok(state),
+            }
+        });
+        let (landed, owed, completed, applied) = ticked.await.map_err(|error| {
+            if new_month {
+                self.month_boundary_pending.set(1.0);
+            }
+            DaemonError::MonthBoundaryDeferred { reason: error.to_string() }
+        })?;
+        self.month_boundary_pending.set(if landed || applied { 0.0 } else { 1.0 });
+        crate::metrics::BOUNDARY_SNAPSHOT_PENDING
+            .with_label_values(&[accounting.venue.as_str()])
+            .set(if owed && !completed { 1.0 } else { 0.0 });
+        *self.last_month_check.write().await = current_month;
+        Ok(new_month)
+    }
+
+    /// C-3a §1.2: a non-trading start's boundary poll, inline, until the
+    /// stop's Closing: its first tick at once, then every 60 s, missed ticks
+    /// skipped. The stop's cancellation ends the wait or drops the tick in
+    /// flight, whose connections are retired raw. Its guard drops only after
+    /// the loop has exited: the stop joins that before its final flush and
+    /// marker, so every suspension a tick enqueued is flushed first.
+    #[cfg(feature = "postgres")]
+    async fn non_trading_poll(
+        &self,
+        shutdown: &tokio_util::sync::CancellationToken,
+        poll: BoundaryPoll,
+        retiring: crate::stop::Retiring,
+    ) {
+        #[cfg(not(test))]
+        let every = Duration::from_secs(60);
+        #[cfg(test)]
+        let every = self.poll_seams.interval.unwrap_or(Duration::from_secs(60));
+        let mut interval = tokio::time::interval(every);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Each tick is boxed: its future is large, and the poll runs inline
+        // in `run_until`'s.
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                ticked = Box::pin(async {
+                    interval.tick().await;
+                    let now = crate::wall::now();
+                    match &poll {
+                        BoundaryPoll::Cutover => self.boundary_tick(now).await,
+                        BoundaryPoll::Ordinary(ordinary) => self.ordinary_tick(now, ordinary).await,
+                    }
+                }) => {
+                    if let Err(e) = ticked {
+                        error!(error = %e, "Month boundary check failed");
+                    }
+                },
+            }
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.poll_seams.after_loop {
+            hook().await;
+        }
+        drop(retiring);
     }
 
     async fn poll_month_boundary(&self, now: DateTime<Utc>) -> DaemonResult<bool> {
@@ -2894,7 +3240,19 @@ impl<E: Venue + 'static, S: Store + 'static> Daemon<E, S> {
 
             DaemonEvent::MarketData(data) => {
                 let manager = self.position_manager.read().await;
-                manager.process_market_data(data).await?;
+                let processed = manager.process_market_data(data).await;
+                // ADR-0056 step 8l-8c1: the capital observation the tick's
+                // throttle slot asked for, in its own task (one snapshot),
+                // never inside the tick's exit work.
+                #[cfg(feature = "postgres")]
+                if manager.take_capital_observation_due() {
+                    let position_manager = Arc::clone(&self.position_manager);
+                    tokio::spawn(async move {
+                        position_manager.read().await.observe_balance_capital().await;
+                    });
+                }
+                drop(manager);
+                processed?;
             },
 
             DaemonEvent::OrderFill(fill) => {
@@ -6050,6 +6408,10 @@ mod account_worker_tests;
 
 #[cfg(all(test, feature = "postgres"))]
 mod boundary_tests;
+
+#[cfg(all(test, feature = "postgres"))]
+#[path = "daemon/ordinary_tick_tests.rs"]
+mod ordinary_tick_tests;
 
 #[cfg(all(test, feature = "postgres"))]
 #[path = "daemon_non_trading_pg_tests.rs"]

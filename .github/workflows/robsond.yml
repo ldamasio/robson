@@ -171,6 +171,18 @@ jobs:
           DATABASE_URL: postgresql://postgres:postgres@localhost:5432/robson_migration_ci
         run: cargo test -p robsond --features postgres,crash-points --test crash_harness --no-fail-fast -- --include-ignored --test-threads=2
 
+      # ADR-0056 step 8l-7b: the pending-evidence owner binds only under the
+      # crash-points test feature until 8j-2 binds it in production, so the
+      # authorized path of a Spot entry (its lifecycle, the cohort handoff)
+      # runs only here; the production feature set still excludes it (above).
+      - name: Run the crash-points journal suites
+        timeout-minutes: 15
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/robson_migration_ci
+        run: |
+          cargo test -p robson-exec --features crash-points --lib --no-fail-fast -- --test-threads=4
+          cargo test -p robsond --features postgres,crash-points --test order_journal_pg --no-fail-fast -- --include-ignored --test-threads=4
+
       # robson-testkit (fakes, stubs, the conformance suite) is test support:
       # only dev-dependency edges may reach it, under any target or feature
       # (ADR-0056 step 8, 8d plan §5.4). The earlier steps run cargo unlocked,

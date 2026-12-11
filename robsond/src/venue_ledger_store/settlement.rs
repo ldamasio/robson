@@ -18,8 +18,19 @@ use uuid::Uuid;
 
 use super::backend;
 
-/// The statement; `settlement.sql` documents its parameters and rules.
+/// The statement; `settlement.sql` documents its parameters and rules. Its
+/// proven-unsent exclusion is the empty literal [`PROVEN_UNSENT_MARKER`], so
+/// every consumer embedding this text keeps its own binds (8l-8a2).
 pub const SETTLEMENT_BARRIER: &str = include_str!("settlement.sql");
+
+/// The empty exclusion in [`SETTLEMENT_BARRIER`] that only the balance
+/// snapshot's copy replaces with its `$8` (DESIGN-r6 D3').
+pub const PROVEN_UNSENT_MARKER: &str = "ARRAY[]::uuid[] /*proven_unsent*/";
+
+/// The balance snapshot's barrier: [`SETTLEMENT_BARRIER`] with `$8::uuid[]`,
+/// the intents this process proved unsent, in place of the empty marker.
+pub static SETTLEMENT_EXCLUDING: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| SETTLEMENT_BARRIER.replacen(PROVEN_UNSENT_MARKER, "$8::uuid[]", 1));
 
 /// The commission asset a symbol's fills carry under fee policy `base`
 /// (SD2): a buy pays in `base`, a sell in `quote`. From the venue's rules;
@@ -90,18 +101,42 @@ pub async fn read_settlement(
     connection: &mut PgConnection,
     query: &SettlementQuery<'_>,
 ) -> Result<SettlementBarrier, LedgerError> {
+    read(connection, query, None).await
+}
+
+/// [`read_settlement`] for the balance snapshot (8l-8a2): an unrowed intent
+/// whose id is in `proven_unsent` is neither unsettled nor a life. Only an
+/// intent with no `venue_orders` row is ever excluded.
+pub async fn read_settlement_excluding(
+    connection: &mut PgConnection,
+    query: &SettlementQuery<'_>,
+    proven_unsent: &[Uuid],
+) -> Result<SettlementBarrier, LedgerError> {
+    read(connection, query, Some(proven_unsent)).await
+}
+
+async fn read(
+    connection: &mut PgConnection,
+    query: &SettlementQuery<'_>,
+    proven_unsent: Option<&[Uuid]>,
+) -> Result<SettlementBarrier, LedgerError> {
     let [symbols, bases, quotes] = assets(query)?;
-    let row = sqlx::query(SETTLEMENT_BARRIER)
+    let statement = match proven_unsent {
+        None => SETTLEMENT_BARRIER,
+        Some(_) => SETTLEMENT_EXCLUDING.as_str(),
+    };
+    let mut bound = sqlx::query(statement)
         .bind(query.tenant_id)
         .bind(query.venue.as_str())
         .bind(query.month)
         .bind(query.now)
         .bind(&symbols)
         .bind(&bases)
-        .bind(&quotes)
-        .fetch_one(connection)
-        .await
-        .map_err(backend)?;
+        .bind(&quotes);
+    if let Some(ids) = proven_unsent {
+        bound = bound.bind(ids.to_vec());
+    }
+    let row = bound.fetch_one(connection).await.map_err(backend)?;
     // An unknown venue has no ledger to be settled by.
     if !row.try_get::<bool, _>("venue_known").map_err(backend)? {
         return Err(LedgerError::NoAccountingRow);

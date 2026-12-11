@@ -21,6 +21,15 @@ mod entry_fee;
 pub mod leg_facts;
 mod orders;
 pub mod settlement;
+// ADR-0056 step 8l-6b: the realized net of a cohort month.
+pub mod trade_accounting;
+pub mod valuation;
+// ADR-0056 step 8l-6c: the dust close writer.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "8j's close path calls the writer")
+)]
+pub(crate) mod dust;
 mod trades;
 
 #[cfg(all(test, feature = "crash-points"))]
