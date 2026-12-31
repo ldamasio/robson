@@ -2,7 +2,7 @@
 -- and C10's previous basis, as one statement of a REPEATABLE READ, READ ONLY transaction; it only reads. $1 tenant,
 -- $2 venue, $3 this process's epoch, $4 the terminal last event types of a position stream. The month is the
 -- statement's UTC month; every value a check compares is returned with its verdict.
-WITH m AS (
+WITH RECURSIVE m AS (
     SELECT d::DATE AS month, d AT TIME ZONE 'UTC' AS since, (d + INTERVAL '1 month') AT TIME ZONE 'UTC' AS until
     FROM date_trunc('month', now() AT TIME ZONE 'UTC') AS d),
 epochs AS (
@@ -13,10 +13,20 @@ parts AS (
     SELECT substring(b FROM 'FROM \(''([^'']+)''\)')::TIMESTAMPTZ AS lo, substring(b FROM 'TO \(''([^'']+)''\)')::TIMESTAMPTZ AS hi
     FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid, pg_get_expr(c.relpartbound, c.oid) AS b
     WHERE i.inhparent = 'public.event_log'::REGCLASS),
--- The last event of each of the tenant's position streams (C9b).
+-- The last event of each of the tenant's position streams (C9b). The log holds thousands of events per stream, so
+-- the keys are walked one index probe at a time: sorting every event outran the read's statement bound.
+-- The 'p' and 'q' bounds hold every 'position:' key and stop each probe there: LIKE alone does not bound the index.
+keys AS (
+    (SELECT stream_key FROM public.event_log
+        WHERE stream_key >= 'p' AND stream_key < 'q' AND stream_key LIKE 'position:%' ORDER BY stream_key LIMIT 1)
+    UNION ALL
+    SELECT n.stream_key FROM keys k CROSS JOIN LATERAL (
+        SELECT stream_key FROM public.event_log
+        WHERE stream_key > k.stream_key AND stream_key < 'q' AND stream_key LIKE 'position:%' ORDER BY stream_key LIMIT 1) n),
 streams AS (
-    SELECT DISTINCT ON (stream_key) stream_key, event_type FROM public.event_log
-    WHERE tenant_id = $1 AND stream_key LIKE 'position:%' ORDER BY stream_key, seq DESC),
+    SELECT k.stream_key, e.event_type FROM keys k CROSS JOIN LATERAL (
+        SELECT event_type FROM public.event_log
+        WHERE stream_key = k.stream_key AND tenant_id = $1 ORDER BY seq DESC LIMIT 1) e),
 -- The capital field of the month's latest reset or recalibration, whoever appended it (C9c).
 latest AS (
     SELECT CASE e.event_type WHEN 'month_boundary_reset' THEN e.payload ->> 'capital_base'
@@ -25,7 +35,8 @@ latest AS (
     WHERE e.stream_key = 'system:month_boundary:' || to_char(m.month, 'YYYY-MM')
       AND e.event_type IN ('month_boundary_reset', 'capital_base_recalibrated')
     ORDER BY e.seq DESC LIMIT 1),
-f AS (
+-- Materialized: each value is read once though the statement returns it twice.
+f AS MATERIALIZED (
     SELECT m.month, s.capital_base, s.boundary_reset_at IS NOT NULL AS reset_landed, s.month_peak_net,
         (SELECT capital FROM latest) AS event_capital,
         (SELECT count(*) FROM public.recovery_incidents WHERE tenant_id = $1 AND released_at IS NULL) AS incidents,
