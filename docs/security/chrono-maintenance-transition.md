@@ -2,6 +2,8 @@
 
 **OPERATOR AUTHORIZED 2026-11-17 — IMPLEMENTATION AND INTEGRATION PENDING ACCEPTANCE.** The operator explicitly authorized this exact temporary maintenance-risk disposition on 2026-11-17 in the coordinating conversation. This authorization does not assert a green CI result, review approval, merge or Spot activation. It replaces the earlier config-only idea; `osv-scanner.toml` receives no new ignore.
 
+**RENEWED 2026-12-30:** the operator authorized the same disposition until **2027-01-31T00:00:00Z**, after it expired on 2026-12-17. The dates below are the original grant.
+
 On 2026-11-17, upstream RUSTSEC-2026-0543 reports Chrono as informational/unmaintained for every version, with no patch, CVE alias or severity. Robson uses Chrono directly and oauth2 5.0.0 also requires it without an optional feature. It is a real maintenance warning, not a false positive.
 
 Authorized duration: **strictly before 2026-12-17T00:00:00Z**, the start of December 17 UTC (December 16, 21:00 Sao Paulo). No automatic renewal. The exact deadline is encoded in the proposed classifier.

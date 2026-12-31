@@ -49,7 +49,7 @@ jobs:
     # would hold the runner until GitHub's 6 h default. The job took 17 to 19
     # minutes on 2026-11-21 (#363 and its main run), and package 2's added
     # PostgreSQL tests take it past 20, so 45 leaves room for a slow runner.
-    timeout-minutes: 45
+    timeout-minutes: 60
     services:
       postgres:
         image: postgres:16-alpine

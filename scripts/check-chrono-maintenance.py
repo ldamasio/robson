@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Operator-authorized 2026-11-17; temporary disposition, not CI acceptance."""
+"""Operator-authorized 2026-11-17, renewed 2026-12-30; temporary disposition, not CI acceptance."""
 import datetime as dt
 import hashlib
 import json
@@ -11,7 +11,7 @@ import sys
 import tomllib
 
 ADVISORY = "RUSTSEC-2026-0543"
-EXPIRES = dt.datetime(2026, 12, 17, tzinfo=dt.timezone.utc)
+EXPIRES = dt.datetime(2027, 1, 31, tzinfo=dt.timezone.utc)
 ADVISORY_SHA256 = "a405d95d63de33bfbdded87f899e75153b610832987e259d02606de7d95ffd69"
 LOCKFILES = ("Cargo.lock", "frontend/pnpm-lock.yaml", "scripts/requirements-security.txt")
 SCANNER_SHA256 = "15314940c10d26af9c6649f150b8a47c1262e8fc7e17b1d1029b0e479e8ed8a0"
@@ -111,7 +111,7 @@ def main():
         raw = (evidence / "scanner.stdout.json").read_bytes()
         stderr = (evidence / "scanner.stderr.log").read_bytes()
         decision.update(classify(raw, completed.returncode, stderr, root, dt.datetime.now(dt.timezone.utc)))
-        print("::warning::RUSTSEC-2026-0543 remains visible: temporary maintenance-risk disposition until 2026-12-17T00:00:00Z; original OSV exit 1 retained in artifact.")
+        print("::warning::RUSTSEC-2026-0543 remains visible: temporary maintenance-risk disposition until 2027-01-31T00:00:00Z; original OSV exit 1 retained in artifact.")
         return 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
         decision.update(decision="FAIL", error=str(error))
