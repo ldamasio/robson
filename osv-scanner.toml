@@ -49,5 +49,5 @@ reason = "deepmerge 4.3.1 (prototype pollution via attacker-supplied source obje
 
 [[IgnoredVulns]]
 id = "GHSA-fc5q-39xc-vjpf"
-ignoreUntil = 2026-12-18T00:00:00Z
-reason = "picomatch <= 4.0.7 (ReDoS through repeated extglobs in attacker-supplied patterns): no fixed release exists (latest 4.0.7, advisory first_patched_version null as of 2026-11-18). Pulled only by frontend build/test tooling (vite, vitest, svelte-check, tinyglobby/fdir); the production image contains only the static build output. Patterns are the repository's own config globs. Operator-approved on 2026-11-18 for this advisory only, expiring 2026-12-18T00:00:00Z; remove and bump as soon as a fixed release exists. (2026-11-18)"
+ignoreUntil = 2027-01-31T00:00:00Z
+reason = "picomatch <= 4.0.7 (ReDoS through repeated extglobs in attacker-supplied patterns): no fixed release exists (latest 4.0.7, advisory first_patched_version null as of 2026-11-18). Pulled only by frontend build/test tooling (vite, vitest, svelte-check, tinyglobby/fdir); the production image contains only the static build output. Patterns are the repository's own config globs. Operator-approved on 2026-11-18 for this advisory only, expiring 2026-12-18T00:00:00Z; remove and bump as soon as a fixed release exists. (2026-11-18) Operator-renewed on 2026-12-30 until 2027-01-31T00:00:00Z: still no fixed release (latest 4.0.7)."
