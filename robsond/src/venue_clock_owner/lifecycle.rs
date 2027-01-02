@@ -5,6 +5,12 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use super::*;
 
+/// The scheduled cycle's period. Over the 60 s opportunity spacing on purpose:
+/// the spacing is measured on the native clock, from a capture taken after the
+/// tick fired, so a period of exactly 60 s loses a whole minute whenever that
+/// capture comes a moment earlier than the previous one did.
+const SCHEDULE_PERIOD: Duration = Duration::from_millis(60_100);
+
 pub(crate) struct ClockClosing {
     budget: SharedBudget,
     state: Arc<Mutex<ClockState>>,
@@ -60,7 +66,7 @@ impl ClockOwner {
 
     async fn run(mut self) -> bool {
         let first = Instant::now() + self.first;
-        let mut ticks = tokio::time::interval_at(first, Duration::from_secs(60));
+        let mut ticks = tokio::time::interval_at(first, SCHEDULE_PERIOD);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let requests = Arc::clone(&self.requests);
         while let Some(request) = next_cycle(&requests, &mut ticks, &self.cancel).await {
@@ -110,7 +116,12 @@ pub(super) async fn next_cycle(
     tokio::select! {
         biased;
         _ = cancel.cancelled() => None,
-        _ = ticks.tick() => Some(None),
+        _ = ticks.tick() => {
+            // A full period from when this tick was taken, not from when it
+            // was due: a sampler busy with a reader's cycle takes it late.
+            ticks.reset();
+            Some(None)
+        },
         request = requests.next() => Some(Some(request)),
     }
 }
@@ -167,5 +178,30 @@ impl ClockClosing {
         // A timeout retains the actual join handles in their slots. It is
         // unresolved retirement, never evidence that the tasks disappeared.
         timeout_at(deadline, work).await == Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+    use crate::venue_clock_owner::on_demand::Requests;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_tick_still_leaves_a_full_period_before_the_next() {
+        let requests = Requests::default();
+        let cancel = CancellationToken::new();
+        let mut ticks = tokio::time::interval(SCHEDULE_PERIOD);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        assert!(next_cycle(&requests, &mut ticks, &cancel).await.is_some());
+        tokio::time::advance(SCHEDULE_PERIOD + Duration::from_secs(9)).await;
+        assert!(next_cycle(&requests, &mut ticks, &cancel).await.is_some());
+        let taken = tokio::time::Instant::now();
+        assert!(next_cycle(&requests, &mut ticks, &cancel).await.is_some());
+        assert!(taken.elapsed() >= SCHEDULE_PERIOD, "{:?}", taken.elapsed());
+    }
+
+    #[test]
+    fn the_period_clears_the_opportunity_spacing() {
+        assert!(SCHEDULE_PERIOD > Duration::from_secs(60));
     }
 }
