@@ -84,8 +84,8 @@ impl CutoverEvidence for SpotCutoverEvidence {
             .map_err(|error| failed("inventory", error))
             .and_then(|triple| reads::inventory_observation(&triple));
         let rules = self.reads.rules(deadline).await.map_err(|error| failed("rules", error));
-        let order_types = rules.as_ref().map_err(Clone::clone).and_then(reads::order_types);
-        let rules = order_types.as_ref().map(|_| ()).map_err(Clone::clone);
+        let access = rules.as_ref().map_err(Clone::clone).and_then(reads::symbol_access);
+        let rules = access.as_ref().map(|_| ()).map_err(Clone::clone);
         // C2 binds the UID of this call's own ACCOUNT receipt; without it there
         // is no identity to read for, and no other ACCOUNT request is sent.
         let costs = match &account {
@@ -97,7 +97,7 @@ impl CutoverEvidence for SpotCutoverEvidence {
         };
         let clock = self.reads.clock_bound();
         let usdm = self.usdm(deadline).await;
-        VenueFacts::new(account, order_types, costs, rules, clock, usdm)
+        VenueFacts::new(account, access, costs, rules, clock, usdm)
     }
 
     async fn account(&self, deadline: Instant) -> Result<ReadReceipt, TimeError> {

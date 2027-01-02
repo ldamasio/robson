@@ -139,6 +139,9 @@ pub(crate) struct VenueFacts {
     pub account: Result<InventoryObservation, String>,
     /// The symbol's `orderTypes` (C1).
     pub order_types: Result<Vec<String>, String>,
+    /// The symbol's `permissionSets` (C1), from the same read: the account
+    /// needs a permission of every set. Empty when that read failed.
+    pub permission_sets: Vec<Vec<String>>,
     /// The symbol's cost envelope, selected under 8g/8h's rules (C2).
     pub costs: Result<ExecutionCostEnvelope, String>,
     /// The symbol's rules, read fresh and parsed (C3).
@@ -156,15 +159,20 @@ impl VenueFacts {
     /// outside this module's tests, so only here is a `VenueFacts` built.
     pub(crate) fn new(
         account: Result<InventoryObservation, String>,
-        order_types: Result<Vec<String>, String>,
+        access: Result<(Vec<String>, Vec<Vec<String>>), String>,
         costs: Result<ExecutionCostEnvelope, String>,
         rules: Result<(), String>,
         clock: Result<Duration, String>,
         usdm: Result<[usize; 3], String>,
     ) -> Self {
+        let (order_types, permission_sets) = match access {
+            Ok((types, sets)) => (Ok(types), sets),
+            Err(error) => (Err(error), Vec::new()),
+        };
         Self {
             account,
             order_types,
+            permission_sets,
             costs,
             rules,
             clock,
@@ -240,9 +248,14 @@ pub(crate) fn evaluate(
     };
     let c1 = account.and_then(|a| {
         venue.order_types.as_ref().map(|types| {
+            // Binance's rule: a permission of the account in every set of the
+            // symbol. An account may hold only a `TRD_GRP_*` one, never `SPOT`.
+            let sets = &venue.permission_sets;
+            let permitted = !sets.is_empty()
+                && sets.iter().all(|set| a.permissions.iter().any(|p| set.contains(p)));
             a.account_type == "SPOT"
                 && a.can_trade
-                && a.permissions.iter().any(|p| p == "SPOT")
+                && permitted
                 && ["MARKET", "STOP_LOSS"].iter().all(|t| types.iter().any(|x| x == t))
         })
     });

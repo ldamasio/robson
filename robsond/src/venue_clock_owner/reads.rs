@@ -672,9 +672,13 @@ pub(crate) fn inventory_observation(
 }
 
 /// C1's order types from one rules receipt; its parse is C3's (C-1b §1).
-pub(crate) fn order_types(receipt: &ReadReceipt) -> Result<Vec<String>, String> {
+pub(crate) fn symbol_access(
+    receipt: &ReadReceipt,
+) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
     match &receipt.body {
-        ReadBody::Closed(SpotReadBody::Rules(rules)) => Ok(rules.order_types.clone()),
+        ReadBody::Closed(SpotReadBody::Rules(rules)) => {
+            Ok((rules.order_types.clone(), rules.permission_sets.clone()))
+        },
         _ => Err("rules_body: not the operated pair's rules".into()),
     }
 }

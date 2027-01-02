@@ -669,7 +669,7 @@ fn read_reference_lines(path: &Path) -> &'static [&'static str] {
             "ReadBody::Closed(SpotReadBody::Account(body)),",
             "ReadBody::Closed(SpotReadBody::OpenOrders(open)),",
             "ReadBody::Closed(SpotReadBody::OpenOrderLists(listed)),",
-            "ReadBody::Closed(SpotReadBody::Rules(rules)) => Ok(rules.order_types.clone()),",
+            "ReadBody::Closed(SpotReadBody::Rules(rules)) => {",
         ],
         _ => &[],
     }
