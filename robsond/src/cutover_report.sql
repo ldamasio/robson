@@ -31,8 +31,10 @@ streams AS (
 latest AS (
     SELECT CASE e.event_type WHEN 'month_boundary_reset' THEN e.payload ->> 'capital_base'
                 ELSE e.payload ->> 'new_capital_base' END::NUMERIC AS capital
-    FROM public.event_log e, m
-    WHERE e.stream_key = 'system:month_boundary:' || to_char(m.month, 'YYYY-MM')
+    FROM public.event_log e
+    -- The key is a scalar subquery so it bounds the stream index: built from a join, it is only a filter over
+    -- every tenant's log, which outran the read's statement bound.
+    WHERE e.stream_key = (SELECT 'system:month_boundary:' || to_char(m.month, 'YYYY-MM') FROM m)
       AND e.event_type IN ('month_boundary_reset', 'capital_base_recalibrated')
     ORDER BY e.seq DESC LIMIT 1),
 -- Materialized: each value is read once though the statement returns it twice.

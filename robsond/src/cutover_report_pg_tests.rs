@@ -662,6 +662,9 @@ async fn the_report_read_stays_within_its_bound_at_size(pool: PgPool) -> Result<
              venue_outcome, created_at)
          SELECT gen_random_uuid(), '{t}', 'binance:usdm', 'operated', 'size-' || g, 'exit', '{{}}', 'success',
                 now() FROM generate_series(1, 2000) g;
+         INSERT INTO event_log (tenant_id, stream_key, seq, event_type, payload, occurred_at, idempotency_key)
+         SELECT '{t}', 'engine:size', g, 'engine_tick', '{{}}', now(), 'filler-' || g
+         FROM generate_series(1, 50000) g;
          ANALYZE event_log, positions_current, order_intents;"
     ))
     .await?;
@@ -680,5 +683,8 @@ async fn the_report_read_stays_within_its_bound_at_size(pool: PgPool) -> Result<
         .fetch_all(&rig.pool)
         .await?;
     eprintln!("CUTOVER_REPORT_READ elapsed={elapsed:?}\n{}", plan.join("\n"));
+    // The month's stream key bounds an index; as a filter it walks the log.
+    ensure!(!plan.iter().any(|line| line.contains("Filter:")
+        && (line.contains("system:month_boundary:") || line.contains("stream_key = $"))));
     Ok(())
 }
