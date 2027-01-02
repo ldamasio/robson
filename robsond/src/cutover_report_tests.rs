@@ -62,6 +62,7 @@ pub(crate) fn green() -> (DatabaseFacts, VenueFacts) {
     let venue = VenueFacts {
         account: Ok(account),
         order_types: Ok(["LIMIT", "MARKET", "STOP_LOSS"].map(String::from).to_vec()),
+        permission_sets: vec![vec!["SPOT".into(), "TRD_GRP_066".into()]],
         costs: Ok(ExecutionCostEnvelope {
             maker_bps: dec!(10),
             taker_bps: dec!(10),
@@ -125,6 +126,15 @@ fn c1_requires_a_spot_account_allowed_to_trade_with_both_order_types() {
     for change in changes {
         let (db, mut venue) = green();
         change(&mut venue);
+        only(&report(&db, &venue, CLEAN), "c1", "not a SPOT account");
+    }
+    // Binance names many accounts by a trade group only, never `SPOT`.
+    let (db, mut venue) = green();
+    account(&mut venue).permissions = vec!["TRD_GRP_066".into()];
+    assert!(report(&db, &venue, CLEAN).passed());
+    // Every set of the symbol needs one of the account's; no set refuses.
+    for sets in [vec![], vec![vec!["TRD_GRP_066".into()], vec!["MARGIN".into()]]] {
+        venue.permission_sets = sets;
         only(&report(&db, &venue, CLEAN), "c1", "not a SPOT account");
     }
     let (db, mut venue) = green();
