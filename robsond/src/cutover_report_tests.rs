@@ -133,10 +133,9 @@ fn c1_requires_a_spot_account_allowed_to_trade_with_both_order_types() {
     account(&mut venue).permissions = vec!["TRD_GRP_066".into()];
     assert!(report(&db, &venue, CLEAN).passed());
     // Every set of the symbol needs one of the account's; no set refuses.
-    for sets in [
-        vec![],
-        vec![vec!["TRD_GRP_066".into()], vec!["MARGIN".into()]],
-    ] {
+    for sets in [vec![], vec![vec!["TRD_GRP_066".into()], vec![
+        "MARGIN".into()
+    ]]] {
         venue.permission_sets = sets;
         only(&report(&db, &venue, CLEAN), "c1", "not a SPOT account");
     }
